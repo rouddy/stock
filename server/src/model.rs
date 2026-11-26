@@ -1,0 +1,432 @@
+//! 도메인 구조체와 전체 포트폴리오 로딩.
+//!
+//! SeaORM 엔티티(entity/*)를 계산·응답에 쓰기 좋은 형태로 바꾼다.
+//! 같은 구조체를 MCP(JSON, snake_case)와 GraphQL(camelCase) 응답에 함께 쓴다.
+
+use anyhow::{Context, Result};
+use async_graphql::{Enum, SimpleObject};
+use sea_orm::{ColumnTrait, ConnectionTrait, EntityTrait, QueryFilter, QueryOrder, QuerySelect};
+use serde::Serialize;
+
+use crate::entity::{account, asset_class, fx_rate, holding, sector, sector_change, sector_group, sector_group_member, settings};
+
+pub const EQUITY: &str = "equity";
+
+/// 포트폴리오 설정과 한도 규칙
+#[derive(Debug, Clone, Serialize, SimpleObject)]
+pub struct Settings {
+    pub title: String,
+    pub base_currency: String,
+    /// 평가 기준일 (YYYY-MM-DD)
+    pub valuation_date: Option<String>,
+    /// 자산배분 전략 개정일 (YYYY-MM-DD)
+    pub strategy_revised_at: Option<String>,
+    /// 단일 종목 가족 전체 비중 상한(%)
+    pub single_holding_max_weight: f64,
+    /// 종목 목표 대비 초과 시 신규 매수 중단 검토(%p)
+    pub holding_buy_stop_pp: f64,
+    /// 종목 목표 대비 초과 시 리밸런싱 검토(%p)
+    pub holding_rebalance_pp: f64,
+    /// 자산군·섹터 기본 허용 범위(%p)
+    pub rebalance_band_pp: f64,
+    /// 전략 원칙·점검 규칙 (markdown)
+    pub notes: String,
+    pub updated_at: String,
+}
+
+impl From<settings::Model> for Settings {
+    fn from(m: settings::Model) -> Self {
+        Self {
+            title: m.title,
+            base_currency: m.base_currency,
+            valuation_date: m.valuation_date,
+            strategy_revised_at: m.strategy_revised_at,
+            single_holding_max_weight: m.single_holding_max_weight,
+            holding_buy_stop_pp: m.holding_buy_stop_pp,
+            holding_rebalance_pp: m.holding_rebalance_pp,
+            rebalance_band_pp: m.rebalance_band_pp,
+            notes: m.notes,
+            updated_at: m.updated_at,
+        }
+    }
+}
+
+/// 통화별 환율 (1 단위당 KRW)
+#[derive(Debug, Clone, Serialize, SimpleObject)]
+pub struct FxRate {
+    pub currency: String,
+    pub rate: f64,
+    pub updated_at: String,
+}
+
+impl From<fx_rate::Model> for FxRate {
+    fn from(m: fx_rate::Model) -> Self {
+        Self { currency: m.currency, rate: m.rate, updated_at: m.updated_at }
+    }
+}
+
+/// Level 1 자산군 목표
+#[derive(Debug, Clone, Serialize, SimpleObject)]
+pub struct AssetClass {
+    pub code: String,
+    pub name: String,
+    /// 가족 전체 대비 목표(%)
+    pub target_weight: f64,
+    /// 허용 범위(%p). 없으면 settings.rebalance_band_pp
+    pub tolerance_pp: Option<f64>,
+    pub sort_order: i64,
+}
+
+impl From<asset_class::Model> for AssetClass {
+    fn from(m: asset_class::Model) -> Self {
+        Self {
+            code: m.code,
+            name: m.name,
+            target_weight: m.target_weight,
+            tolerance_pp: m.tolerance_pp,
+            sort_order: m.sort_order,
+        }
+    }
+}
+
+/// Level 2 주 섹터 목표
+#[derive(Debug, Clone, Serialize, SimpleObject)]
+pub struct Sector {
+    pub id: i64,
+    pub name: String,
+    pub description: String,
+    /// 위험자산 내 목표(%)
+    pub target_weight: f64,
+    /// 위험자산 내 점검 상한(%)
+    pub max_weight: Option<f64>,
+    pub tolerance_pp: Option<f64>,
+    pub sort_order: i64,
+}
+
+impl From<sector::Model> for Sector {
+    fn from(m: sector::Model) -> Self {
+        Self {
+            id: m.id,
+            name: m.name,
+            description: m.description,
+            target_weight: m.target_weight,
+            max_weight: m.max_weight,
+            tolerance_pp: m.tolerance_pp,
+            sort_order: m.sort_order,
+        }
+    }
+}
+
+/// 섹터 합산 점검 그룹
+#[derive(Debug, Clone, Serialize, SimpleObject)]
+pub struct SectorGroup {
+    pub id: i64,
+    pub name: String,
+    pub description: String,
+    pub target_weight: Option<f64>,
+    pub max_weight: Option<f64>,
+    /// 구성 섹터 이름
+    pub sectors: Vec<String>,
+}
+
+/// 계좌 종류. DB·MCP에서는 snake_case 코드(general, isa, ...)를 쓴다.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Enum)]
+#[serde(rename_all = "snake_case")]
+pub enum AccountType {
+    /// 종합(위탁) 계좌
+    General,
+    /// ISA (개인종합자산관리계좌)
+    Isa,
+    /// 연금저축
+    PensionSavings,
+    /// CMA
+    Cma,
+    /// 금거래 (KRX 금현물)
+    Gold,
+}
+
+impl AccountType {
+    pub const ALL: [Self; 5] = [Self::General, Self::Isa, Self::PensionSavings, Self::Cma, Self::Gold];
+
+    /// DB에 저장하는 코드
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::General => "general",
+            Self::Isa => "isa",
+            Self::PensionSavings => "pension_savings",
+            Self::Cma => "cma",
+            Self::Gold => "gold",
+        }
+    }
+
+    /// 표시 이름
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::General => "종합",
+            Self::Isa => "ISA",
+            Self::PensionSavings => "연금저축",
+            Self::Cma => "CMA",
+            Self::Gold => "금거래",
+        }
+    }
+
+    /// 코드 또는 표시 이름(대소문자 무시)으로 찾는다. 예: "pension_savings", "연금저축"
+    pub fn parse(s: &str) -> Option<Self> {
+        let s = s.trim();
+        Self::ALL.into_iter().find(|t| t.code().eq_ignore_ascii_case(s) || t.label().eq_ignore_ascii_case(s))
+    }
+}
+
+/// 증권 계좌
+#[derive(Debug, Clone, Serialize, SimpleObject)]
+pub struct Account {
+    pub id: i64,
+    /// 증권회사
+    pub company: String,
+    /// 계좌번호
+    pub account_number: String,
+    pub account_type: AccountType,
+    /// 계좌 종류 표시 이름 (종합, ISA, 연금저축, CMA, 금거래)
+    pub account_type_name: String,
+    pub updated_at: String,
+}
+
+impl Account {
+    /// "미래에셋증권 ISA 123-45-678901"
+    pub fn label(&self) -> String {
+        format!("{} {} {}", self.company, self.account_type_name, self.account_number)
+    }
+}
+
+impl TryFrom<account::Model> for Account {
+    type Error = anyhow::Error;
+
+    fn try_from(m: account::Model) -> Result<Self> {
+        let account_type = AccountType::parse(&m.account_type)
+            .with_context(|| format!("accounts.id={}: 알 수 없는 account_type '{}'", m.id, m.account_type))?;
+        Ok(Self {
+            id: m.id,
+            company: m.company,
+            account_number: m.account_number,
+            account_type,
+            account_type_name: account_type.label().to_string(),
+            updated_at: m.updated_at,
+        })
+    }
+}
+
+/// 내부 계산용 보유 종목 (응답에는 summary::HoldingView를 쓴다)
+#[derive(Debug, Clone)]
+pub struct Holding {
+    pub id: i64,
+    pub name: String,
+    pub symbol: Option<String>,
+    pub owner: String,
+    /// None = 계좌 미지정
+    pub account_id: Option<i64>,
+    pub asset_class: String,
+    pub sector_id: Option<i64>,
+    pub currency: String,
+    pub quantity: Option<f64>,
+    pub price: Option<f64>,
+    pub market_value: f64,
+    pub target_weight: Option<f64>,
+    pub exposures: Vec<String>,
+    pub strategy_tags: Vec<String>,
+    pub note: Option<String>,
+    pub updated_at: String,
+}
+
+impl Holding {
+    /// 계좌별로 나뉜 행을 같은 종목으로 묶는 키: 티커(저장 시 대문자), 없으면 종목명(대소문자 무시)
+    pub fn stock_key(&self) -> String {
+        match &self.symbol {
+            Some(symbol) => format!("symbol:{symbol}"),
+            None => format!("name:{}", self.name.trim().to_lowercase()),
+        }
+    }
+}
+
+impl From<holding::Model> for Holding {
+    fn from(m: holding::Model) -> Self {
+        let tags = |raw: &str| serde_json::from_str::<Vec<String>>(raw).unwrap_or_default();
+        Self {
+            exposures: tags(&m.exposures),
+            strategy_tags: tags(&m.strategy_tags),
+            id: m.id,
+            name: m.name,
+            symbol: m.symbol,
+            owner: m.owner,
+            account_id: m.account_id,
+            asset_class: m.asset_class,
+            sector_id: m.sector_id,
+            currency: m.currency,
+            quantity: m.quantity,
+            price: m.price,
+            market_value: m.market_value,
+            target_weight: m.target_weight,
+            note: m.note,
+            updated_at: m.updated_at,
+        }
+    }
+}
+
+/// 주 섹터 변경 이력
+#[derive(Debug, Clone, Serialize, SimpleObject)]
+pub struct SectorChange {
+    pub id: i64,
+    pub holding_id: i64,
+    pub holding_name: String,
+    pub from_sector: Option<String>,
+    pub to_sector: Option<String>,
+    pub reason: String,
+    /// UTC (YYYY-MM-DD HH:MM:SS)
+    pub changed_at: String,
+}
+
+impl From<sector_change::Model> for SectorChange {
+    fn from(m: sector_change::Model) -> Self {
+        Self {
+            id: m.id,
+            holding_id: m.holding_id,
+            holding_name: m.holding_name,
+            from_sector: m.from_sector,
+            to_sector: m.to_sector,
+            reason: m.reason,
+            changed_at: m.changed_at,
+        }
+    }
+}
+
+/// 계산에 필요한 전체 데이터 (규모가 작아 매번 통째로 읽는다)
+#[derive(Debug, Clone)]
+pub struct Portfolio {
+    pub settings: Settings,
+    pub fx_rates: Vec<FxRate>,
+    pub asset_classes: Vec<AssetClass>,
+    pub sectors: Vec<Sector>,
+    pub sector_groups: Vec<SectorGroup>,
+    pub accounts: Vec<Account>,
+    pub holdings: Vec<Holding>,
+}
+
+impl Portfolio {
+    pub fn fx(&self, currency: &str) -> Option<f64> {
+        self.fx_rates.iter().find(|f| f.currency == currency).map(|f| f.rate)
+    }
+
+    pub fn sector(&self, id: i64) -> Option<&Sector> {
+        self.sectors.iter().find(|s| s.id == id)
+    }
+
+    pub fn asset_class(&self, code: &str) -> Option<&AssetClass> {
+        self.asset_classes.iter().find(|a| a.code == code)
+    }
+
+    pub fn account(&self, id: i64) -> Option<&Account> {
+        self.accounts.iter().find(|a| a.id == id)
+    }
+}
+
+pub async fn load_settings<C: ConnectionTrait>(db: &C) -> Result<Settings> {
+    let m = settings::Entity::find_by_id(1).one(db).await?.context("settings 행이 없습니다")?;
+    Ok(m.into())
+}
+
+pub async fn load_fx_rates<C: ConnectionTrait>(db: &C) -> Result<Vec<FxRate>> {
+    let mut rates: Vec<FxRate> = fx_rate::Entity::find().all(db).await?.into_iter().map(Into::into).collect();
+    // KRW를 맨 앞에, 나머지는 통화 코드 순
+    rates.sort_by(|a, b| (a.currency != "KRW", &a.currency).cmp(&(b.currency != "KRW", &b.currency)));
+    Ok(rates)
+}
+
+pub async fn load_asset_classes<C: ConnectionTrait>(db: &C) -> Result<Vec<AssetClass>> {
+    Ok(asset_class::Entity::find()
+        .order_by_asc(asset_class::Column::SortOrder)
+        .order_by_asc(asset_class::Column::Code)
+        .all(db)
+        .await?
+        .into_iter()
+        .map(Into::into)
+        .collect())
+}
+
+pub async fn load_sectors<C: ConnectionTrait>(db: &C) -> Result<Vec<Sector>> {
+    Ok(sector::Entity::find()
+        .order_by_asc(sector::Column::SortOrder)
+        .order_by_asc(sector::Column::Id)
+        .all(db)
+        .await?
+        .into_iter()
+        .map(Into::into)
+        .collect())
+}
+
+pub async fn load_sector_groups<C: ConnectionTrait>(db: &C) -> Result<Vec<SectorGroup>> {
+    let groups = sector_group::Entity::find().order_by_asc(sector_group::Column::Id).all(db).await?;
+    let members = sector_group_member::Entity::find().all(db).await?;
+    let sectors = load_sectors(db).await?; // sort_order 순
+    Ok(groups
+        .into_iter()
+        .map(|g| SectorGroup {
+            sectors: sectors
+                .iter()
+                .filter(|s| members.iter().any(|m| m.group_id == g.id && m.sector_id == s.id))
+                .map(|s| s.name.clone())
+                .collect(),
+            id: g.id,
+            name: g.name,
+            description: g.description,
+            target_weight: g.target_weight,
+            max_weight: g.max_weight,
+        })
+        .collect())
+}
+
+pub async fn load_accounts<C: ConnectionTrait>(db: &C) -> Result<Vec<Account>> {
+    account::Entity::find()
+        .order_by_asc(account::Column::Id)
+        .all(db)
+        .await?
+        .into_iter()
+        .map(TryInto::try_into)
+        .collect()
+}
+
+pub async fn load_account<C: ConnectionTrait>(db: &C, id: i64) -> Result<Option<Account>> {
+    account::Entity::find_by_id(id).one(db).await?.map(TryInto::try_into).transpose()
+}
+
+pub async fn load_holding<C: ConnectionTrait>(db: &C, id: i64) -> Result<Option<Holding>> {
+    Ok(holding::Entity::find_by_id(id).one(db).await?.map(Into::into))
+}
+
+pub async fn load_holdings<C: ConnectionTrait>(db: &C) -> Result<Vec<Holding>> {
+    Ok(holding::Entity::find()
+        .order_by_asc(holding::Column::Id)
+        .all(db)
+        .await?
+        .into_iter()
+        .map(Into::into)
+        .collect())
+}
+
+pub async fn load_sector_changes<C: ConnectionTrait>(db: &C, holding_id: Option<i64>, limit: u64) -> Result<Vec<SectorChange>> {
+    let mut query = sector_change::Entity::find().order_by_desc(sector_change::Column::Id);
+    if let Some(id) = holding_id {
+        query = query.filter(sector_change::Column::HoldingId.eq(id));
+    }
+    Ok(query.limit(limit).all(db).await?.into_iter().map(Into::into).collect())
+}
+
+pub async fn load_portfolio<C: ConnectionTrait>(db: &C) -> Result<Portfolio> {
+    Ok(Portfolio {
+        settings: load_settings(db).await?,
+        fx_rates: load_fx_rates(db).await?,
+        asset_classes: load_asset_classes(db).await?,
+        sectors: load_sectors(db).await?,
+        sector_groups: load_sector_groups(db).await?,
+        accounts: load_accounts(db).await?,
+        holdings: load_holdings(db).await?,
+    })
+}

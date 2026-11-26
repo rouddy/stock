@@ -1,0 +1,240 @@
+# stock-portfolio 웹 대시보드
+
+포트폴리오의 현재 상태를 보여 주는 **읽기 전용** React 대시보드입니다.
+
+- 데이터는 서버의 GraphQL API(`/api/graphql`)에서 **쿼리 한 번**으로 받습니다 — [docs/graphql.md](../docs/graphql.md)
+- 화면에서 데이터를 고치는 기능은 없습니다. 변경은 MCP 도구로 합니다 — [docs/mcp.md](../docs/mcp.md)
+- 빌드 결과(`dist/`)는 Rocket 서버가 `/`에서 제공합니다 — [server/README.md](../server/README.md)
+
+- [1. 기술 스택](#1-기술-스택)
+- [2. 실행과 빌드](#2-실행과-빌드)
+- [3. 디렉터리 구조](#3-디렉터리-구조)
+- [4. 데이터 흐름](#4-데이터-흐름)
+- [5. 화면 구성](#5-화면-구성)
+- [6. 차트 컴포넌트](#6-차트-컴포넌트)
+- [7. 스타일과 색](#7-스타일과-색)
+- [8. 숫자 표기](#8-숫자-표기)
+- [9. 서버 스키마와 맞추기](#9-서버-스키마와-맞추기)
+- [10. 점검](#10-점검)
+- [11. 제한과 주의](#11-제한과-주의)
+
+## 1. 기술 스택
+
+| 영역 | 사용 | 비고 |
+|---|---|---|
+| UI | React 19.3 | 함수 컴포넌트 + hooks. `StrictMode` |
+| 언어 | TypeScript 7.0 | **타입 검사만** 함(`tsc --noEmit`). 변환·번들은 Vite가 함 |
+| 빌드·개발 서버 | Vite 8.3 + `@vitejs/plugin-react` 6.3 | |
+| Node.js | **20.19 이상 또는 22.12 이상** | Vite 요구 사항. 개발 환경은 24 |
+
+런타임 의존성은 `react`, `react-dom`뿐입니다. UI 라이브러리, 차트 라이브러리, 상태 관리, 라우터, GraphQL 클라이언트는 쓰지 않습니다.
+차트는 HTML/CSS로 직접 그리고, GraphQL은 `fetch`로 직접 호출합니다.
+
+## 2. 실행과 빌드
+
+모든 명령은 이 디렉터리(`web/`)에서 실행합니다.
+
+```bash
+npm install          # 처음 한 번
+
+npm run dev          # 개발 서버 http://localhost:5173 (코드 수정 즉시 반영)
+npm run build        # 타입 검사 → 빌드 → dist/
+npm run preview      # 빌드 결과 미리보기 http://localhost:4173
+```
+
+| 명령 | 하는 일 | API 연결 |
+|---|---|---|
+| `npm run dev` | Vite 개발 서버. 저장하면 화면에 바로 반영(HMR) | `/api/*` → `http://127.0.0.1:8000` 프록시 ([vite.config.ts](vite.config.ts)) |
+| `npm run build` | `tsc --noEmit`으로 타입 검사 후 `vite build` → `dist/index.html`, `dist/assets/index-[hash].js·css` | — |
+| `npm run preview` | `dist/`를 그대로 서빙 | dev와 같은 프록시 |
+
+- dev·preview는 **Rocket 서버가 8000번에서 실행 중이어야** 데이터가 보입니다(`cd ../server && cargo run`).
+  서버가 꺼져 있으면 화면에 `데이터를 불러오지 못했습니다: 502 Bad Gateway` 배너가 뜹니다.
+- 프록시는 `/api`만 넘깁니다. `/mcp`는 넘기지 않습니다(대시보드는 MCP를 쓰지 않음).
+- 타입 오류가 있으면 `npm run build`가 빌드 전에 멈추고 `dist/`는 바뀌지 않습니다.
+
+**서버에 반영하기**: Rocket 서버는 `../web/dist`를 정적 파일로 제공합니다(서버 설정 `static_dir`).
+`npm run build` 후 브라우저를 새로고침하면 바로 반영되며 서버를 다시 시작할 필요는 없습니다.
+단, 서버를 시작할 때 `dist/index.html`이 없었다면 서버가 안내 페이지를 대신 띄우므로, 빌드 후 서버를 한 번 다시 시작하세요.
+
+## 3. 디렉터리 구조
+
+```
+web/
+  index.html              진입 HTML (lang="ko")
+  vite.config.ts          React 플러그인, 개발 서버 /api 프록시
+  tsconfig.json           strict, noUnusedLocals/Parameters, moduleResolution: bundler
+  src/
+    main.tsx              React 루트 마운트, styles.css 로드
+    App.tsx               데이터 로딩·주기적 갱신·오류 처리, 화면 배치
+    api.ts                GraphQL 쿼리(DASHBOARD_QUERY), 응답 TypeScript 타입, fetch 함수
+    format.ts             원화·비중·%p·통화 표기, 축 눈금 계산
+    styles.css            색 토큰(라이트/다크), 레이아웃, 차트·표 스타일 — CSS는 이 파일 하나
+    components/
+      Cards.tsx           카드 컴포넌트 (KPI, 자산군, 알림, 섹터, 상위 종목, 그룹, 태그, 메모, 이력)
+      HoldingsTable.tsx   보유 종목 표 (필터·정렬)
+      Charts.tsx          차트 공통 컴포넌트 (분할 막대, 목표 미터, 순위 막대)
+      Tooltip.tsx         툴팁 Provider와 hover·focus 훅
+      StatusBadge.tsx     상태·경고 배지 (아이콘 + 라벨)
+  dist/                   빌드 결과 (git 제외)
+```
+
+## 4. 데이터 흐름
+
+1. [App.tsx](src/App.tsx)가 처음 열릴 때 `api.dashboard()`를 호출합니다.
+2. [api.ts](src/api.ts)의 `DASHBOARD_QUERY` 하나로 `summary`, `holdings`, `sectorChanges(limit: 20)`를 함께 받습니다.
+   `POST /api/graphql`, `Content-Type: application/json`(서버가 이 헤더를 요구).
+3. 받은 데이터를 상태(`data`)에 넣고 화면 전체를 그립니다. 계산(비중·목표 금액·상태·경고)은 모두 서버가 하고, 웹은 표시만 합니다.
+4. **30초마다 다시 읽습니다**(`POLL_MS`). 탭이 보이지 않을 때(`document.visibilityState !== 'visible'`)는 건너뜁니다.
+   헤더의 '새로고침' 버튼으로 즉시 다시 읽을 수 있습니다.
+
+| 상황 | 화면 |
+|---|---|
+| 다시 읽는 중 | 이전 화면을 60% 투명도로 유지 (스켈레톤·레이아웃 이동 없음), 버튼에 `불러오는 중…` |
+| 실패 (처음) | 오류 배너 + 서버 실행 확인 안내 |
+| 실패 (이전 데이터 있음) | 오류 배너, 마지막으로 받은 데이터는 그대로 표시 |
+| 종목 0개 | `seed` 또는 MCP `upsert_holdings` 안내 |
+
+`graphql()` 함수는 HTTP 오류(`502 Bad Gateway` 등), GraphQL `errors`(메시지를 `; `로 연결), 빈 `data`를 모두 예외로 바꿔 배너에 보여 줍니다.
+
+## 5. 화면 구성
+
+위에서 아래 순서입니다. 넓은 화면에서는 일부 카드가 두 열로 나란히 놓입니다.
+
+| 카드 | 컴포넌트 | 사용하는 데이터 | 표현 |
+|---|---|---|---|
+| 헤더 | `App`, `FxLine` | `settings.title`, 평가 기준일, 전략 개정일, `fxRates` | 텍스트, 마지막 갱신 시각(브라우저 시간대) |
+| KPI | `KpiRow` | `totalValue`, 주식 위험자산 비중, `topHoldings[0]`, 경고 수 | 큰 숫자(48px) 1개 + 지표 3개 |
+| 자산군 배분 | `AssetClassCard` | `assetClasses` | 현재/목표 **분할 막대** 2줄 + 표(항상 표시) |
+| 점검 알림 | `AlertsCard` | `alerts` | 레벨 배지 + 메시지 목록 |
+| 주 섹터 배분 | `SectorCard` | `sectors`, `unclassifiedEquityValue` | **목표 미터 목록**(현재 막대, 목표 눈금, 상한 눈금) ↔ 표 전환 |
+| 상위 10개 종목 | `TopHoldingsCard` | `topHoldings`, `singleHoldingMaxWeight` | **순위 막대** + 단일 종목 한도 선. 여러 계좌의 같은 종목은 서버가 합산 |
+| 섹터 그룹 합산 점검 | `GroupsCard` | `sectorGroups`, `owners`, `accounts`, `unassignedAccountValue` | 목표 미터 목록 + 소유자별 표 + 계좌별 표(계좌가 있을 때) |
+| 보조 노출 · 전략 태그 | `ExposuresCard` | `exposures`, `strategyTags` | 순위 막대 ↔ 표 전환 |
+| 보유 종목 | `HoldingsTable` | `holdings` | 필터·정렬되는 표 |
+| 전략 원칙 · 점검 규칙 | `NotesCard` | `settings`(한도 규칙, `notes`) | 규칙 3개 + markdown 메모 |
+| 주 섹터 변경 이력 | `SectorChangesCard` | `sectorChanges` | 표 (시각은 서버가 준 UTC 그대로) |
+
+**보유 종목 표**
+
+- 필터: 자산군, 주 섹터, 소유자, 계좌(등록된 계좌가 있을 때, '계좌 미지정' 포함) 선택 + 검색어. 검색은 종목명·티커·메모·**태그**에서 찾습니다
+  (서버 GraphQL `holdings(query:)`는 태그를 검색하지 않는 것과 다름).
+- 행은 계좌별 보유분입니다. 같은 종목을 두 계좌에 보유하면 두 줄로 나옵니다.
+- 정렬: 종목·소유자·계좌·자산군·주 섹터·원화 평가액·비중·위험자산 내 열 제목을 누릅니다. 문자 열은 오름차순, 숫자 열은 내림차순부터 시작합니다. 기본은 원화 평가액 내림차순입니다.
+- 마지막 줄에 필터 결과의 종목 수, 합계, 가족 전체 대비 비중을 보여 줍니다.
+- 필터·정렬은 브라우저에서만 처리하며, 새로고침하면 초기화됩니다.
+
+**전략 메모의 markdown**: 외부 라이브러리 없이 간단한 렌더러(`Cards.tsx`의 `Markdown`)를 씁니다.
+지원 문법은 제목(`#`~`####`), 목록(`-`, `*`, `1.`), 굵게(`**...**`), 코드(`` `...` ``)뿐입니다. 표·링크·이미지는 일반 텍스트로 보입니다.
+HTML로 바꾸지 않고 React 요소로 만들기 때문에 메모에 HTML이 들어 있어도 실행되지 않습니다.
+
+## 6. 차트 컴포넌트
+
+[Charts.tsx](src/components/Charts.tsx)의 세 가지 형태로 모든 차트를 그립니다. 차트마다 같은 값을 표나 숫자로도 볼 수 있게 해 두었습니다.
+
+| 컴포넌트 | 쓰는 곳 | 규칙 |
+|---|---|---|
+| `SegmentedBar` + `SegmentLegend` | 자산군 현재/목표 | 하나의 전체를 나눈 막대(높이 28px). 조각 사이 2px 간격, 모서리 4px. 0인 조각은 그리지 않음. 비중 라벨은 조각 안에 들어갈 때만 표시(폭 추정: 글자 수 × 7.4 + 16px) |
+| `TargetMeterList` + `MeterLegend` | 주 섹터, 섹터 그룹 | 행마다 현재 막대(14px, 끝만 둥글게) + 목표 눈금(검정 2px) + 점검 상한 눈금(빨강). **한 목록의 모든 행이 같은 척도**를 쓰도록 축 최댓값을 공통으로 계산(`niceMax`)하고 수치 열 폭을 236px로 고정 |
+| `RankedBars` | 상위 종목, 보조 노출 | 단일 색 막대, 값 라벨은 막대 끝(오른쪽 64px 확보). 선택적으로 기준선(예: 단일 종목 한도 30%) |
+
+- **툴팁**: [Tooltip.tsx](src/components/Tooltip.tsx)의 `TooltipProvider`가 화면에 툴팁 하나를 두고, `useTip()`이 마크에 붙일 props를 만듭니다.
+  마우스 hover와 **키보드 focus**(Tab 이동) 모두 같은 내용을 보여 주고, 화면 오른쪽·아래 끝에서는 반대쪽으로 뒤집힙니다.
+  툴팁은 값을 먼저(굵게), 이름을 나중에 보여 줍니다.
+- **상태 배지**: [StatusBadge.tsx](src/components/StatusBadge.tsx). 색만으로 의미를 전달하지 않도록 항상 아이콘 + 라벨을 함께 씁니다.
+
+| 서버 값 | 배지 | 색 토큰 |
+|---|---|---|
+| `OK` | ✓ 적정 | `--status-good` |
+| `OVER` | ▲ 초과 | `--status-serious` |
+| `UNDER` | ▼ 부족 | `--status-warning` |
+| `OVER_MAX` | ! 상한 초과 | `--status-critical` |
+| 경고 `CRITICAL` / `WARNING` / `INFO` | 위험 / 주의 / 참고 | critical / warning / 회색 |
+
+## 7. 스타일과 색
+
+[styles.css](src/styles.css) 하나에 모든 스타일이 있고, CSS 프레임워크는 쓰지 않습니다. 색은 CSS 변수(역할 토큰)로만 참조합니다.
+
+| 토큰 | 용도 |
+|---|---|
+| `--page`, `--surface-1`, `--border`, `--hover` | 배경, 카드 면, 테두리, hover 배경 |
+| `--text-primary`, `--text-secondary`, `--text-muted` | 글자 (데이터 색을 글자에 쓰지 않음) |
+| `--grid`, `--axis` | 격자선, 축선 (실선 1px) |
+| `--series-1` ~ `--series-8` (+ `-ink`) | 범주 색과 그 위 글자색. 자산군은 서버의 `sort_order` 순서대로 1, 2, 3...번 색 |
+| `--status-good` · `-warning` · `-serious` · `-critical` · `-info` | 상태 전용 색 (범주 색으로 쓰지 않음) |
+
+- **다크 모드**: OS 설정(`prefers-color-scheme: dark`)을 따릅니다. 다크 값은 라이트 값을 뒤집은 것이 아니라 어두운 배경에 맞춰 따로 고른 값입니다.
+- **팔레트 검증**: 범주 색 1~4번은 색각 이상 시뮬레이션 구분도, 일반 시야 구분도, 배경 대비를 검사기로 확인했습니다.
+  라이트 모드의 3번(청록)과 4번(노랑)은 배경 대비가 3:1보다 낮아서, 자산군 차트에는 범례·조각 라벨·표를 항상 함께 둡니다.
+- 단일 계열 차트(섹터·종목·태그)는 1번 색 하나만 씁니다. 색은 항목을 구분할 때만 늘립니다.
+- 자산군이 9개 이상이면 9번째부터 8번 색을 같이 쓰게 되어 색으로 구분할 수 없습니다. 자산군은 8개 이하로 유지하세요.
+- **반응형**: 1080px 이하에서 두 열 카드가 한 열로, KPI가 두 열로 바뀝니다. 760px 이하에서는 미터 목록의 이름·막대·수치가 세로로 쌓입니다.
+- 표와 축의 숫자는 `tabular-nums`(자릿수 정렬), 큰 단독 숫자(KPI)는 기본 비례 숫자를 씁니다.
+
+## 8. 숫자 표기
+
+[format.ts](src/format.ts)의 함수로만 숫자를 표시합니다. 모두 `ko-KR` 형식입니다.
+
+| 함수 | 예 | 쓰는 곳 |
+|---|---|---|
+| `fmtKrw(n)` | `74,728,665원` | 금액 전반 |
+| `fmtKrwSigned(n)` | `+857,248원`, `−5,058,386원` | 목표까지 남은 금액 |
+| `fmtPct(n, digits = 2)` | `37.46%` | 비중 |
+| `fmtPp(n, digits = 2)` | `+6.77%p`, `−1.15%p`, `0.00%p` | 목표 대비 차이 |
+| `fmtNum(n, maxDigits = 4)` | `1,693.7` | 수량, 환율 |
+| `fmtMoney(n, currency)` | `$20,530.40`, `¥245,340`, `₩3,885,000` | 보유 통화 금액 (KRW·JPY는 소수 없음, 그 외 2자리) |
+| `niceMax(v)` | `51.72 → { max: 60, step: 20 }` | 차트 축 최댓값과 눈금 간격 |
+| `fmtKrwCompact(n)` | `7,473만원`, `1.23억원` | 현재 미사용 |
+
+- 음수 부호는 하이픈이 아닌 마이너스 기호(`−`, U+2212)를 씁니다.
+- 반올림된 원화 값은 서버가 주는 값을 그대로 씁니다. 웹에서 다시 계산하지 않습니다.
+
+## 9. 서버 스키마와 맞추기
+
+[api.ts](src/api.ts)의 타입은 서버 GraphQL 스키마를 **손으로 옮겨 적은 것**입니다(필드는 camelCase, enum은 대문자).
+
+- `npm run build`는 컴포넌트가 `api.ts` 타입과 맞게 쓰는지만 검사합니다. **쿼리 문자열이 서버 스키마와 맞는지는 검사하지 않습니다.**
+  쿼리에 없는 필드를 적으면 화면에서 `Unknown field ...` 오류 배너로 드러납니다.
+- 쿼리를 바꿀 때는 GraphiQL(<http://127.0.0.1:8000/api/graphiql>)에서 먼저 실행해 보거나,
+  `cd ../server && cargo run -q -- schema`로 현재 스키마를 확인하세요.
+
+**대시보드에 서버 필드를 추가하는 순서**
+
+1. 서버에 필드가 있는지 확인 (없으면 [server/README.md 8장](../server/README.md#8-스키마-변경-마이그레이션)과 [docs/graphql.md 8장](../docs/graphql.md#8-개발-메모))
+2. `api.ts`의 `DASHBOARD_QUERY`에 필드 추가
+3. `api.ts`의 해당 interface에 타입 추가 (nullable이면 `| null`)
+4. 컴포넌트에서 사용
+5. `npm run build`로 타입 검사
+6. dev 서버에서 라이트·다크 모드 모두 확인
+
+**새 카드를 추가할 때**
+
+- `Card` 컴포넌트(제목·부제·우측 버튼 영역)로 감쌉니다.
+- 차트를 넣으면 같은 값을 표로도 볼 수 있게 `ViewToggle`(차트 ↔ 표)을 두거나 표를 함께 보여 줍니다.
+- 색은 7장의 토큰만 쓰고, 상태를 나타낼 때는 `StatusBadge`·`LevelBadge`를 씁니다.
+- `App.tsx`의 배치에 추가합니다(두 열로 놓을 때는 `<div className="grid two">`).
+
+## 10. 점검
+
+자동화된 테스트는 없습니다. 수정 후에는 다음을 확인합니다.
+
+1. `npm run build` — 타입 오류 0개
+2. `npm run dev`로 화면 확인 — 라이트·다크(OS 설정 전환), 좁은 폭(1080px·760px 이하)
+3. 툴팁: 마우스 hover와 Tab 키 이동 모두 확인
+4. 서버를 끈 상태에서 오류 배너가 뜨는지 확인
+
+화면 전체를 이미지로 남겨 비교하려면 Chrome headless를 쓸 수 있습니다(macOS 경로 기준, `preferredColorScheme=1`은 라이트 모드).
+
+```bash
+"/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" --headless=new --hide-scrollbars \
+  --window-size=1440,3600 --virtual-time-budget=5000 --blink-settings=preferredColorScheme=1 \
+  --screenshot=/tmp/dashboard.png http://127.0.0.1:8000/
+```
+
+## 11. 제한과 주의
+
+- **읽기 전용**이고 인증이 없습니다. 서버를 외부에 열 때의 주의는 [server/README.md 9.4](../server/README.md#94-외부-노출과-배포)를 보세요.
+- 화면이 하나뿐이라 라우터가 없습니다. 서버의 정적 파일 서버에는 SPA fallback(없는 경로를 `index.html`로 돌리기)이 없으므로, 경로 기반 화면을 추가하려면 서버 쪽 수정이 필요합니다.
+- 갱신 주기(30초)는 `App.tsx`의 `POLL_MS` 상수입니다. 설정 화면은 없습니다.
+- 문구는 한국어로 고정되어 있습니다(다국어 처리 없음).
+- 변경 이력 시각은 서버가 저장한 UTC를 그대로 표시하고, 헤더의 '갱신' 시각만 브라우저 시간대입니다.

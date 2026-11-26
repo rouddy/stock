@@ -1,0 +1,137 @@
+# stock-portfolio
+
+가족 포트폴리오의 **보유 종목·평가액·현재 비중·목표 비중**을 SQLite에 저장하고,
+MCP(Model Context Protocol)로 조회/재설정하며, React 대시보드로 현재 상태를 보여주는 Rust 서버입니다.
+(Rocket · SeaORM · async-graphql)
+
+- 실제 매매·주문 기능은 없습니다. 데이터 저장과 비중 계산만 합니다.
+- 관리 체계는 [example/portfolio_allocation_strategy.md](example/portfolio_allocation_strategy.md)를 따릅니다:
+  **자산군(Level 1) → 주 섹터(Level 2, 주식 위험자산 내부) → 개별 종목 한도(Level 3)**
+
+```
+┌──────────────┐  POST /mcp (Streamable HTTP)  ┌──────────────────────────┐
+│ MCP 클라이언트 │ ─────────────────────────────▶│  Rocket 서버 (Rust)       │
+│ (Claude 등)   │  또는 stdio (`... mcp`)        │  ├─ /mcp    MCP JSON-RPC  │──▶ SQLite
+└──────────────┘                                │  ├─ /api/graphql (Query)  │   server/data/portfolio.db
+┌──────────────┐  POST /api/graphql             │  └─ /       React 빌드     │
+│ 브라우저       │ ─────────────────────────────▶│                          │
+└──────────────┘                                └──────────────────────────┘
+```
+
+## 문서
+
+| 문서 | 내용 |
+|---|---|
+| [server/README.md](server/README.md) | 서버 빌드·실행, CLI, 설정, 코드 구조, **DB 스키마(ERD)**, 마이그레이션, 백업·운영 |
+| [web/README.md](web/README.md) | 대시보드 개발·빌드, 데이터 흐름, 화면·차트 구성, 색·숫자 표기 규칙 |
+| [docs/mcp.md](docs/mcp.md) | MCP 연결 방법(Claude Code·Desktop·Inspector), 전송·인증, 도구 15개 레퍼런스, 작업 흐름 |
+| [docs/graphql.md](docs/graphql.md) | GraphQL 요청 방법, Query·타입 레퍼런스, 예시 쿼리, 전체 스키마 |
+| [example/portfolio_allocation_strategy.md](example/portfolio_allocation_strategy.md) | 자산배분 전략 문서 (seed 데이터와 규칙의 출처) |
+
+## 빠른 시작
+
+```bash
+# 1) 웹 대시보드 빌드 (web/dist 생성)
+cd web && npm install && npm run build && cd ..
+
+# 2) 예제 문서(2026-11-06 종가 기준) 데이터로 DB 초기화
+cd server
+cargo run -- seed            # 이미 데이터가 있으면 거부, 덮어쓰려면 --force
+
+# 3) 서버 실행 → http://127.0.0.1:8000
+cargo run                    # = cargo run -- serve
+```
+
+서버 명령은 **`server/` 디렉터리에서 실행**합니다(설정의 상대 경로가 실행 위치 기준).
+웹 개발 중에는 `cd web && npm run dev`(5173)로 띄우면 `/api`가 8000번 서버로 프록시됩니다.
+
+CLI 명령·옵션, 설정 키(포트, DB 경로, MCP 토큰 등), 배포 방법은 **[server/README.md](server/README.md)** 를 보세요.
+
+## MCP
+
+MCP 클라이언트에서 포트폴리오를 조회하고 재설정합니다. 읽기 도구 5개, 쓰기 도구 10개가 있고 매매 기능은 없습니다.
+
+```bash
+# Claude Code — 서버 실행 중일 때 (HTTP)
+claude mcp add --transport http portfolio http://127.0.0.1:8000/mcp
+```
+
+| 도구 | 용도 |
+|---|---|
+| `get_portfolio_summary`, `list_holdings`, `get_strategy`, `get_sector_change_history`, `list_accounts` | 조회 |
+| `upsert_holdings`, `delete_holdings`, `update_market_data` | 종목·시세·환율 변경 |
+| `upsert_accounts`, `delete_accounts` | 증권 계좌 변경 |
+| `upsert_asset_classes`, `upsert_sectors`, `upsert_sector_groups`, `delete_strategy_items`, `update_settings` | 목표·규칙 변경 |
+
+stdio 연결, Claude Desktop 설정, 인자·응답 형식, 작업 흐름은 **[docs/mcp.md](docs/mcp.md)** 를 보세요.
+
+## GraphQL API
+
+대시보드용 읽기 전용 API입니다. `POST /api/graphql`, IDE는 <http://127.0.0.1:8000/api/graphiql>.
+Query는 `summary`, `holdings`, `accounts`, `strategy`, `sectorChanges` 5개이고, 데이터 변경은 MCP로만 합니다.
+
+```bash
+curl -s -X POST http://127.0.0.1:8000/api/graphql -H 'Content-Type: application/json' \
+  -d '{"query":"{ summary { totalValue alerts { level message } } }"}'
+```
+
+요청 방법, 타입, 예시 쿼리, 전체 스키마는 **[docs/graphql.md](docs/graphql.md)** 를 보세요.
+
+## 데이터 규칙
+
+- **금액**: 종목은 보유 통화 기준 `market_value`를 저장하고, KRW 환산은 `fx_rates`(1 단위당 원)로 계산합니다.
+  환율만 바꿔도 외화 자산의 원화 평가액이 따라 바뀝니다.
+- **수량·가격**: `quantity`와 `price`가 모두 있으면 `market_value = quantity × price`로 자동 계산합니다.
+  둘 중 하나라도 없으면 `market_value`를 직접 지정합니다(금, 펀드 등).
+- **주 섹터**: `equity` 자산군만 가지며 종목당 하나입니다. 다른 사업 노출은 `exposures` 태그로만 기록하고
+  섹터 합계에 중복 합산하지 않습니다. 기존 종목의 섹터를 바꾸면 `sector_change_reason`이 필수이며 이력에 남습니다.
+- **계좌**: 종목은 증권 계좌(증권회사·계좌번호·종류: 종합/ISA/연금저축/CMA/금거래)별로 한 행입니다.
+  같은 종목을 여러 계좌에 보유하면 계좌마다 행을 만들고 티커를 같게 넣습니다. 계좌 밖 자산(은행 예금 등)은 계좌 미지정으로 둡니다.
+  **단일 종목 한도·종목 목표 경고와 상위 종목은 티커(없으면 종목명)가 같은 행을 합산**해 계산합니다.
+- **목표 금액**: 섹터 목표 금액 = 가족 전체 평가액 × 위험자산 목표 비중 × 섹터 목표 비중 (문서 5.2의 공식).
+- **상태값**: `ok`(허용 범위 내) · `over`/`under`(목표 ± 허용 범위 이탈) · `over_max`(점검 상한 초과).
+  허용 범위는 항목별 `tolerance_pp`, 없으면 `settings.rebalance_band_pp`(기본 5%p).
+- 목표 합계가 100%가 아니어도 저장은 되며, 응답의 `warnings`와 대시보드 알림으로 알려줍니다.
+
+### 경고 규칙
+
+`get_portfolio_summary`(MCP)와 `summary.alerts`(GraphQL)는 아래 조건에서 경고를 만듭니다. 위험 → 주의 → 참고 순으로 정렬합니다.
+
+| 대상 | 조건 | 레벨 |
+|---|---|---|
+| 자산군 | 현재 비중이 목표 ± 허용 범위를 벗어남 | 주의 (warning) |
+| 주 섹터 | 위험자산 내 비중이 점검 상한(`max_weight`) 초과 | 위험 (critical) |
+| 주 섹터 | 목표 + 허용 범위 초과 → 신규 매수 제한 검토 | 주의 (warning) |
+| 주 섹터 | 목표 − 허용 범위 미달 (부족액 표시) | 참고 (info) |
+| 섹터 그룹 | 구성 섹터 합산 비중이 점검 상한 초과 → 집중위험 재검토 | 위험 (critical) |
+| 종목 | 가족 전체 비중이 `single_holding_max_weight`(기본 30%) 초과 (같은 종목의 계좌별 행 합산) | 위험 (critical) |
+| 종목 | 종목 목표 대비 `holding_rebalance_pp`(기본 5%p) 이상 초과 → 리밸런싱 검토 | 위험 (critical) |
+| 종목 | 종목 목표 대비 `holding_buy_stop_pp`(기본 3%p) 이상 초과 → 신규 매수 중단 검토 | 주의 (warning) |
+| 종목 | 주 섹터가 없는 주식 위험자산(미분류) | 주의 (warning) |
+| 설정 | 자산군 또는 주 섹터 목표 합계가 100%가 아님 | 주의 (warning) |
+
+- 상태 판정 순서: 점검 상한 초과(`over_max`) → 목표 + 허용 범위 초과(`over`) → 목표 − 허용 범위 미달(`under`) → 그 외 `ok`.
+- 섹터 그룹은 상한 초과일 때만 경고를 만듭니다(목표 이탈은 상태값으로만 표시).
+- 종목 목표 비중(`target_weight`)은 설정한 종목에만 적용됩니다. 같은 종목의 여러 행에 넣으면 목표도 합산되므로 종목 전체 목표는 한 행에만 넣으세요.
+
+### 예제 데이터(seed)에 관한 주의
+
+보고서에는 종목별 보유 수량과 소유자·계좌 구분이 없어서 다음처럼 넣었습니다. 실제 값으로 갱신하세요.
+
+- 원화 평가액을 당시 환율(USD/KRW 1,363.6612, JPY/KRW 8.6039)로 나눠 보유 통화 평가액으로 저장 (수량 없음 → 가격 재평가 전 `quantity` 등록 필요)
+- 소유자는 모두 `가족 합산`, 계좌는 모두 미지정 (계좌 등록 후 종목을 계좌별 행으로 나누는 방법은 [docs/mcp.md 7장](docs/mcp.md#7-자주-쓰는-작업-흐름))
+- 섹터·자산군 합계에서 역산한 값: SOL AI반도체 ETF, Microsoft, Generate Biomedicines, 단기채 펀드, 원화 현금
+- 개별 금액을 알 수 없어 합쳐 둔 항목: `Clearway Energy + FirstEnergy`, `D-Wave + Rigetti`
+
+합계는 보고서와 1원 이내로 일치합니다(가족 전체 74,728,665원, 위험자산 64,841,318원).
+
+## 구조
+
+```
+example/   자산배분 전략 문서 (seed 데이터의 출처)
+docs/      MCP·GraphQL API 문서
+server/    Rust 서버 — Rocket + SeaORM(SQLite) + async-graphql + MCP
+web/       React + Vite + TypeScript 대시보드 (GraphQL 쿼리 한 번으로 화면 전체를 읽음)
+```
+
+서버 모듈 구성과 DB 스키마는 [server/README.md](server/README.md#5-코드-구조), 대시보드 구조는 [web/README.md](web/README.md#3-디렉터리-구조)에 있습니다.

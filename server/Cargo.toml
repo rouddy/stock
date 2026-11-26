@@ -1,0 +1,20 @@
+[package]
+name = "stock-portfolio"
+version = "0.1.0"
+edition = "2024"
+description = "가족 포트폴리오 비중/목표 관리 서버 (Rocket + SeaORM + GraphQL + MCP)"
+
+[dependencies]
+anyhow = "1.0"
+async-graphql = "7"
+async-graphql-rocket = "7"
+# updated_at 등 타임스탬프 생성용 (SQLite datetime('now')와 같은 UTC 형식)
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+# secrets feature는 켜지 않는다. private cookie를 쓰지 않는다.
+rocket = "0.5.2"
+# SQLite만 사용한다. 기본 feature(with-* 타입 지원 등)는 쓰지 않는다.
+sea-orm = { version = "2.0.4", default-features = false, features = ["macros", "runtime-tokio-rustls", "sqlx-sqlite"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+# MCP stdio 전송에 tokio::io::stdin/stdout이 필요하다.
+tokio = { version = "1", features = ["full"] }

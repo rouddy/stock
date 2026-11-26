@@ -1,0 +1,623 @@
+# stock-portfolio 서버
+
+포트폴리오 데이터를 저장하고 계산하는 Rust 서버입니다. 실행 파일 하나가 다음을 모두 제공합니다.
+
+- React 대시보드 정적 파일 (`/`)
+- 읽기 전용 GraphQL API (`/api/graphql`) — [docs/graphql.md](../docs/graphql.md)
+- MCP 서버 (HTTP `/mcp`, stdio `mcp` 명령) — [docs/mcp.md](../docs/mcp.md)
+
+프로젝트 전체 소개, 데이터 규칙(상태값·경고 규칙)은 [루트 README](../README.md)에 있습니다.
+
+- [1. 기술 스택](#1-기술-스택)
+- [2. 빌드와 실행](#2-빌드와-실행)
+- [3. CLI](#3-cli)
+- [4. 설정](#4-설정)
+- [5. 코드 구조](#5-코드-구조)
+- [6. 데이터베이스 스키마](#6-데이터베이스-스키마)
+- [7. 연결과 트랜잭션](#7-연결과-트랜잭션)
+- [8. 스키마 변경 (마이그레이션)](#8-스키마-변경-마이그레이션)
+- [9. 운영](#9-운영)
+- [10. 점검](#10-점검)
+
+## 1. 기술 스택
+
+| 영역 | 사용 | 비고 |
+|---|---|---|
+| 언어 | Rust, edition 2024 | **Rust 1.88 이상** (let-chain 사용). 개발 환경 1.95 |
+| 웹 서버 | Rocket 0.5.2 | 라우팅, 설정(figment), 정적 파일 |
+| ORM | SeaORM 2.0.4 | `sqlx-sqlite` 0.9 백엔드. SQLite 3.54는 번들되어 시스템 SQLite와 무관 |
+| GraphQL | async-graphql 7.2 + async-graphql-rocket | Query만 사용 |
+| MCP | 직접 구현 | JSON-RPC 2.0, 도구만 제공 ([이유](../docs/mcp.md#8-구현-메모)) |
+| 비동기 | tokio (Rocket 런타임) | stdio 입출력도 tokio 사용 |
+| 기타 | anyhow, serde / serde_json, chrono | chrono는 UTC 타임스탬프 생성과 날짜 검증용 |
+
+## 2. 빌드와 실행
+
+**모든 서버 명령은 이 디렉터리(`server/`)에서 실행합니다.** 설정의 상대 경로(`data/portfolio.db`, `../web/dist`)가
+실행 위치를 기준으로 풀리기 때문입니다([4.3](#43-경로-해석-주의)).
+
+```bash
+# 처음 한 번
+(cd ../web && npm install && npm run build)   # 대시보드 빌드 → ../web/dist
+cargo run -- seed                             # 예제 데이터로 DB 생성 → data/portfolio.db
+
+# 서버 실행 → http://127.0.0.1:8000
+cargo run
+
+# 배포용 빌드 → target/release/stock-portfolio
+cargo build --release
+```
+
+서버를 시작하면 표준 에러에 다음과 같은 안내가 나옵니다.
+
+```
+[db] data/portfolio.db
+[mcp] mcp_token 미설정 — /mcp 는 인증 없이 열려 있습니다 (로컬 전용으로 사용하세요)
+```
+
+DB 파일이 없으면 새로 만들고 스키마를 적용합니다. 종목이 하나도 없으면 `seed` 명령을 안내하는 줄이 추가로 나옵니다.
+
+## 3. CLI
+
+```
+stock-portfolio [명령] [옵션]
+```
+
+| 명령 | 동작 | 출력 |
+|---|---|---|
+| `serve` (생략 시 기본) | 웹 대시보드 + GraphQL + MCP(HTTP) 서버 실행 | Rocket 로그는 stdout, 앱 로그는 stderr |
+| `mcp` | MCP stdio 서버 실행. stdin이 닫히면 종료 | stdout에는 MCP 메시지만, 로그는 stderr |
+| `seed` | 예제 문서(2026-11-06 기준) 데이터 입력. **데이터가 있으면 거부** | 완료 메시지(종목 수) |
+| `seed --force` | 종목·계좌·섹터·그룹·변경 이력·추가 자산군·추가 환율을 지우고 다시 입력 | 같음 |
+| `schema` | GraphQL 스키마(SDL) 출력. DB에 접근하지 않음 | SDL |
+| `help`, `-h`, `--help` | 사용법 출력 | 사용법 |
+
+| 옵션 | 설명 |
+|---|---|
+| `--db <path>` | SQLite 파일 경로. `database_path` 설정보다 우선 |
+| `--force` | `seed`에서 기존 데이터를 덮어씀 |
+
+- 성공하면 종료 코드 `0`, 실패하면 `오류: ...`를 stderr에 쓰고 `1`로 끝납니다.
+- 알 수 없는 명령·옵션, 인자 개수 초과도 오류(`1`)입니다.
+- `seed --force`는 설정(`settings`)의 제목·날짜·한도 규칙·전략 메모도 예제 값으로 되돌리고, id 번호(`sqlite_sequence`)도 1부터 다시 시작합니다.
+
+## 4. 설정
+
+### 4.1 설정 소스와 우선순위
+
+설정은 Rocket의 figment로 읽으며, 아래쪽이 위쪽을 덮어씁니다.
+
+1. 코드 기본값 (아래 표의 '기본값')
+2. [`Rocket.toml`](Rocket.toml)의 `[default]` → 현재 프로필 섹션(`[debug]` 또는 `[release]`)
+3. 환경 변수 `ROCKET_<키 대문자>` (예: `ROCKET_PORT=9000`, `ROCKET_MCP_TOKEN=...`)
+4. CLI `--db` (`database_path`만)
+
+- **프로필**: debug 빌드(`cargo run`)는 `debug`, release 빌드는 `release`. `ROCKET_PROFILE`로 바꿀 수 있습니다.
+- **설정 파일 위치**: `ROCKET_CONFIG`로 지정할 수 있고, 기본값 `Rocket.toml`은 현재 디렉터리부터 상위 디렉터리로 올라가며 처음 찾은 파일을 씁니다.
+
+### 4.2 설정 키
+
+| 키 | 기본값 | 설명 |
+|---|---|---|
+| `address` | `127.0.0.1` | 바인드 주소. 외부에 열려면 `0.0.0.0` ([9.4](#94-외부-노출과-배포)) |
+| `port` | `8000` | 포트 |
+| `log_level` | debug `normal`, release `critical` | Rocket 로그 수준: `off` · `critical` · `normal` · `debug` |
+| `database_path` | `data/portfolio.db` | SQLite 파일. 디렉터리가 없으면 만듦 |
+| `static_dir` | `../web/dist` | 대시보드 빌드 결과물. `index.html`이 없으면 안내 페이지를 대신 보여 줌 |
+| `mcp_token` | 없음 | 설정하면 `/mcp`에 `Authorization: Bearer <token>` 필요 |
+| `mcp_allowed_origins` | `[]` | localhost 외에 `/mcp` 호출을 허용할 브라우저 Origin (`ROCKET_MCP_ALLOWED_ORIGINS='["https://..."]'`) |
+
+표의 마지막 네 키(`database_path` ~ `mcp_allowed_origins`)는 앱 전용 키로 `web.rs`의 `AppConfig`가 읽습니다. 나머지 Rocket 기본 키(`workers`, `limits`, `cli_colors` 등)도 그대로 쓸 수 있습니다.
+인증·Origin 검사의 자세한 동작은 [docs/mcp.md 3.2](../docs/mcp.md#32-인증과-origin-검사)를 보세요.
+
+### 4.3 경로 해석 주의
+
+`Rocket.toml`은 상위 디렉터리까지 찾아 올라가지만, **그 안의 상대 경로는 `Rocket.toml` 위치가 아니라 실행 위치 기준**입니다.
+예를 들어 `server/src`에서 실행하면 `server/Rocket.toml`을 찾고도 DB는 `server/src/data/portfolio.db`에 **새로** 만들어집니다.
+다른 위치에서 실행하거나 클라이언트가 프로세스를 띄우는 경우(stdio MCP)에는 절대 경로를 주세요.
+
+```bash
+./target/release/stock-portfolio --db /절대경로/portfolio.db                       # serve
+ROCKET_STATIC_DIR=/절대경로/web/dist ./target/release/stock-portfolio --db ...   # 정적 파일 경로까지
+```
+
+## 5. 코드 구조
+
+### 5.1 모듈
+
+```mermaid
+flowchart LR
+    browser["브라우저<br/>React 대시보드"]
+    client["MCP 클라이언트<br/>Claude Code·Desktop"]
+    subgraph proc["stock-portfolio 프로세스"]
+        web["web.rs<br/>Rocket 라우트·MCP 인증"]
+        gql["graphql.rs<br/>Query (읽기 전용)"]
+        mcp["mcp.rs<br/>JSON-RPC·도구 15개"]
+        summary["summary.rs<br/>비중·상태·경고 계산"]
+        ops["ops.rs<br/>쓰기 작업·검증·트랜잭션"]
+        model["model.rs<br/>도메인 타입·전체 로딩"]
+        entity["entity/*<br/>SeaORM 엔티티"]
+        db["db.rs<br/>연결·마이그레이션"]
+    end
+    sqlite[("SQLite<br/>data/portfolio.db")]
+    static[("web/dist<br/>정적 파일")]
+
+    browser -->|"POST /api/graphql"| web
+    browser -->|"GET /"| web
+    client -->|"POST /mcp"| web
+    client -.->|"stdio (mcp 명령)"| mcp
+    web --> gql
+    web --> mcp
+    web --> static
+    gql --> summary
+    mcp --> summary
+    mcp --> ops
+    gql --> ops
+    summary --> model
+    ops --> model
+    model --> entity
+    ops --> entity
+    entity --> sqlite
+    db --> sqlite
+```
+
+| 파일 | 역할 |
+|---|---|
+| [src/main.rs](src/main.rs) | CLI 파싱, 설정 로드, 명령 실행 (`#[rocket::main]`) |
+| [src/db.rs](src/db.rs) | SeaORM 연결 옵션(WAL·외래키·busy_timeout·연결 1개), `PRAGMA user_version` 마이그레이션 |
+| [src/entity/](src/entity/) | 테이블당 엔티티 1개 (`DeriveEntityModel`). 관계(Relation)는 비워 두고 조인은 Rust에서 함 |
+| [src/model.rs](src/model.rs) | 도메인 타입(`Settings`, `Sector` 등, GraphQL 타입 겸용)과 엔티티 변환, 테이블별 로딩, `load_portfolio` |
+| [src/summary.rs](src/summary.rs) | `compute(&Portfolio) -> Summary` — 비중·목표 금액·상태·경고 계산. **DB 접근이 없는 순수 함수** |
+| [src/ops.rs](src/ops.rs) | 쓰기 작업 전부(입력 구조체, 검증, 트랜잭션), `Strategy` 조회 |
+| [src/graphql.rs](src/graphql.rs) | GraphQL `Query` 루트, 스키마 생성, SDL 출력 |
+| [src/mcp.rs](src/mcp.rs) | MCP JSON-RPC 처리, 도구 정의(`tools/list`), 도구 실행, stdio 루프 |
+| [src/web.rs](src/web.rs) | 앱 설정(`AppConfig`), 라우트, MCP 인증 가드(`McpAccess`), Rocket 조립 |
+| [src/seed.rs](src/seed.rs) | 예제 문서 데이터 — `ops`의 쓰기 함수로 입력 |
+| [migrations/](migrations/) | 스키마 SQL (스키마의 원본) |
+
+### 5.2 라우트
+
+| 메서드 | 경로 | 핸들러 | 설명 |
+|---|---|---|---|
+| `POST` | `/api/graphql` | `graphql_post` | GraphQL. `Content-Type: application/json` 필요 |
+| `GET` | `/api/graphql?query=...` | `graphql_get` | GraphQL (쿼리 파라미터) |
+| `GET` | `/api/graphiql` | `graphiql` | GraphQL IDE |
+| `GET` | `/api/health` | `health` | `ok` — 생존 확인용 |
+| `POST` | `/mcp` | `mcp_post` | MCP JSON-RPC. `McpAccess` 가드(Origin → 토큰), 본문 최대 4 MiB |
+| `GET`, `DELETE` | `/mcp` | `mcp_get`, `mcp_delete` | `405` |
+| `GET` | `/<path..>` | `FileServer` (rank 10) | `static_dir`의 정적 파일. 빌드 결과가 없으면 `/`에 안내 페이지(`web_missing`) |
+
+정적 파일 서버는 rank 10이라 `/api/*`, `/mcp` 라우트가 먼저 매칭됩니다.
+
+### 5.3 요청 처리 흐름
+
+**읽기 — GraphQL `summary`**
+
+1. `graphql_post` → async-graphql가 쿼리를 검증하고 `Query::summary` 실행
+2. `model::load_portfolio` — 테이블 전체를 SELECT 9번으로 읽음(설정, 환율, 자산군, 섹터, 그룹, 그룹 구성, 섹터 이름, 계좌, 종목)
+3. `summary::compute` — 메모리에서 환산·집계·상태·경고 계산
+4. async-graphql가 요청한 필드만 골라 JSON으로 응답
+
+**쓰기 — MCP `upsert_holdings`**
+
+1. `McpAccess` 가드: Origin 검사 → 토큰 검사 (실패 시 `403`/`401`)
+2. `mcp_post`: 본문 읽기(4 MiB 제한) → `mcp::handle_raw` → `tools_call` → `run_tool`
+3. `ops::upsert_holdings`: 트랜잭션 시작 → 항목마다 검증·INSERT/UPDATE(필요하면 섹터 변경 이력 INSERT) → 커밋
+4. 커밋 후 전체를 다시 읽어 저장된 종목의 환산값을 계산해 응답
+
+데이터가 수십 건 규모라 캐시 없이 요청마다 전체를 읽습니다. 그래서 다른 프로세스(stdio MCP)가 바꾼 내용도 다음 요청에 바로 반영됩니다.
+
+## 6. 데이터베이스 스키마
+
+스키마의 원본은 [migrations/](migrations/)의 SQL([001_init.sql](migrations/001_init.sql), [002_accounts.sql](migrations/002_accounts.sql))이고, [src/entity/](src/entity/)는 이를 SeaORM에 옮겨 적은 것입니다.
+
+### 6.1 ERD
+
+```mermaid
+erDiagram
+    asset_classes ||--o{ holdings : "asset_class → code"
+    accounts |o--o{ holdings : "account_id → id (NULL = 계좌 미지정)"
+    fx_rates ||--o{ holdings : "currency → currency"
+    sectors |o--o{ holdings : "sector_id → id (equity만)"
+    sector_groups ||--o{ sector_group_members : "group_id → id"
+    sectors ||--o{ sector_group_members : "sector_id → id"
+    holdings |o..o{ sector_changes : "holding_id (논리 참조, FK 없음)"
+
+    settings {
+        INTEGER id PK "CHECK (id = 1), 단일 행"
+        TEXT title "기본 '가족 포트폴리오'"
+        TEXT base_currency "기본 'KRW'"
+        TEXT valuation_date "YYYY-MM-DD, NULL 가능"
+        TEXT strategy_revised_at "YYYY-MM-DD, NULL 가능"
+        REAL single_holding_max_weight "기본 30 (%)"
+        REAL holding_buy_stop_pp "기본 3 (%p)"
+        REAL holding_rebalance_pp "기본 5 (%p)"
+        REAL rebalance_band_pp "기본 5 (%p)"
+        TEXT notes "전략 메모 (markdown)"
+        TEXT updated_at "UTC"
+    }
+    fx_rates {
+        TEXT currency PK "USD, JPY ... (KRW = 1)"
+        REAL rate "CHECK (rate > 0), 1단위당 KRW"
+        TEXT updated_at "UTC"
+    }
+    asset_classes {
+        TEXT code PK "equity, cash, gold, bond"
+        TEXT name
+        REAL target_weight "가족 전체 대비 (%)"
+        REAL tolerance_pp "NULL = 기본 허용 범위"
+        INTEGER sort_order
+    }
+    sectors {
+        INTEGER id PK "AUTOINCREMENT"
+        TEXT name UK "COLLATE NOCASE"
+        TEXT description
+        REAL target_weight "위험자산 내 (%)"
+        REAL max_weight "점검 상한, NULL 가능"
+        REAL tolerance_pp "NULL 가능"
+        INTEGER sort_order
+    }
+    sector_groups {
+        INTEGER id PK "AUTOINCREMENT"
+        TEXT name UK "COLLATE NOCASE"
+        TEXT description
+        REAL target_weight "NULL 가능"
+        REAL max_weight "NULL 가능"
+    }
+    sector_group_members {
+        INTEGER group_id PK,FK "ON DELETE CASCADE"
+        INTEGER sector_id PK,FK "ON DELETE CASCADE"
+    }
+    accounts {
+        INTEGER id PK "AUTOINCREMENT"
+        TEXT company "증권회사, COLLATE NOCASE"
+        TEXT account_number "UK (company, account_number)"
+        TEXT account_type "general, isa, pension_savings, cma, gold"
+        TEXT created_at "UTC"
+        TEXT updated_at "UTC"
+    }
+    holdings {
+        INTEGER id PK "AUTOINCREMENT"
+        TEXT name
+        TEXT symbol "대문자, NULL 가능"
+        TEXT owner "기본 '가족'"
+        INTEGER account_id FK "NULL 가능"
+        TEXT asset_class FK "ON UPDATE CASCADE"
+        INTEGER sector_id FK "NULL 가능"
+        TEXT currency FK
+        REAL quantity "NULL 가능"
+        REAL price "보유 통화, NULL 가능"
+        REAL market_value "보유 통화 기준 평가액"
+        REAL target_weight "가족 전체 대비 (%), NULL 가능"
+        TEXT exposures "JSON 문자열 배열"
+        TEXT strategy_tags "JSON 문자열 배열"
+        TEXT note "NULL 가능"
+        TEXT created_at "UTC"
+        TEXT updated_at "UTC"
+    }
+    sector_changes {
+        INTEGER id PK "AUTOINCREMENT"
+        INTEGER holding_id "holdings.id (FK 없음)"
+        TEXT holding_name "변경 시점 이름"
+        TEXT from_sector "섹터 이름, NULL = 미분류"
+        TEXT to_sector "섹터 이름, NULL = 미분류"
+        TEXT reason
+        TEXT changed_at "UTC"
+    }
+```
+
+계층으로 보면 **자산군(Level 1) → 주 섹터(Level 2, `equity`만) → 종목(Level 3)** 이고, 섹터 그룹은 섹터 위에 겹쳐 놓은 점검선입니다.
+계좌는 이 계층과 별개로 종목 행이 **어느 증권 계좌에 있는지**를 나타냅니다. 같은 종목을 여러 계좌에 보유하면 `holdings`에 계좌마다 한 행이 생깁니다.
+`settings`는 다른 테이블과 연결되지 않는 단일 행입니다.
+
+### 6.2 테이블 상세
+
+표의 `NULL` 열은 NULL 허용 여부(✓ = 허용)입니다. 타임스탬프 기본값 `datetime('now')`는 UTC입니다.
+
+#### settings — 전역 설정 (단일 행)
+
+| 컬럼 | 타입 | NULL | 기본값 | 설명 |
+|---|---|---|---|---|
+| `id` | INTEGER PK | | — | `CHECK (id = 1)`. 항상 1 |
+| `title` | TEXT | | `'가족 포트폴리오'` | 대시보드 제목 |
+| `base_currency` | TEXT | | `'KRW'` | 표시용. 계산은 항상 원화 기준이며 바꾸는 기능은 없음 |
+| `valuation_date` | TEXT | ✓ | | 평가 기준일 `YYYY-MM-DD` |
+| `strategy_revised_at` | TEXT | ✓ | | 자산배분 전략 개정일 `YYYY-MM-DD` |
+| `single_holding_max_weight` | REAL | | `30` | 단일 종목 가족 전체 비중 상한(%) |
+| `holding_buy_stop_pp` | REAL | | `3` | 종목 목표 초과 시 신규 매수 중단 검토(%p) |
+| `holding_rebalance_pp` | REAL | | `5` | 종목 목표 초과 시 리밸런싱 검토(%p) |
+| `rebalance_band_pp` | REAL | | `5` | 자산군·섹터·그룹 기본 허용 범위(%p) |
+| `notes` | TEXT | | `''` | 전략 원칙·점검 규칙 (markdown) |
+| `updated_at` | TEXT | | `datetime('now')` | 마지막 수정 시각 |
+
+#### fx_rates — 환율
+
+| 컬럼 | 타입 | NULL | 기본값 | 설명 |
+|---|---|---|---|---|
+| `currency` | TEXT PK | | — | 3자리 대문자 통화 코드 |
+| `rate` | REAL | | — | 1 단위당 KRW. `CHECK (rate > 0)` |
+| `updated_at` | TEXT | | `datetime('now')` | |
+
+`KRW` 행(rate = 1)은 마이그레이션이 넣고, 앱은 KRW 환율 변경을 거부합니다. 환율을 지우는 기능은 없습니다.
+
+#### asset_classes — Level 1 자산군
+
+| 컬럼 | 타입 | NULL | 기본값 | 설명 |
+|---|---|---|---|---|
+| `code` | TEXT PK | | — | 영문 소문자·숫자·`_`. `equity`만 주 섹터를 가짐 |
+| `name` | TEXT | | — | 표시 이름 |
+| `target_weight` | REAL | | `0` | 가족 전체 대비 목표(%) |
+| `tolerance_pp` | REAL | ✓ | | 허용 범위(%p). NULL이면 `settings.rebalance_band_pp` |
+| `sort_order` | INTEGER | | `0` | 표시 순서 (대시보드 색상 순서도 이 순서) |
+
+#### sectors — Level 2 주 섹터
+
+| 컬럼 | 타입 | NULL | 기본값 | 설명 |
+|---|---|---|---|---|
+| `id` | INTEGER PK | | AUTOINCREMENT | |
+| `name` | TEXT | | — | `UNIQUE COLLATE NOCASE` — 대소문자만 다른 이름 금지 |
+| `description` | TEXT | | `''` | 분류 기준 설명 |
+| `target_weight` | REAL | | `0` | **주식 위험자산 내** 목표(%) |
+| `max_weight` | REAL | ✓ | | 위험자산 내 점검 상한(%) |
+| `tolerance_pp` | REAL | ✓ | | 허용 범위(%p) |
+| `sort_order` | INTEGER | | `0` | 표시 순서 |
+
+#### sector_groups / sector_group_members — 섹터 합산 점검
+
+| 컬럼 | 타입 | NULL | 기본값 | 설명 |
+|---|---|---|---|---|
+| `sector_groups.id` | INTEGER PK | | AUTOINCREMENT | |
+| `sector_groups.name` | TEXT | | — | `UNIQUE COLLATE NOCASE` |
+| `sector_groups.description` | TEXT | | `''` | |
+| `sector_groups.target_weight` | REAL | ✓ | | 위험자산 내 합산 목표(%) |
+| `sector_groups.max_weight` | REAL | ✓ | | 위험자산 내 합산 점검 상한(%) |
+| `sector_group_members.group_id` | INTEGER | | — | PK, FK → `sector_groups.id` `ON DELETE CASCADE` |
+| `sector_group_members.sector_id` | INTEGER | | — | PK, FK → `sectors.id` `ON DELETE CASCADE` |
+
+#### accounts — 증권 계좌
+
+| 컬럼 | 타입 | NULL | 기본값 | 설명 |
+|---|---|---|---|---|
+| `id` | INTEGER PK | | AUTOINCREMENT | |
+| `company` | TEXT | | — | 증권회사. `COLLATE NOCASE` |
+| `account_number` | TEXT | | — | 계좌번호. 입력한 형식 그대로 저장 |
+| `account_type` | TEXT | | — | 계좌 종류. `CHECK`로 아래 5개만 허용 |
+| `created_at`, `updated_at` | TEXT | | `datetime('now')` | 앱이 쓰기마다 `updated_at`을 갱신 |
+
+제약: `UNIQUE (company, account_number)`.
+
+| `account_type` | 이름 |
+|---|---|
+| `general` | 종합 |
+| `isa` | ISA |
+| `pension_savings` | 연금저축 |
+| `cma` | CMA |
+| `gold` | 금거래 |
+
+계좌번호는 표시용 형식(하이픈 등)을 그대로 두고, 같은 계좌인지는 앱이 하이픈·공백을 빼고 비교합니다([6.4](#64-무결성-db와-애플리케이션의-역할)).
+
+#### holdings — 보유 종목 (계좌별 한 행)
+
+| 컬럼 | 타입 | NULL | 기본값 | 설명 |
+|---|---|---|---|---|
+| `id` | INTEGER PK | | AUTOINCREMENT | |
+| `name` | TEXT | | — | 종목명 |
+| `symbol` | TEXT | ✓ | | 티커. 앱이 대문자로 저장. 가격 일괄 갱신 시 매칭 키이자, 여러 계좌의 같은 종목을 묶는 키 |
+| `owner` | TEXT | | `'가족'` | 소유자 |
+| `account_id` | INTEGER | ✓ | | FK → `accounts.id`. NULL = 계좌 미지정(은행 예금·실물 금 등). 2번 마이그레이션에서 추가되어 테이블 맨 끝 컬럼 |
+| `asset_class` | TEXT | | — | FK → `asset_classes.code` `ON UPDATE CASCADE` |
+| `sector_id` | INTEGER | ✓ | | FK → `sectors.id`. `equity` 종목만 값을 가짐 |
+| `currency` | TEXT | | — | FK → `fx_rates.currency` |
+| `quantity` | REAL | ✓ | | 보유 수량 |
+| `price` | REAL | ✓ | | 보유 통화 기준 가격 |
+| `market_value` | REAL | | — | 보유 통화 기준 평가액. 수량·가격이 모두 있으면 앱이 곱으로 맞춤 |
+| `target_weight` | REAL | ✓ | | Level 3 종목 목표(가족 전체 대비 %) |
+| `exposures` | TEXT | | `'[]'` | 보조 노출 태그, JSON 문자열 배열 |
+| `strategy_tags` | TEXT | | `'[]'` | 전략 태그, JSON 문자열 배열 |
+| `note` | TEXT | ✓ | | 분류 이유·메모 |
+| `created_at`, `updated_at` | TEXT | | `datetime('now')` | 앱이 쓰기마다 `updated_at`을 갱신 |
+
+인덱스: `idx_holdings_sector (sector_id)`, `idx_holdings_symbol (symbol)`, `idx_holdings_account (account_id)`.
+
+#### sector_changes — 주 섹터 변경 이력
+
+| 컬럼 | 타입 | NULL | 기본값 | 설명 |
+|---|---|---|---|---|
+| `id` | INTEGER PK | | AUTOINCREMENT | |
+| `holding_id` | INTEGER | | — | 종목 id. **FK 없음** — 종목을 지워도 이력을 남기기 위해 |
+| `holding_name` | TEXT | | — | 변경 시점의 종목명 |
+| `from_sector`, `to_sector` | TEXT | ✓ | | 변경 시점의 **섹터 이름** 스냅샷. NULL = 미분류 |
+| `reason` | TEXT | | — | 변경 사유 (앱에서 필수) |
+| `changed_at` | TEXT | | `datetime('now')` | |
+
+이력은 섹터를 id가 아닌 이름으로 남기므로, 나중에 섹터 이름을 바꾸거나 지워도 당시 기록이 그대로 읽힙니다.
+
+### 6.3 마이그레이션이 넣는 기본 행
+
+| 테이블 | 행 |
+|---|---|
+| `settings` | `id = 1` (나머지는 기본값) |
+| `fx_rates` | `KRW`, rate `1` |
+| `asset_classes` | `equity`(주식 위험자산, 1) · `cash`(현금, 2) · `gold`(금, 3) · `bond`(채권, 4) — 목표 비중은 모두 0 |
+
+목표 비중, 섹터, 그룹, 다른 환율, 종목은 `seed` 명령이나 MCP 도구로 넣습니다.
+
+### 6.4 무결성: DB와 애플리케이션의 역할
+
+| 규칙 | 보장하는 곳 |
+|---|---|
+| `settings`는 한 행 | DB `CHECK` |
+| 환율 > 0 | DB `CHECK` + 앱 |
+| 섹터·그룹 이름 중복 금지(대소문자 무시) | DB `UNIQUE COLLATE NOCASE` + 앱 사전 검사(오류 메시지) |
+| 종목의 자산군·통화·섹터가 존재 | DB 외래키 + 앱 사전 검사 |
+| 종목이 있는 자산군·섹터·통화·계좌는 삭제 불가 | DB 외래키(NO ACTION) + 앱 사전 검사 |
+| 종목의 계좌가 존재 | DB 외래키 + 앱 사전 검사 |
+| 계좌 종류는 5개 코드 중 하나 | DB `CHECK` + 앱(코드 또는 한글 이름을 코드로 변환) |
+| 계좌 중복 금지 | DB `UNIQUE (company, account_number)` + 앱(증권회사 대소문자·계좌번호 하이픈/공백 무시) |
+| 같은 종목(티커, 없으면 이름)의 행끼리 계좌 중복 없음, 분류 일치 | 앱 — 강제하지 않고 `warnings`로만 알림 |
+| 그룹·섹터 삭제 시 그룹 구성 행 정리 | DB `ON DELETE CASCADE` (앱도 먼저 지움) |
+| 주 섹터는 `equity` 종목만 | 앱 |
+| 비중 0~100, 수량·가격 ≥ 0, 날짜 형식, 통화 코드 형식 | 앱 |
+| `symbol` 대문자, 태그 공백·중복 제거 | 앱 |
+| `market_value = quantity × price` | 앱 |
+| 섹터 변경 시 사유 필수 + 이력 기록 | 앱 (한 트랜잭션) |
+| KRW 환율 = 1, `equity` 자산군 삭제 금지 | 앱 |
+| 목표 합계 100% | 강제하지 않음 — 경고만 |
+
+앱 규칙은 MCP 도구(`ops.rs`)를 거칠 때만 지켜집니다. `sqlite3`로 직접 고치면 이 규칙을 우회하게 되므로 가능하면 MCP 도구를 쓰세요.
+직접 고쳐야 한다면 `sqlite3` 세션마다 `PRAGMA foreign_keys = ON;`을 먼저 실행하세요(SQLite 기본값은 OFF).
+
+### 6.5 값 표현
+
+| 항목 | 저장 방식 |
+|---|---|
+| 금액·비중 | `REAL` (f64). 원화 반올림은 응답을 만들 때만 함 |
+| 날짜 | `TEXT` `YYYY-MM-DD` |
+| 시각 | `TEXT` UTC `YYYY-MM-DD HH:MM:SS` (DB 기본값 `datetime('now')`와 앱의 `chrono::Utc::now()`가 같은 형식) |
+| 태그 | `TEXT`에 JSON 배열. 읽을 때 파싱에 실패하면 빈 배열로 취급 |
+| id | `INTEGER PRIMARY KEY AUTOINCREMENT` — 지운 id를 재사용하지 않음 (`seed --force`만 초기화) |
+
+## 7. 연결과 트랜잭션
+
+[src/db.rs](src/db.rs)의 연결 설정:
+
+| 설정 | 값 | 이유 |
+|---|---|---|
+| `max_connections` / `min_connections` | 1 / 1 | 쓰기 트랜잭션이 "읽고 나서 쓰기"를 하므로, 연결이 여러 개면 동시에 쓰기로 올라가면서 `SQLITE_BUSY`가 날 수 있음. 프로세스 안에서는 연결 하나로 직렬화 |
+| `journal_mode` | WAL | 웹 서버와 stdio MCP 프로세스가 같은 파일을 동시에 사용. 읽기가 쓰기를 막지 않음 |
+| `busy_timeout` | 5초 | 다른 프로세스가 쓰는 중이면 최대 5초 기다림 |
+| `foreign_keys` | ON | 연결마다 켬 |
+| `create_if_missing` | true | 파일이 없으면 생성 |
+| sqlx 쿼리 로그 | 끔 | Rocket 로그에 SQL이 섞이지 않게 |
+
+- **쓰기 도구 호출 하나 = 트랜잭션 하나**입니다(`db.begin()` → 작업 → `commit()`). 중간에 `?`로 빠져나가면 `DatabaseTransaction`이 drop되면서 롤백됩니다.
+- 트랜잭션 안의 모든 조회·쓰기는 `&txn`을 씁니다. 연결이 하나뿐이라 트랜잭션 중에 `db`(풀)를 쓰면 연결을 기다리다 막힙니다.
+  그래서 `model.rs`, `ops.rs`의 함수는 `C: ConnectionTrait` 제네릭으로 어느 쪽이든 받게 되어 있습니다.
+- 읽기 요청은 트랜잭션 없이 실행합니다. 요청이 몰리면 연결 하나를 순서대로 씁니다(요청당 수 ms 수준).
+
+## 8. 스키마 변경 (마이그레이션)
+
+시작할 때 `PRAGMA user_version`을 읽고, `db.rs`의 `MIGRATIONS` 배열에서 아직 적용하지 않은 SQL을 순서대로 실행합니다.
+각 마이그레이션은 SQL 실행과 `user_version` 갱신을 한 트랜잭션으로 하므로, 실패하면 그 버전은 적용되지 않고 서버가 시작하지 않습니다.
+
+```rust
+const MIGRATIONS: &[&str] = &[
+    include_str!("../migrations/001_init.sql"),     // user_version 1
+    include_str!("../migrations/002_accounts.sql"), // user_version 2: 계좌 테이블, holdings.account_id
+    // include_str!("../migrations/003_....sql"),   // user_version 3
+];
+```
+
+| 버전 | 파일 | 내용 |
+|---|---|---|
+| 1 | [001_init.sql](migrations/001_init.sql) | 초기 스키마와 기본 행 |
+| 2 | [002_accounts.sql](migrations/002_accounts.sql) | `accounts` 테이블, `holdings.account_id`(FK, NULL 허용) + 인덱스. 기존 종목은 모두 계좌 미지정 |
+
+**규칙**
+
+- 이미 배포한(다른 DB에 적용된) SQL 파일은 **고치지 말고** 새 파일을 추가합니다. 적용된 버전은 다시 실행하지 않습니다.
+- SQLite의 `ALTER TABLE`로는 컬럼 추가, 이름 변경, 삭제(PK·UNIQUE·외래키·인덱스·CHECK에 걸리지 않은 컬럼만)까지 됩니다.
+  컬럼 타입이나 제약을 바꾸려면 새 테이블 생성 → 데이터 복사 → 기존 테이블 삭제 → 이름 변경 순서로 다시 만들어야 합니다.
+  이때 외래키로 참조되는 테이블이면 마이그레이션 SQL 안에서 `PRAGMA foreign_keys`를 바꿀 수 없으므로(트랜잭션 안에서는 무시됨) 참조 무결성을 직접 확인하세요.
+- `NOT NULL` 컬럼을 추가할 때는 `DEFAULT`가 있어야 기존 행에 적용됩니다.
+
+**예: 종목에 매입 단가 컬럼 추가**
+
+```sql
+-- migrations/003_add_holding_avg_cost.sql
+ALTER TABLE holdings ADD COLUMN avg_cost REAL;
+```
+
+수정 체크리스트 (`002_accounts.sql`도 이 순서로 반영했습니다):
+
+1. `migrations/003_add_holding_avg_cost.sql` 작성, `db.rs`의 `MIGRATIONS`에 추가
+2. `entity/holding.rs`의 `Model`에 `pub avg_cost: Option<f64>` 추가
+3. `model.rs`의 `Holding`과 `From<holding::Model>`에 필드 추가
+4. `ops.rs`: `HoldingInput`에 입력 필드, `upsert_one`에 병합 로직, `holding::ActiveModel { ... }` 리터럴에 컬럼 추가
+   — ActiveModel을 모든 필드를 적어 만들기 때문에, 빠뜨리면 **컴파일 오류**로 알려 줍니다
+5. 응답에 보이려면 `summary.rs`의 `HoldingView`에 필드 추가 → MCP와 GraphQL에 함께 반영
+6. `mcp.rs`의 `upsert_holdings` `inputSchema`에 필드 설명 추가
+7. 대시보드에서 쓰면 `web/src/api.ts`의 쿼리와 타입 수정
+8. 문서: 이 파일의 ERD와 테이블 상세, [docs/mcp.md](../docs/mcp.md), [docs/graphql.md](../docs/graphql.md) 부록(`cargo run -q -- schema`)
+
+새 버전 바이너리는 예전 DB를 자동으로 올리지만, 반대로 새 DB를 예전 바이너리로 여는 것(다운그레이드)은 지원하지 않습니다.
+
+## 9. 운영
+
+### 9.1 백업
+
+서버가 실행 중이어도 SQLite 온라인 백업으로 일관된 사본을 만들 수 있습니다(macOS 기본 `sqlite3` 사용).
+
+```bash
+sqlite3 data/portfolio.db ".backup data/backup-$(date +%Y%m%d).db"
+```
+
+WAL 모드라서 DB 파일(`portfolio.db`)만 `cp`하면 아직 체크포인트되지 않은 최근 변경(`portfolio.db-wal`)이 빠질 수 있습니다. 백업은 `.backup`을 쓰세요.
+
+### 9.2 복구와 점검
+
+```bash
+# 1) 서버와 stdio MCP 프로세스를 모두 종료
+# 2) 백업으로 교체하고, 이전 DB의 WAL/SHM 파일을 지움 (남아 있으면 새 파일에 잘못 적용될 수 있음)
+cp data/backup-20261113.db data/portfolio.db
+rm -f data/portfolio.db-wal data/portfolio.db-shm
+# 3) 무결성 확인 (둘 다 ok / 빈 출력이면 정상)
+sqlite3 data/portfolio.db "PRAGMA integrity_check; PRAGMA foreign_key_check;"
+```
+
+### 9.3 데이터 초기화
+
+```bash
+cargo run -- seed --force        # 예제 데이터로 되돌리기 (스키마는 유지)
+rm data/portfolio.db*            # 완전히 비우기 — 다음 실행 때 빈 스키마로 다시 생성
+```
+
+### 9.4 외부 노출과 배포
+
+- release 빌드: `cargo build --release` → `target/release/stock-portfolio`. 실행에 필요한 것은 바이너리, `Rocket.toml`(또는 환경 변수),
+  `web/dist`, DB 디렉터리입니다. Docker 이미지는 아직 없습니다.
+- 다른 컴퓨터에서 접속하게 하려면 `address = "0.0.0.0"`으로 바꾸고 **반드시 `mcp_token`을 설정**하세요.
+  `/api/graphql`과 대시보드는 인증이 없으므로 리버스 프록시(HTTPS, 접근 제한) 뒤에 두는 것을 권장합니다.
+
+```bash
+ROCKET_ADDRESS=0.0.0.0 \
+ROCKET_MCP_TOKEN='긴-무작위-문자열' \
+ROCKET_STATIC_DIR=/opt/stock/web/dist \
+./target/release/stock-portfolio --db /var/lib/stock/portfolio.db
+```
+
+### 9.5 로그
+
+| 출처 | 출력 | 예 |
+|---|---|---|
+| Rocket (요청·라우트·시작 정보) | stdout | `POST /api/graphql application/json:` `>> Matched: (graphql_post) ...` |
+| 앱 | stderr | `[db] 경로`, `[mcp] mcp_token 미설정 ...`, `[web] ... 안내 페이지`, `[graphql] 오류: ...` |
+| stdio MCP | stderr만 | `[stock-portfolio] MCP stdio 서버 시작` |
+
+Rocket 로그 양은 `log_level`(또는 `ROCKET_LOG_LEVEL`)로 조절합니다. release 빌드 기본값은 `critical`이라 요청 로그가 나오지 않습니다.
+요청 로그의 `I/O Error: NotFound`는 정적 파일 서버가 없는 경로를 받은 것(404)이라 문제가 아닙니다.
+
+## 10. 점검
+
+자동화된 테스트(`#[test]`)는 아직 없습니다. 비중·경고 계산(`summary.rs`)은 DB 없이 `Portfolio` 값만으로 동작하므로 단위 테스트를 붙이기 쉬운 곳입니다.
+
+수정 후 확인 순서:
+
+```bash
+cargo clippy                                     # 경고 0개 유지
+
+# 임시 DB로 seed와 계산 결과 확인 (실제 DB는 건드리지 않음)
+rm -f /tmp/smoke.db*
+cargo run -q -- seed --db /tmp/smoke.db
+echo '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"get_portfolio_summary"}}' \
+  | cargo run -q -- mcp --db /tmp/smoke.db 2>/dev/null
+# → total_value 74728665, equity_value 64841318 (예제 문서와 1원 이내)
+
+# 서버 엔드포인트
+curl -s localhost:8000/api/health                                            # ok
+curl -s -X POST localhost:8000/api/graphql -H 'Content-Type: application/json' \
+  -d '{"query":"{ summary { totalValue holdingCount } }"}'
+curl -s -X POST localhost:8000/mcp -d '{"jsonrpc":"2.0","id":1,"method":"ping"}'  # {"result":{}}
+```
+
+GraphQL 타입을 바꿨다면 `cargo run -q -- schema`로 [docs/graphql.md](../docs/graphql.md#부록-전체-스키마-sdl) 부록도 갱신하세요.

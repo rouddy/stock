@@ -1,0 +1,824 @@
+# GraphQL API
+
+웹 대시보드가 쓰는 **읽기 전용** API 문서입니다. 데이터 변경은 [MCP 도구](mcp.md)로만 합니다.
+상태값·경고·목표 금액 계산 규칙은 [README의 데이터 규칙](../README.md#데이터-규칙)을 참고하세요.
+
+- [1. 개요](#1-개요)
+- [2. 요청 방법](#2-요청-방법)
+- [3. Query 레퍼런스](#3-query-레퍼런스)
+- [4. 주요 타입](#4-주요-타입)
+- [5. 값 규칙](#5-값-규칙)
+- [6. 예시 쿼리](#6-예시-쿼리)
+- [7. MCP 응답과의 대응](#7-mcp-응답과의-대응)
+- [8. 개발 메모](#8-개발-메모)
+- [부록: 전체 스키마 (SDL)](#부록-전체-스키마-sdl)
+
+## 1. 개요
+
+| 항목 | 값 |
+|---|---|
+| 엔드포인트 | `POST /api/graphql` (GET도 지원) |
+| GraphQL IDE | <http://127.0.0.1:8000/api/graphiql> (GraphiQL — 스키마 탐색, 자동완성, 쿼리 실행) |
+| 루트 타입 | `Query`만 있음. Mutation·Subscription 없음 |
+| 인증 | 없음 |
+| CORS | 설정하지 않음 — 같은 출처(서버가 제공하는 대시보드)나 Vite 개발 서버 프록시에서만 브라우저 호출 가능 |
+| 구현 | async-graphql 7 + async-graphql-rocket ([server/src/graphql.rs](../server/src/graphql.rs)) |
+
+- 계산 결과는 MCP의 `get_portfolio_summary` 등과 **같은 코드**에서 나옵니다. 필드 이름 표기만 다릅니다([7장](#7-mcp-응답과의-대응)).
+- 요청마다 DB에서 전체 포트폴리오를 읽어 계산합니다(수십 종목 규모라 캐시하지 않음). MCP로 바꾼 내용은 다음 요청부터 바로 반영됩니다.
+- 인증이 없으므로 서버를 외부에 노출할 때는 리버스 프록시에서 접근을 제한하세요([MCP 문서 3.2](mcp.md#32-인증과-origin-검사)).
+
+## 2. 요청 방법
+
+### POST (권장)
+
+```bash
+curl -s -X POST http://127.0.0.1:8000/api/graphql \
+  -H 'Content-Type: application/json' \
+  -d '{"query":"query($n: Int!) { summary { totalValue } sectorChanges(limit: $n) { holdingName reason } }","variables":{"n":5}}'
+```
+
+- 본문: `{"query": "...", "variables": {...}, "operationName": "..."}` (`variables`, `operationName`은 선택)
+- **`Content-Type: application/json` 헤더가 필수입니다.** 없으면 라우트가 매칭되지 않아 `404`를 응답합니다.
+- 배치 요청(JSON 배열)은 지원하지 않습니다(`400`). 여러 데이터가 필요하면 한 쿼리에 필드를 함께 적으세요.
+
+### GET
+
+```bash
+curl -s -G http://127.0.0.1:8000/api/graphql \
+  --data-urlencode 'query=query($n: Int!) { sectorChanges(limit: $n) { id } }' \
+  --data-urlencode 'variables={"n":5}'
+```
+
+쿼리 파라미터는 `query`, `variables`(JSON 문자열), `operationName`입니다.
+
+### 응답
+
+성공하면 `data`에 결과가 들어갑니다.
+
+```json
+{"data":{"holdings":[{"name":"Nintendo","valueKrw":2110881.0,"weight":2.82,"weightInEquity":3.26,"sector":"IP / Content"}]}}
+```
+
+오류가 나면 HTTP 상태는 `200`이고 `errors` 배열이 들어갑니다.
+
+| 상황 | 예 |
+|---|---|
+| 없는 필드 | `{"data":null,"errors":[{"message":"Unknown field \"nope\" on type \"Summary\".","locations":[{"line":1,"column":13}]}]}` |
+| 인자 검증 실패 | `{"data":null,"errors":[{"message":"Failed to parse \"Int\": the value is 0, must be greater than or equal to 1","locations":[{"line":1,"column":24}],"path":["sectorChanges"]}]}` |
+| mutation 요청 | `{"data":null,"errors":[{"message":"Schema is not configured for mutations.", ...}]}` |
+| DB 오류 | `message`에 원인 체인 전체가 들어가고, 서버 로그(stderr)에 `[graphql] 오류: ...`가 남음 |
+
+## 3. Query 레퍼런스
+
+| Query | 인자 | 반환 | 대응 MCP 도구 |
+|---|---|---|---|
+| `summary` | — | `Summary!` | `get_portfolio_summary` |
+| `holdings` | `assetClass`, `sector`, `owner`, `query` (`String`), `accountId: Int`, `accountType: AccountType` (모두 선택) | `[HoldingView!]!` | `list_holdings` |
+| `accounts` | — | `[AccountView!]!` | `list_accounts` |
+| `strategy` | — | `Strategy!` | `get_strategy` |
+| `sectorChanges` | `holdingId: Int`, `limit: Int! = 50` | `[SectorChange!]!` | `get_sector_change_history` |
+
+### summary
+
+현재 포트폴리오 상태 전체입니다: 총 평가액, 자산군·주 섹터별 현재 vs 목표(목표 금액, 차액, 상태), 섹터 그룹 합산 점검,
+소유자별·계좌별 합계, 보조 노출·전략 태그 집계, 상위 10개 종목(같은 종목은 계좌 합산), 경고. 필드 설명은 [4장](#4-주요-타입)을 보세요.
+
+### holdings
+
+종목을 원화 평가액 내림차순으로 돌려줍니다. 종목은 **계좌별 한 행**입니다(같은 종목을 두 계좌에 보유하면 두 행).
+
+| 인자 | 일치 방식 |
+|---|---|
+| `assetClass` | 자산군 코드 정확히 일치 (`equity`, `cash`, `gold`, `bond` 등, 대소문자 무시) |
+| `sector` | 주 섹터 이름 정확히 일치 (대소문자 무시). 다른 자산군 종목은 섹터가 없으므로 빠짐 |
+| `owner` | 소유자 정확히 일치 |
+| `accountId` | 이 계좌의 종목만 |
+| `accountType` | 계좌 종류가 일치하는 종목만 (`AccountType` enum) |
+| `query` | 종목명·티커·메모에 부분 일치 (대소문자 무시) |
+
+빈 문자열은 필터를 적용하지 않은 것과 같습니다. 여러 인자를 주면 모두 만족하는 종목만 돌려줍니다.
+`weight`는 필터와 무관하게 **가족 전체 대비** 비중입니다.
+
+### accounts
+
+등록된 증권 계좌를 원화 평가액 내림차순으로 돌려줍니다(종목이 없는 계좌 포함). 계좌가 지정되지 않은 종목 금액은
+`summary.unassignedAccountValue`에 있습니다. 필드는 [AccountView](#accountview)를 보세요.
+
+### strategy
+
+목표 설정입니다: 자산군 목표(`assetClasses`), 주 섹터 목표(`sectors`), 섹터 그룹(`sectorGroups`), 각 목표 합계, 환율, 설정(`settings` — 한도 규칙, 전략 메모 `notes`).
+현재 금액은 들어 있지 않습니다. 현재 vs 목표 비교는 `summary`를 쓰세요.
+
+### sectorChanges
+
+주 섹터 변경 이력을 최신순으로 돌려줍니다. `limit`은 1~500이며 범위를 벗어나면 검증 오류입니다
+(MCP 도구는 범위로 잘라서 적용하는 것과 다름). 종목을 삭제해도 이력은 남습니다.
+
+## 4. 주요 타입
+
+모든 타입과 필드는 [부록 SDL](#부록-전체-스키마-sdl)에 있습니다. 여기서는 의미 해석이 필요한 타입만 정리합니다.
+
+### Summary
+
+| 필드 | 설명 |
+|---|---|
+| `settings` | `Settings` — 제목, 평가 기준일, 전략 개정일, 한도 규칙, 전략 메모 |
+| `fxRates` | `[FxRate]` — 통화별 1 단위당 KRW. KRW가 맨 앞 |
+| `totalValue`, `equityValue` | 가족 전체 / 주식 위험자산 원화 평가액 |
+| `holdingCount` | 종목 행 수 (같은 종목을 여러 계좌에 나눠 보유하면 계좌마다 1개) |
+| `assetClasses` | `[AssetClassView]` — 자산군별 현재 vs 목표 |
+| `assetClassTargetSum`, `sectorTargetSum` | 목표 합계 (100이 아니면 `CONFIG` 경고) |
+| `sectors` | `[SectorView]` — 주 섹터별 현재 vs 목표 |
+| `unclassifiedEquityValue` | 주 섹터가 없는 주식 위험자산 금액 |
+| `sectorGroups` | `[SectorGroupView]` — 섹터 합산 점검 |
+| `owners` | `[OwnerView]` — 소유자별 금액·비중 (금액 내림차순) |
+| `accounts` | `[AccountView]` — 계좌별 금액·비중 (금액 내림차순). `accounts` Query와 같음 |
+| `unassignedAccountValue` | 계좌가 지정되지 않은 종목 금액 |
+| `exposures`, `strategyTags` | `[TagView]` — 태그별 금액·비중·종목. 한 종목이 여러 태그에 들어가므로 합계가 100%가 아님 |
+| `topHoldings` | `[TopHolding]` — 상위 10개 종목. **같은 종목의 계좌별 행을 합산**(티커, 없으면 종목명 기준). `id`는 평가액이 가장 큰 행, `holdingIds`는 합친 행 전체 |
+| `alerts` | `[Alert]` — `CRITICAL` → `WARNING` → `INFO` 순 |
+
+### AssetClassView / SectorView
+
+| 필드 | AssetClassView | SectorView |
+|---|---|---|
+| `currentValue` | 현재 금액 | 현재 금액 |
+| `currentWeight` / `weightInEquity` | 가족 전체 대비 비중 | 위험자산 내 비중 |
+| `weightInTotal` | — | 가족 전체 대비 비중 |
+| `targetWeight` | 가족 전체 대비 목표 | **위험자산 내** 목표 |
+| `targetWeightInTotal` | — | 가족 전체 기준 목표 = 위험자산 목표 × 섹터 목표 |
+| `targetValue` | 가족 전체 × 목표 | 가족 전체 × 위험자산 목표 × 섹터 목표 |
+| `gapValue` | 목표 금액 − 현재 금액 (**양수 = 부족**, 음수 = 초과) | 같음 |
+| `diffPp` | 현재 − 목표 (%p) | 위험자산 내 현재 − 목표 (%p) |
+| `maxWeight` | — | 위험자산 내 점검 상한 (`null`이면 없음) |
+| `tolerancePp` | 적용된 허용 범위 (항목 값 또는 기본값) | 같음 |
+| `status` | `Status` | `Status` |
+| `holdings` | — | 섹터에 속한 종목 이름 (여러 계좌에 있어도 한 번만) |
+
+섹터의 목표 금액은 **현재 위험자산 금액이 아니라 가족 전체 평가액**을 기준으로 계산합니다(전략 문서 5.2의 공식).
+그래서 섹터 목표 합계가 100%이면 섹터 `targetValue`의 합은 위험자산 현재 금액이 아니라 `totalValue × 위험자산 목표`가 됩니다.
+
+### SectorGroupView
+
+`weightInEquity`는 구성 섹터의 위험자산 내 비중 합입니다. `targetWeight`·`maxWeight`는 없을 수 있고,
+`status`는 상한 초과(`OVER_MAX`)를 먼저 보고 그다음 목표 ± `settings.rebalanceBandPp`로 판정합니다.
+
+### HoldingView
+
+| 필드 | 설명 |
+|---|---|
+| `id`, `name`, `symbol`, `owner`, `note` | 기본 정보 (`symbol`은 대문자) |
+| `accountId`, `account`, `accountType` | 보유 계좌 id, 표시 이름(`미래에셋증권 ISA 123-45-678901`), 종류. 계좌 미지정이면 모두 `null` |
+| `assetClass`, `assetClassName` | 자산군 코드와 이름 |
+| `sector` | 주 섹터 이름. equity가 아니거나 미분류면 `null` |
+| `currency`, `quantity`, `price`, `marketValue` | 보유 통화 기준 값. `quantity`·`price`는 없을 수 있음 |
+| `fxRate`, `valueKrw` | 적용 환율, 원화 평가액 (`marketValue × fxRate`, 원 단위 반올림) |
+| `weight` | 가족 전체 대비 비중 |
+| `weightInEquity` | 위험자산 내 비중 — equity 종목만, 나머지는 `null` |
+| `targetWeight`, `diffPp` | 이 행의 종목 목표 비중(가족 전체 대비)과 차이 — 설정한 경우만. 경고는 같은 종목 행을 합산해 판단 ([MCP 문서](mcp.md#종목-합산-규칙)) |
+| `exposures`, `strategyTags` | 보조 노출, 전략 태그 |
+| `updatedAt` | 마지막 수정 시각 (UTC) |
+
+### AccountView
+
+| 필드 | 설명 |
+|---|---|
+| `id` | 계좌 id |
+| `company` | 증권회사 |
+| `accountNumber` | 계좌번호 (입력한 형식 그대로) |
+| `accountType`, `accountTypeName` | `AccountType` enum과 표시 이름 (아래 [값 규칙](#5-값-규칙)) |
+| `updatedAt` | 마지막 수정 시각 (UTC) |
+| `holdingCount` | 이 계좌의 종목 행 수 |
+| `value`, `weight` | 원화 평가액, 가족 전체 대비 비중 |
+
+### Alert
+
+| 필드 | 설명 |
+|---|---|
+| `level` | `CRITICAL`(한도·상한 초과) · `WARNING`(목표 이탈, 설정 오류) · `INFO`(목표 대비 부족) |
+| `scope` | `ASSET_CLASS` · `SECTOR` · `SECTOR_GROUP` · `HOLDING` · `CONFIG` |
+| `subject` | 대상 이름 (자산군·섹터·그룹·종목 이름, 또는 `자산군 목표`·`섹터 목표`·`미분류`) |
+| `message` | 사람이 읽는 설명 (한국어) |
+
+어떤 조건에서 어떤 경고가 생기는지는 [README의 경고 규칙](../README.md#경고-규칙)에 있습니다.
+
+## 5. 값 규칙
+
+| 항목 | 규칙 |
+|---|---|
+| 필드 이름 | camelCase |
+| 원화 금액 | `Float`, **원 단위 반올림** (`totalValue`, `valueKrw`, `currentValue`, `targetValue`, `gapValue` 등) |
+| 보유 통화 금액 | `marketValue`, `price` — 반올림하지 않은 원래 값 |
+| 비중 | `Float`, **% 단위(0~100), 소수 둘째 자리 반올림** |
+| 차이 | `diffPp`(%p) = 현재 − 목표, `gapValue`(원) = 목표 − 현재 |
+| id | `Int` |
+| 날짜 | `String`, `YYYY-MM-DD` |
+| 시각 | `String`, UTC `YYYY-MM-DD HH:MM:SS` |
+| nullable | 값이 없거나 해당 없음 (예: 비주식 종목의 `sector`, `weightInEquity`) |
+
+**`Status` enum**
+
+| 값 | 의미 |
+|---|---|
+| `OK` | 목표 ± 허용 범위 안 (목표가 없으면 상한만 확인) |
+| `OVER` | 현재 − 목표 > 허용 범위 |
+| `UNDER` | 목표 − 현재 > 허용 범위 |
+| `OVER_MAX` | 점검 상한(`maxWeight`) 초과 — 다른 판정보다 우선 |
+
+**`AccountType` enum** (MCP·DB에서는 소문자 코드)
+
+| 값 | MCP·DB 코드 | 이름 |
+|---|---|---|
+| `GENERAL` | `general` | 종합 |
+| `ISA` | `isa` | ISA |
+| `PENSION_SAVINGS` | `pension_savings` | 연금저축 |
+| `CMA` | `cma` | CMA |
+| `GOLD` | `gold` | 금거래 |
+
+## 6. 예시 쿼리
+
+### 대시보드 전체 (한 번에)
+
+웹 대시보드가 실제로 쓰는 쿼리는 [web/src/api.ts](../web/src/api.ts)의 `DASHBOARD_QUERY`입니다. 구조만 줄이면:
+
+```graphql
+fragment Tag on TagView { tag value weight holdings }
+
+query Dashboard($changeLimit: Int!) {
+  summary {
+    settings { title valuationDate strategyRevisedAt singleHoldingMaxWeight notes }
+    fxRates { currency rate }
+    totalValue
+    assetClasses { code name currentWeight targetWeight gapValue status }
+    sectors { name weightInEquity targetWeight maxWeight gapValue status holdings }
+    sectorGroups { name weightInEquity targetWeight maxWeight status }
+    exposures { ...Tag }
+    strategyTags { ...Tag }
+    owners { owner value weight }
+    accounts { id company accountNumber accountTypeName value weight }
+    unassignedAccountValue
+    topHoldings { name weight holdingIds }
+    alerts { level message }
+  }
+  holdings { id name symbol owner accountId account assetClassName sector valueKrw weight }
+  sectorChanges(limit: $changeLimit) { holdingName fromSector toSector reason changedAt }
+}
+```
+
+```json
+{ "changeLimit": 20 }
+```
+
+### 목표 대비 부족한 섹터와 부족액
+
+서버에 상태 필터가 없으므로 받아서 `status == UNDER` 또는 `gapValue > 0`으로 거릅니다.
+
+```graphql
+{
+  summary {
+    sectors { name weightInEquity targetWeight gapValue status }
+  }
+}
+```
+
+### 점검이 필요한 경고만
+
+```graphql
+{
+  summary {
+    alerts { level scope subject message }
+  }
+}
+```
+
+### 특정 소유자·섹터의 종목
+
+```graphql
+{
+  holdings(owner: "배우자", assetClass: "equity") { name symbol valueKrw weight weightInEquity }
+}
+```
+
+### 계좌별 종목
+
+```graphql
+{
+  accounts { id company accountNumber accountTypeName holdingCount value weight }
+  holdings(accountType: PENSION_SAVINGS) { name account valueKrw weight }
+}
+```
+
+### 종목 하나의 변경 이력
+
+```graphql
+query History($id: Int!) {
+  sectorChanges(holdingId: $id, limit: 10) { fromSector toSector reason changedAt }
+}
+```
+
+### 전략 원칙과 목표
+
+```graphql
+{
+  strategy {
+    settings { notes singleHoldingMaxWeight holdingBuyStopPp holdingRebalancePp rebalanceBandPp }
+    assetClasses { code name targetWeight }
+    sectors { name targetWeight maxWeight description }
+    sectorGroups { name sectors targetWeight maxWeight }
+    assetClassTargetSum
+    sectorTargetSum
+  }
+}
+```
+
+## 7. MCP 응답과의 대응
+
+GraphQL과 MCP는 같은 구조체를 직렬화합니다. 차이는 표기뿐입니다.
+
+| 구분 | GraphQL | MCP (JSON) |
+|---|---|---|
+| 필드 이름 | `valueKrw`, `weightInEquity` | `value_krw`, `weight_in_equity` |
+| 상태 | `OVER_MAX` | `over_max` |
+| 계좌 종류 | `PENSION_SAVINGS` | `pension_savings` |
+| 경고 레벨·범위 | `CRITICAL`, `SECTOR_GROUP` | `critical`, `sector_group` |
+| 필드 선택 | 필요한 필드만 | 항상 전체 |
+| 종목 필터 결과 | 배열만 | `count`, `total_value_krw`, `holdings` |
+| `sectorChanges.limit` 범위 밖 | 검증 오류 | 1~500으로 잘라서 적용 |
+
+## 8. 개발 메모
+
+| 파일 | 역할 |
+|---|---|
+| [server/src/graphql.rs](../server/src/graphql.rs) | `Query` 루트, 스키마 생성(`build_schema`), SDL 출력(`sdl`) |
+| [server/src/summary.rs](../server/src/summary.rs) | `Summary`, `HoldingView` 등 계산 결과 타입 (`SimpleObject`), `Status`·`AlertLevel`·`AlertScope` (`Enum`) |
+| [server/src/model.rs](../server/src/model.rs) | `Settings`, `FxRate`, `Sector`, `Account` 등 도메인 타입 (`SimpleObject`), `AccountType` (`Enum`) |
+| [server/src/ops.rs](../server/src/ops.rs) | `Strategy` 타입 |
+| [server/src/web.rs](../server/src/web.rs) | `/api/graphql`(POST·GET), `/api/graphiql` 라우트 |
+| [web/src/api.ts](../web/src/api.ts) | 대시보드 쿼리와 TypeScript 타입 |
+
+- 구조체의 Rust 문서 주석(`///`)이 GraphQL 설명(description)이 됩니다. GraphiQL과 SDL에 그대로 보입니다.
+- **필드를 추가하려면**: 해당 구조체에 필드를 추가하면 GraphQL(camelCase)과 MCP(snake_case) 응답에 함께 나타납니다.
+  대시보드에서 쓰려면 `web/src/api.ts`의 쿼리와 타입도 고친 뒤 `npm run build`로 타입 검사를 통과시키세요.
+- **스키마 문서 갱신**: 타입을 바꾼 뒤 아래 명령으로 SDL을 출력해 [부록](#부록-전체-스키마-sdl)을 교체합니다.
+
+  ```bash
+  cd server && cargo run -q -- schema
+  ```
+
+- **Mutation을 추가한다면**: 현재 쓰기 작업은 MCP(토큰·Origin 검사 있음)로만 열려 있습니다. GraphQL에 쓰기를 열면
+  `/api/graphql`에도 같은 수준의 인증이 필요하고, 입력 검증은 `ops.rs`의 함수를 그대로 재사용하는 것이 좋습니다.
+
+## 부록: 전체 스키마 (SDL)
+
+`cargo run -q -- schema` 출력입니다(내장 디렉티브 `@include`/`@skip` 설명은 생략).
+
+```graphql
+"""
+계좌 종류. DB·MCP에서는 snake_case 코드(general, isa, ...)를 쓴다.
+"""
+enum AccountType {
+  """
+  종합(위탁) 계좌
+  """
+  GENERAL
+  """
+  ISA (개인종합자산관리계좌)
+  """
+  ISA
+  """
+  연금저축
+  """
+  PENSION_SAVINGS
+  """
+  CMA
+  """
+  CMA
+  """
+  금거래 (KRX 금현물)
+  """
+  GOLD
+}
+
+"""
+계좌별 평가액
+"""
+type AccountView {
+  id: Int!
+  """
+  증권회사
+  """
+  company: String!
+  """
+  계좌번호
+  """
+  accountNumber: String!
+  accountType: AccountType!
+  """
+  계좌 종류 표시 이름 (종합, ISA, 연금저축, CMA, 금거래)
+  """
+  accountTypeName: String!
+  updatedAt: String!
+  holdingCount: Int!
+  value: Float!
+  """
+  가족 전체 대비 비중(%)
+  """
+  weight: Float!
+}
+
+type Alert {
+  level: AlertLevel!
+  scope: AlertScope!
+  subject: String!
+  message: String!
+}
+
+enum AlertLevel {
+  CRITICAL
+  WARNING
+  INFO
+}
+
+enum AlertScope {
+  ASSET_CLASS
+  SECTOR
+  SECTOR_GROUP
+  HOLDING
+  CONFIG
+}
+
+"""
+Level 1 자산군 목표
+"""
+type AssetClass {
+  code: String!
+  name: String!
+  """
+  가족 전체 대비 목표(%)
+  """
+  targetWeight: Float!
+  """
+  허용 범위(%p). 없으면 settings.rebalance_band_pp
+  """
+  tolerancePp: Float
+  sortOrder: Int!
+}
+
+"""
+자산군별 현재 vs 목표
+"""
+type AssetClassView {
+  code: String!
+  name: String!
+  currentValue: Float!
+  currentWeight: Float!
+  targetWeight: Float!
+  targetValue: Float!
+  """
+  목표 금액 − 현재 금액 (양수면 부족)
+  """
+  gapValue: Float!
+  diffPp: Float!
+  tolerancePp: Float!
+  status: Status!
+}
+
+"""
+통화별 환율 (1 단위당 KRW)
+"""
+type FxRate {
+  currency: String!
+  rate: Float!
+  updatedAt: String!
+}
+
+"""
+보유 종목(계좌별 한 행) + 환산 금액·비중
+"""
+type HoldingView {
+  id: Int!
+  name: String!
+  symbol: String
+  owner: String!
+  """
+  보유 계좌 id. null = 계좌 미지정
+  """
+  accountId: Int
+  """
+  계좌 표시 이름 (증권회사 종류 계좌번호)
+  """
+  account: String
+  accountType: AccountType
+  assetClass: String!
+  assetClassName: String!
+  sector: String
+  currency: String!
+  quantity: Float
+  price: Float
+  """
+  보유 통화 기준 평가액
+  """
+  marketValue: Float!
+  fxRate: Float!
+  valueKrw: Float!
+  """
+  가족 전체 대비 비중(%)
+  """
+  weight: Float!
+  """
+  주식 위험자산 내 비중(%) — equity 자산군만
+  """
+  weightInEquity: Float
+  targetWeight: Float
+  diffPp: Float
+  exposures: [String!]!
+  strategyTags: [String!]!
+  note: String
+  updatedAt: String!
+}
+
+type OwnerView {
+  owner: String!
+  value: Float!
+  weight: Float!
+}
+
+type Query {
+  """
+  포트폴리오 현황 요약: 총 평가액, 자산군·주 섹터별 현재 vs 목표, 섹터 그룹 점검, 소유자별, 계좌별, 보조 노출, 상위 종목, 경고
+  """
+  summary: Summary!
+  """
+  보유 종목 (계좌별 한 행, 평가액 내림차순). 모든 필터는 선택이며 대소문자를 구분하지 않는다.
+  """
+  holdings(
+    """
+    자산군 code (equity, cash, gold, bond 등)
+    """
+    assetClass: String,
+    """
+    주 섹터 이름
+    """
+    sector: String,
+    """
+    소유자
+    """
+    owner: String,
+    """
+    계좌 id
+    """
+    accountId: Int,
+    """
+    계좌 종류
+    """
+    accountType: AccountType,
+    """
+    종목명·티커·메모 부분 일치
+    """
+    query: String
+  ): [HoldingView!]!
+  """
+  증권 계좌 (평가액 내림차순, 종목이 없는 계좌 포함). 계좌 미지정 금액은 summary.unassignedAccountValue
+  """
+  accounts: [AccountView!]!
+  """
+  목표 설정: 자산군·주 섹터·섹터 그룹 목표, 환율, 한도 규칙, 전략 원칙 메모
+  """
+  strategy: Strategy!
+  """
+  주 섹터 변경 이력 (최신순)
+  """
+  sectorChanges(holdingId: Int, limit: Int! = 50): [SectorChange!]!
+}
+
+"""
+Level 2 주 섹터 목표
+"""
+type Sector {
+  id: Int!
+  name: String!
+  description: String!
+  """
+  위험자산 내 목표(%)
+  """
+  targetWeight: Float!
+  """
+  위험자산 내 점검 상한(%)
+  """
+  maxWeight: Float
+  tolerancePp: Float
+  sortOrder: Int!
+}
+
+"""
+주 섹터 변경 이력
+"""
+type SectorChange {
+  id: Int!
+  holdingId: Int!
+  holdingName: String!
+  fromSector: String
+  toSector: String
+  reason: String!
+  """
+  UTC (YYYY-MM-DD HH:MM:SS)
+  """
+  changedAt: String!
+}
+
+"""
+섹터 합산 점검 그룹
+"""
+type SectorGroup {
+  id: Int!
+  name: String!
+  description: String!
+  targetWeight: Float
+  maxWeight: Float
+  """
+  구성 섹터 이름
+  """
+  sectors: [String!]!
+}
+
+"""
+섹터 그룹 합산 점검
+"""
+type SectorGroupView {
+  id: Int!
+  name: String!
+  description: String!
+  sectors: [String!]!
+  currentValue: Float!
+  weightInEquity: Float!
+  targetWeight: Float
+  maxWeight: Float
+  status: Status!
+}
+
+"""
+주 섹터별 현재 vs 목표 (위험자산 내부)
+"""
+type SectorView {
+  id: Int!
+  name: String!
+  description: String!
+  currentValue: Float!
+  weightInEquity: Float!
+  weightInTotal: Float!
+  """
+  위험자산 내 목표(%)
+  """
+  targetWeight: Float!
+  """
+  가족 전체 기준 목표(%) = 위험자산 목표 × 섹터 목표
+  """
+  targetWeightInTotal: Float!
+  targetValue: Float!
+  gapValue: Float!
+  diffPp: Float!
+  maxWeight: Float
+  tolerancePp: Float!
+  status: Status!
+  holdings: [String!]!
+}
+
+"""
+포트폴리오 설정과 한도 규칙
+"""
+type Settings {
+  title: String!
+  baseCurrency: String!
+  """
+  평가 기준일 (YYYY-MM-DD)
+  """
+  valuationDate: String
+  """
+  자산배분 전략 개정일 (YYYY-MM-DD)
+  """
+  strategyRevisedAt: String
+  """
+  단일 종목 가족 전체 비중 상한(%)
+  """
+  singleHoldingMaxWeight: Float!
+  """
+  종목 목표 대비 초과 시 신규 매수 중단 검토(%p)
+  """
+  holdingBuyStopPp: Float!
+  """
+  종목 목표 대비 초과 시 리밸런싱 검토(%p)
+  """
+  holdingRebalancePp: Float!
+  """
+  자산군·섹터 기본 허용 범위(%p)
+  """
+  rebalanceBandPp: Float!
+  """
+  전략 원칙·점검 규칙 (markdown)
+  """
+  notes: String!
+  updatedAt: String!
+}
+
+"""
+목표 대비 상태
+"""
+enum Status {
+  """
+  허용 범위 안
+  """
+  OK
+  """
+  목표 + 허용 범위 초과
+  """
+  OVER
+  """
+  목표 − 허용 범위 미달
+  """
+  UNDER
+  """
+  점검 상한 초과
+  """
+  OVER_MAX
+}
+
+"""
+목표 설정 전체
+"""
+type Strategy {
+  settings: Settings!
+  fxRates: [FxRate!]!
+  assetClasses: [AssetClass!]!
+  assetClassTargetSum: Float!
+  sectors: [Sector!]!
+  sectorTargetSum: Float!
+  sectorGroups: [SectorGroup!]!
+}
+
+"""
+포트폴리오 현황 요약
+"""
+type Summary {
+  settings: Settings!
+  fxRates: [FxRate!]!
+  totalValue: Float!
+  equityValue: Float!
+  holdingCount: Int!
+  assetClasses: [AssetClassView!]!
+  assetClassTargetSum: Float!
+  sectors: [SectorView!]!
+  sectorTargetSum: Float!
+  """
+  주 섹터가 지정되지 않은 주식 위험자산 금액
+  """
+  unclassifiedEquityValue: Float!
+  sectorGroups: [SectorGroupView!]!
+  owners: [OwnerView!]!
+  """
+  등록된 계좌 전체 (평가액 내림차순, 종목이 없는 계좌 포함)
+  """
+  accounts: [AccountView!]!
+  """
+  계좌가 지정되지 않은 종목 금액
+  """
+  unassignedAccountValue: Float!
+  exposures: [TagView!]!
+  strategyTags: [TagView!]!
+  topHoldings: [TopHolding!]!
+  alerts: [Alert!]!
+}
+
+"""
+보조 노출/전략 태그 집계. 같은 종목이 여러 태그에 중복 포함되므로 합계는 100%가 아니다.
+holdings는 종목명 목록이며, 여러 계좌에 나눠 보유한 종목도 한 번만 나온다.
+"""
+type TagView {
+  tag: String!
+  value: Float!
+  weight: Float!
+  holdings: [String!]!
+}
+
+"""
+종목별 합산 (여러 계좌에 나눠 보유한 같은 종목을 합친 값)
+"""
+type TopHolding {
+  """
+  평가액이 가장 큰 행의 id
+  """
+  id: Int!
+  """
+  합산한 행 id 전체 (평가액 내림차순)
+  """
+  holdingIds: [Int!]!
+  name: String!
+  sector: String
+  valueKrw: Float!
+  weight: Float!
+}
+
+schema {
+  query: Query
+}
+```

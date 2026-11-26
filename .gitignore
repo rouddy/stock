@@ -1,0 +1,5 @@
+/server/target
+/server/data/*.db
+/server/data/*.db-*
+/web/node_modules
+/web/dist
