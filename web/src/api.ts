@@ -173,10 +173,36 @@ export interface SectorChange {
   changedAt: string
 }
 
+export interface AssetClassConfig {
+  code: string
+  name: string
+  targetWeight: number
+  tolerancePp: number | null
+  sortOrder: number
+}
+
+export interface SectorConfig {
+  id: number
+  name: string
+  description: string
+  targetWeight: number
+  maxWeight: number | null
+  tolerancePp: number | null
+  sortOrder: number
+}
+
+export interface StrategyConfig {
+  assetClasses: AssetClassConfig[]
+  sectors: SectorConfig[]
+  assetClassTargetSum: number
+  sectorTargetSum: number
+}
+
 export interface Dashboard {
   summary: Summary
   holdings: HoldingView[]
   sectorChanges: SectorChange[]
+  strategy: StrategyConfig
 }
 
 const DASHBOARD_QUERY = /* GraphQL */ `
@@ -330,6 +356,26 @@ const DASHBOARD_QUERY = /* GraphQL */ `
       reason
       changedAt
     }
+    strategy {
+      assetClasses {
+        code
+        name
+        targetWeight
+        tolerancePp
+        sortOrder
+      }
+      sectors {
+        id
+        name
+        description
+        targetWeight
+        maxWeight
+        tolerancePp
+        sortOrder
+      }
+      assetClassTargetSum
+      sectorTargetSum
+    }
   }
 `
 
@@ -351,6 +397,59 @@ async function graphql<T>(query: string, variables?: Record<string, unknown>): P
   return body.data
 }
 
+export interface AssetClassSavePayload {
+  code: string
+  name: string
+  target_weight: number
+  tolerance_pp: number | null
+  sort_order: number
+}
+
+export interface SectorSavePayload {
+  id: number | null
+  name: string
+  description: string
+  target_weight: number
+  max_weight: number | null
+  tolerance_pp: number | null
+  sort_order: number
+}
+
+export interface HoldingAllocationPayload {
+  id: number
+  asset_class: string
+  sector: string | null
+  sector_change_reason?: string
+}
+
+export interface SaveAllocationResult {
+  warnings: string[]
+}
+
+export interface SaveHoldingsAllocationResult {
+  ids: number[]
+  warnings: string[]
+}
+
+async function postJson<T>(url: string, body: unknown): Promise<T> {
+  const res = await fetch(url, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+    body: JSON.stringify(body),
+  })
+  if (!res.ok) {
+    const text = await res.text()
+    throw new Error(text || `${res.status} ${res.statusText}`)
+  }
+  return (await res.json()) as T
+}
+
 export const api = {
   dashboard: () => graphql<Dashboard>(DASHBOARD_QUERY, { changeLimit: 20 }),
+  saveAssetClasses: (payload: { upsert: AssetClassSavePayload[]; delete: string[] }) =>
+    postJson<SaveAllocationResult>('/api/allocation/asset-classes', payload),
+  saveSectors: (payload: { upsert: SectorSavePayload[]; delete_ids: number[] }) =>
+    postJson<SaveAllocationResult>('/api/allocation/sectors', payload),
+  saveHoldingsAllocation: (holdings: HoldingAllocationPayload[]) =>
+    postJson<SaveHoldingsAllocationResult>('/api/allocation/holdings', { holdings }),
 }

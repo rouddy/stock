@@ -13,18 +13,27 @@ import {
   TopHoldingsCard,
 } from './components/Cards'
 import { HoldingsTable } from './components/HoldingsTable'
+import { SettingsPage } from './components/SettingsPage'
 import { TooltipProvider } from './components/Tooltip'
 
 interface Data extends Dashboard {
   loadedAt: Date
 }
 
+type Page = 'dashboard' | 'settings'
+
 const POLL_MS = 30_000
+
+function readHashPage(): Page {
+  return window.location.hash === '#settings' ? 'settings' : 'dashboard'
+}
 
 export default function App() {
   const [data, setData] = useState<Data | null>(null)
   const [error, setError] = useState<string | null>(null)
   const [loading, setLoading] = useState(false)
+  const [page, setPage] = useState<Page>(() => readHashPage())
+  const [settingsDirty, setSettingsDirty] = useState(false)
 
   const load = useCallback(async () => {
     setLoading(true)
@@ -39,14 +48,51 @@ export default function App() {
     }
   }, [])
 
-  // MCP로 데이터가 바뀌므로 주기적으로 다시 읽는다 (탭이 보일 때만)
+  // MCP로 데이터가 바뀌므로 대시보드 화면에서 주기적으로 다시 읽는다 (탭이 보일 때만)
   useEffect(() => {
     void load()
+  }, [load])
+
+  useEffect(() => {
+    if (page !== 'dashboard') return
     const timer = window.setInterval(() => {
       if (document.visibilityState === 'visible') void load()
     }, POLL_MS)
     return () => window.clearInterval(timer)
-  }, [load])
+  }, [load, page])
+
+  useEffect(() => {
+    const sync = () => setPage(readHashPage())
+    window.addEventListener('hashchange', sync)
+    window.addEventListener('popstate', sync)
+    return () => {
+      window.removeEventListener('hashchange', sync)
+      window.removeEventListener('popstate', sync)
+    }
+  }, [])
+
+  useEffect(() => {
+    if (page !== 'settings' || !settingsDirty) return
+    const onBeforeUnload = (e: BeforeUnloadEvent) => {
+      e.preventDefault()
+    }
+    window.addEventListener('beforeunload', onBeforeUnload)
+    return () => window.removeEventListener('beforeunload', onBeforeUnload)
+  }, [page, settingsDirty])
+
+  const navigate = (next: Page) => {
+    if (next === page) return
+    if (page === 'settings' && settingsDirty) {
+      if (!window.confirm('저장되지 않은 변경사항이 있습니다. 대시보드로 이동할까요?')) return
+    }
+    setSettingsDirty(false)
+    setPage(next)
+    const targetHash = next === 'settings' ? '#settings' : ''
+    if (window.location.hash !== targetHash) {
+      window.history.pushState(null, '', targetHash || window.location.pathname + window.location.search)
+    }
+    if (next === 'dashboard') void load()
+  }
 
   const s = data?.summary
 
@@ -65,6 +111,22 @@ export default function App() {
             )}
           </div>
           <div className="topbar-actions">
+            <nav className="toggle" aria-label="화면 전환">
+              <button
+                type="button"
+                aria-pressed={page === 'dashboard'}
+                onClick={() => navigate('dashboard')}
+              >
+                대시보드
+              </button>
+              <button
+                type="button"
+                aria-pressed={page === 'settings'}
+                onClick={() => navigate('settings')}
+              >
+                설정{settingsDirty && page === 'settings' ? ' •' : ''}
+              </button>
+            </nav>
             {data && <span className="muted">{data.loadedAt.toLocaleTimeString('ko-KR')} 갱신</span>}
             <button type="button" className="button" onClick={() => void load()} disabled={loading}>
               {loading ? '불러오는 중…' : '새로고침'}
@@ -80,8 +142,10 @@ export default function App() {
         )}
 
         {s && data && (
-          <main className={loading ? 'dim' : undefined} aria-busy={loading}>
-            {s.holdingCount === 0 ? (
+          <main className={loading && page === 'dashboard' ? 'dim' : undefined} aria-busy={loading}>
+            {page === 'settings' ? (
+              <SettingsPage data={data} onSaved={load} onDirtyChange={setSettingsDirty} />
+            ) : s.holdingCount === 0 ? (
               <>
                 <div className="card empty-state">
                   <h2>보유 종목이 없습니다</h2>

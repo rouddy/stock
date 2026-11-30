@@ -15,10 +15,11 @@ use rocket::response::{self, Responder, Response, content::RawHtml};
 use rocket::{Build, Rocket, State, delete, get, post, routes};
 use sea_orm::DatabaseConnection;
 use serde::Deserialize;
+use serde::de::DeserializeOwned;
 use tokio::io::AsyncReadExt;
 
 use crate::graphql::{self, AppSchema};
-use crate::mcp;
+use crate::{mcp, ops};
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct AppConfig {
@@ -130,6 +131,61 @@ async fn import_xlsx_json(
     .await
     .map_err(|e| (Status::BadRequest, format!("임포트 실패: {e:#}")))?;
 
+    let json = serde_json::to_string(&res).map_err(|e| (Status::InternalServerError, e.to_string()))?;
+    Ok((ContentType::JSON, json))
+}
+
+// ───────────────────────── 자산배분 설정 API ─────────────────────────
+
+async fn read_json_body<T: DeserializeOwned>(data: Data<'_>) -> Result<T, (Status, String)> {
+    let body = match data.open(1.mebibytes()).into_string().await {
+        Ok(s) if s.is_complete() => s.into_inner(),
+        Ok(_) => return Err((Status::PayloadTooLarge, "요청 본문이 너무 큽니다".into())),
+        Err(e) => return Err((Status::BadRequest, e.to_string())),
+    };
+    serde_json::from_str(&body).map_err(|e| (Status::BadRequest, format!("JSON 파싱 실패: {e}")))
+}
+
+#[post("/allocation/asset-classes", data = "<data>", format = "application/json")]
+async fn save_asset_classes(
+    db: &State<DatabaseConnection>,
+    data: Data<'_>,
+) -> Result<(ContentType, String), (Status, String)> {
+    let input: ops::SaveAssetClassesInput = read_json_body(data).await?;
+    let res = ops::save_asset_classes(db.inner(), input)
+        .await
+        .map_err(|e| (Status::BadRequest, format!("{e:#}")))?;
+    let json = serde_json::to_string(&res).map_err(|e| (Status::InternalServerError, e.to_string()))?;
+    Ok((ContentType::JSON, json))
+}
+
+#[post("/allocation/sectors", data = "<data>", format = "application/json")]
+async fn save_sectors(
+    db: &State<DatabaseConnection>,
+    data: Data<'_>,
+) -> Result<(ContentType, String), (Status, String)> {
+    let input: ops::SaveSectorsInput = read_json_body(data).await?;
+    let res = ops::save_sectors(db.inner(), input)
+        .await
+        .map_err(|e| (Status::BadRequest, format!("{e:#}")))?;
+    let json = serde_json::to_string(&res).map_err(|e| (Status::InternalServerError, e.to_string()))?;
+    Ok((ContentType::JSON, json))
+}
+
+#[derive(Deserialize)]
+struct SaveHoldingsAllocationRequest {
+    holdings: Vec<ops::HoldingAllocationInput>,
+}
+
+#[post("/allocation/holdings", data = "<data>", format = "application/json")]
+async fn save_holdings_allocation(
+    db: &State<DatabaseConnection>,
+    data: Data<'_>,
+) -> Result<(ContentType, String), (Status, String)> {
+    let req: SaveHoldingsAllocationRequest = read_json_body(data).await?;
+    let res = ops::update_holding_allocations(db.inner(), req.holdings)
+        .await
+        .map_err(|e| (Status::BadRequest, format!("{e:#}")))?;
     let json = serde_json::to_string(&res).map_err(|e| (Status::InternalServerError, e.to_string()))?;
     Ok((ContentType::JSON, json))
 }
@@ -252,7 +308,20 @@ pub fn build(figment: Figment, config: AppConfig, db: DatabaseConnection) -> Roc
         .manage(graphql::build_schema(db.clone()))
         .manage(db)
         .manage(config)
-        .mount("/api", routes![graphql_post, graphql_get, graphiql, health, import_xlsx_upload, import_xlsx_json])
+        .mount(
+            "/api",
+            routes![
+                graphql_post,
+                graphql_get,
+                graphiql,
+                health,
+                import_xlsx_upload,
+                import_xlsx_json,
+                save_asset_classes,
+                save_sectors,
+                save_holdings_allocation
+            ],
+        )
         .mount("/", routes![mcp_post, mcp_get, mcp_delete]);
 
     if static_dir.join("index.html").is_file() {
@@ -260,5 +329,130 @@ pub fn build(figment: Figment, config: AppConfig, db: DatabaseConnection) -> Roc
     } else {
         eprintln!("[web] {} 에 빌드 결과가 없어 안내 페이지를 제공합니다", static_dir.display());
         rocket.mount("/", routes![web_missing])
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rocket::local::asynchronous::Client;
+    use serde_json::{Value, json};
+
+    #[tokio::test]
+    async fn allocation_api_and_dashboard_query_end_to_end() {
+        let path = std::env::temp_dir().join(format!("stock_portfolio_web_e2e_{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let db = crate::db::connect(&path).await.expect("임시 DB 열기");
+        crate::seed::seed_example(&db, true).await.expect("시드 입력");
+
+        let cfg = AppConfig {
+            database_path: path.clone(),
+            static_dir: PathBuf::from("../web/dist"),
+            mcp_token: None,
+            mcp_allowed_origins: Vec::new(),
+        };
+        let rocket = build(rocket::Config::figment(), cfg, db);
+        let client = Client::tracked(rocket).await.expect("Rocket 클라이언트 생성");
+
+        // 1) GraphQL strategy + summary + holdings 조회
+        let gql = json!({
+            "query": "{ strategy { assetClasses { code name targetWeight tolerancePp sortOrder } sectors { id name description targetWeight maxWeight tolerancePp sortOrder } assetClassTargetSum sectorTargetSum } holdings { id name assetClass sector } }"
+        });
+        let res = client
+            .post("/api/graphql")
+            .header(ContentType::JSON)
+            .body(gql.to_string())
+            .dispatch()
+            .await;
+        assert_eq!(res.status(), Status::Ok);
+        let body: Value = serde_json::from_str(&res.into_string().await.unwrap()).unwrap();
+        assert!(body.get("errors").is_none(), "GraphQL 오류: {body}");
+        assert_eq!(body["data"]["strategy"]["assetClasses"].as_array().unwrap().len(), 4);
+        assert_eq!(body["data"]["strategy"]["sectors"].as_array().unwrap().len(), 13);
+
+        // 2) 대분류 수정 + 새 대분류(commodity: 현물) 추가
+        let ac_payload = json!({
+            "upsert": [
+                { "code": "equity", "name": "위험자산", "target_weight": 75.0, "tolerance_pp": null, "sort_order": 1 },
+                { "code": "cash", "name": "현금", "target_weight": 5.0, "tolerance_pp": null, "sort_order": 2 },
+                { "code": "gold", "name": "금", "target_weight": 5.0, "tolerance_pp": null, "sort_order": 3 },
+                { "code": "bond", "name": "채권", "target_weight": 10.0, "tolerance_pp": null, "sort_order": 4 },
+                { "code": "commodity", "name": "현물", "target_weight": 5.0, "tolerance_pp": 2.0, "sort_order": 5 }
+            ],
+            "delete": []
+        });
+        let res = client
+            .post("/api/allocation/asset-classes")
+            .header(ContentType::JSON)
+            .body(ac_payload.to_string())
+            .dispatch()
+            .await;
+        assert_eq!(res.status(), Status::Ok);
+        let ac_res: Value = serde_json::from_str(&res.into_string().await.unwrap()).unwrap();
+        assert_eq!(ac_res["warnings"].as_array().unwrap().len(), 0);
+
+        // 3) 새 섹터 추가
+        let sec_payload = json!({
+            "upsert": [
+                { "id": null, "name": "Space & Defense", "description": "우주·방산", "target_weight": 5.0, "max_weight": 10.0, "tolerance_pp": null, "sort_order": 14 }
+            ],
+            "delete_ids": []
+        });
+        let res = client
+            .post("/api/allocation/sectors")
+            .header(ContentType::JSON)
+            .body(sec_payload.to_string())
+            .dispatch()
+            .await;
+        assert_eq!(res.status(), Status::Ok);
+        let sec_res: Value = serde_json::from_str(&res.into_string().await.unwrap()).unwrap();
+        assert!(!sec_res["warnings"].as_array().unwrap().is_empty()); // 합계 105% 경고
+
+        // 4) 종목을 새 섹터로 배정 (사유 필수 검증 + 정상 저장)
+        let first_equity_id = body["data"]["holdings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|h| h["assetClass"] == "equity")
+            .unwrap()["id"]
+            .as_i64()
+            .unwrap();
+
+        let bad_res = client
+            .post("/api/allocation/holdings")
+            .header(ContentType::JSON)
+            .body(json!({ "holdings": [{ "id": first_equity_id, "asset_class": "equity", "sector": "Space & Defense" }] }).to_string())
+            .dispatch()
+            .await;
+        assert_eq!(bad_res.status(), Status::BadRequest);
+
+        let ok_res = client
+            .post("/api/allocation/holdings")
+            .header(ContentType::JSON)
+            .body(json!({ "holdings": [{ "id": first_equity_id, "asset_class": "equity", "sector": "Space & Defense", "sector_change_reason": "테스트 섹터 이동" }] }).to_string())
+            .dispatch()
+            .await;
+        assert_eq!(ok_res.status(), Status::Ok);
+
+        // 5) GraphQL로 변경 결과 확인 (섹터 변경 이력 포함)
+        let check_gql = json!({
+            "query": "{ summary { assetClasses { code name targetWeight } } sectorChanges(limit: 5) { holdingId toSector reason } }"
+        });
+        let res = client
+            .post("/api/graphql")
+            .header(ContentType::JSON)
+            .body(check_gql.to_string())
+            .dispatch()
+            .await;
+        assert_eq!(res.status(), Status::Ok);
+        let check: Value = serde_json::from_str(&res.into_string().await.unwrap()).unwrap();
+        assert_eq!(check["data"]["summary"]["assetClasses"].as_array().unwrap().len(), 5);
+        assert_eq!(check["data"]["sectorChanges"][0]["holdingId"], first_equity_id);
+        assert_eq!(check["data"]["sectorChanges"][0]["toSector"], "Space & Defense");
+        assert_eq!(check["data"]["sectorChanges"][0]["reason"], "테스트 섹터 이동");
+
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(format!("{}-wal", path.display()));
+        let _ = std::fs::remove_file(format!("{}-shm", path.display()));
     }
 }

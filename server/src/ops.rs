@@ -425,6 +425,109 @@ pub async fn delete_holdings(db: &DatabaseConnection, ids: &[i64]) -> Result<Vec
     Ok(names)
 }
 
+#[derive(Debug, Deserialize)]
+pub struct HoldingAllocationInput {
+    pub id: i64,
+    pub asset_class: String,
+    /// equity 자산군일 때 주 섹터 이름 (None/빈 문자열이면 미분류)
+    #[serde(default)]
+    pub sector: Option<String>,
+    /// 기존 종목의 주 섹터가 바뀔 때 기록할 사유
+    #[serde(default)]
+    pub sector_change_reason: Option<String>,
+}
+
+/// 보유 종목의 자산군·주 섹터 배분만 일괄 변경한다.
+/// 시세·수량·평가액 등 다른 필드는 건드리지 않으며, 주 섹터 변경 시 사유 검증 및 변경 이력 기록 규칙을 지킨다.
+pub async fn update_holding_allocations(db: &DatabaseConnection, items: Vec<HoldingAllocationInput>) -> Result<WriteResult> {
+    if items.is_empty() {
+        bail!("holdings 배열이 비어 있습니다");
+    }
+    let txn = db.begin().await?;
+    let classes = model::load_asset_classes(&txn).await?;
+    let sectors = model::load_sectors(&txn).await?;
+    let name_of_sector = |id: Option<i64>| id.and_then(|id| sectors.iter().find(|s| s.id == id)).map(|s| s.name.clone());
+
+    let mut ids = Vec::new();
+    let mut warnings = Vec::new();
+    for (idx, item) in items.into_iter().enumerate() {
+        let old = model::load_holding(&txn, item.id)
+            .await?
+            .ok_or_else(|| anyhow!("holdings[{idx}]: id={} 종목이 없습니다", item.id))?;
+        let ac = item.asset_class.trim().to_ascii_lowercase();
+        if !classes.iter().any(|a| a.code == ac) {
+            bail!(
+                "holdings[{idx}] ({}): 존재하지 않는 asset_class '{ac}'. 사용 가능: {}",
+                old.name,
+                classes.iter().map(|a| a.code.as_str()).collect::<Vec<_>>().join(", ")
+            );
+        }
+
+        let sector_name = opt_text(item.sector);
+        let new_sector_id = if ac == EQUITY {
+            match sector_name {
+                Some(name) => {
+                    let sec = sectors
+                        .iter()
+                        .find(|s| s.name.eq_ignore_ascii_case(&name))
+                        .ok_or_else(|| {
+                            anyhow!(
+                                "holdings[{idx}] ({}): 존재하지 않는 섹터 '{name}'. 사용 가능한 섹터: {}",
+                                old.name,
+                                sectors.iter().map(|s| s.name.as_str()).collect::<Vec<_>>().join(", ")
+                            )
+                        })?;
+                    Some(sec.id)
+                }
+                None => {
+                    warnings.push(format!("{}: 주 섹터가 지정되지 않아 '미분류'로 집계됩니다", old.name));
+                    None
+                }
+            }
+        } else {
+            if sector_name.is_some() {
+                bail!("holdings[{idx}] ({}): 주 섹터는 asset_class가 equity인 종목에만 지정할 수 있습니다", old.name);
+            }
+            None
+        };
+
+        let ts = now();
+        if old.sector_id != new_sector_id {
+            let reason = opt_text(item.sector_change_reason).ok_or_else(|| {
+                anyhow!("holdings[{idx}] ({}): 기존 종목의 주 섹터를 바꾸려면 sector_change_reason(변경 사유)이 필요합니다", old.name)
+            })?;
+            sector_change::ActiveModel {
+                id: NotSet,
+                holding_id: Set(old.id),
+                holding_name: Set(old.name.clone()),
+                from_sector: Set(name_of_sector(old.sector_id)),
+                to_sector: Set(name_of_sector(new_sector_id)),
+                reason: Set(reason),
+                changed_at: Set(ts.clone()),
+            }
+            .insert(&txn)
+            .await?;
+        }
+
+        if old.asset_class != ac || old.sector_id != new_sector_id {
+            holding::ActiveModel {
+                id: Set(old.id),
+                asset_class: Set(ac),
+                sector_id: Set(new_sector_id),
+                updated_at: Set(ts),
+                ..Default::default()
+            }
+            .update(&txn)
+            .await?;
+        }
+        ids.push(old.id);
+    }
+
+    warnings.extend(same_stock_warnings(&txn, &ids).await?);
+    txn.commit().await?;
+    Ok(WriteResult { ids, warnings })
+}
+
 // ───────────────────────── 계좌 ─────────────────────────
 
 #[derive(Debug, Default, Deserialize)]
@@ -729,57 +832,144 @@ pub struct AssetClassInput {
     pub sort_order: Option<i64>,
 }
 
+async fn upsert_asset_class_in_txn<C: ConnectionTrait>(db: &C, item: AssetClassInput) -> Result<()> {
+    let code = item.code.trim().to_ascii_lowercase();
+    if code.is_empty() || !code.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+        bail!("asset_class code는 영문 소문자/숫자/_ 만 사용할 수 있습니다 (입력: {})", item.code);
+    }
+    let existing: Option<AssetClass> = asset_class::Entity::find_by_id(code.clone()).one(db).await?.map(Into::into);
+    let is_new = existing.is_none();
+    let mut a = match existing {
+        Some(a) => a,
+        None => AssetClass {
+            code: code.clone(),
+            name: item.name.clone().ok_or_else(|| anyhow!("새 자산군 '{code}'에는 name이 필요합니다"))?,
+            target_weight: 0.0,
+            tolerance_pp: None,
+            sort_order: asset_class::Entity::find()
+                .order_by_desc(asset_class::Column::SortOrder)
+                .one(db)
+                .await?
+                .map_or(0, |m| m.sort_order)
+                + 1,
+        },
+    };
+    if let Some(name) = &item.name {
+        a.name = non_empty("name", name)?;
+    }
+    if let Some(t) = item.target_weight {
+        a.target_weight = check_weight(&format!("{code}.target_weight"), t)?;
+    }
+    if let Some(t) = item.tolerance_pp {
+        a.tolerance_pp = t.map(|v| check_weight("tolerance_pp", v)).transpose()?;
+    }
+    if let Some(o) = item.sort_order {
+        a.sort_order = o;
+    }
+    let active = asset_class::ActiveModel {
+        code: Set(a.code),
+        name: Set(a.name),
+        target_weight: Set(a.target_weight),
+        tolerance_pp: Set(a.tolerance_pp),
+        sort_order: Set(a.sort_order),
+    };
+    if is_new {
+        active.insert(db).await?;
+    } else {
+        active.update(db).await?;
+    }
+    Ok(())
+}
+
+async fn delete_asset_class_in_txn<C: ConnectionTrait>(db: &C, raw_code: &str) -> Result<String> {
+    let code = raw_code.trim().to_ascii_lowercase();
+    if code == EQUITY {
+        bail!("equity(주식 위험자산)는 섹터 계산의 기준이라 삭제할 수 없습니다");
+    }
+    let used = holding_names_where(db, holding::Column::AssetClass.eq(code.as_str()).into()).await?;
+    if !used.is_empty() {
+        bail!("자산군 '{code}'에 종목이 있어 삭제할 수 없습니다: {}", used.join(", "));
+    }
+    let res = asset_class::Entity::delete_by_id(code.clone()).exec(db).await?;
+    if res.rows_affected == 0 {
+        bail!("자산군 '{code}'이(가) 없습니다");
+    }
+    Ok(code)
+}
+
+async fn delete_sector_by_id_in_txn<C: ConnectionTrait>(db: &C, id: i64) -> Result<String> {
+    let sec = sector::Entity::find_by_id(id)
+        .one(db)
+        .await?
+        .ok_or_else(|| anyhow!("id={id} 섹터가 없습니다"))?;
+    let used = holding_names_where(db, holding::Column::SectorId.eq(sec.id).into()).await?;
+    if !used.is_empty() {
+        bail!(
+            "섹터 '{}'에 종목이 있어 삭제할 수 없습니다: {}. 먼저 종목의 섹터를 변경하세요",
+            sec.name,
+            used.join(", ")
+        );
+    }
+    sector_group_member::Entity::delete_many()
+        .filter(sector_group_member::Column::SectorId.eq(sec.id))
+        .exec(db)
+        .await?;
+    sector::Entity::delete_by_id(sec.id).exec(db).await?;
+    Ok(sec.name)
+}
+
+#[derive(Debug, Serialize)]
+pub struct SaveAllocationResult {
+    pub warnings: Vec<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct SaveAssetClassesInput {
+    #[serde(default)]
+    pub upsert: Vec<AssetClassInput>,
+    #[serde(default)]
+    pub delete: Vec<String>,
+}
+
+/// 자산군(대분류) 추가·수정·삭제를 하나의 트랜잭션으로 저장한다.
+pub async fn save_asset_classes(db: &DatabaseConnection, input: SaveAssetClassesInput) -> Result<SaveAllocationResult> {
+    if input.upsert.is_empty() && input.delete.is_empty() {
+        bail!("변경할 자산군 항목이 없습니다");
+    }
+    let txn = db.begin().await?;
+
+    let mut deleted_codes = Vec::new();
+    for raw in input.delete {
+        let code = raw.trim().to_ascii_lowercase();
+        if deleted_codes.contains(&code) {
+            continue;
+        }
+        delete_asset_class_in_txn(&txn, &code).await?;
+        deleted_codes.push(code);
+    }
+
+    let mut seen_codes = Vec::new();
+    for item in input.upsert {
+        let code = item.code.trim().to_ascii_lowercase();
+        if seen_codes.contains(&code) {
+            bail!("자산군 코드 '{code}'이(가) 중복됩니다");
+        }
+        seen_codes.push(code);
+        upsert_asset_class_in_txn(&txn, item).await?;
+    }
+
+    let warnings = target_sum_warnings(&txn).await?;
+    txn.commit().await?;
+    Ok(SaveAllocationResult { warnings })
+}
+
 pub async fn upsert_asset_classes(db: &DatabaseConnection, items: Vec<AssetClassInput>) -> Result<Vec<String>> {
     if items.is_empty() {
         bail!("asset_classes 배열이 비어 있습니다");
     }
     let txn = db.begin().await?;
     for item in items {
-        let code = item.code.trim().to_ascii_lowercase();
-        if code.is_empty() || !code.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
-            bail!("asset_class code는 영문 소문자/숫자/_ 만 사용할 수 있습니다 (입력: {})", item.code);
-        }
-        let existing: Option<AssetClass> = asset_class::Entity::find_by_id(code.clone()).one(&txn).await?.map(Into::into);
-        let is_new = existing.is_none();
-        let mut a = match existing {
-            Some(a) => a,
-            None => AssetClass {
-                code: code.clone(),
-                name: item.name.clone().ok_or_else(|| anyhow!("새 자산군 '{code}'에는 name이 필요합니다"))?,
-                target_weight: 0.0,
-                tolerance_pp: None,
-                sort_order: asset_class::Entity::find()
-                    .order_by_desc(asset_class::Column::SortOrder)
-                    .one(&txn)
-                    .await?
-                    .map_or(0, |m| m.sort_order)
-                    + 1,
-            },
-        };
-        if let Some(name) = &item.name {
-            a.name = non_empty("name", name)?;
-        }
-        if let Some(t) = item.target_weight {
-            a.target_weight = check_weight(&format!("{code}.target_weight"), t)?;
-        }
-        if let Some(t) = item.tolerance_pp {
-            a.tolerance_pp = t.map(|v| check_weight("tolerance_pp", v)).transpose()?;
-        }
-        if let Some(o) = item.sort_order {
-            a.sort_order = o;
-        }
-        let active = asset_class::ActiveModel {
-            code: Set(a.code),
-            name: Set(a.name),
-            target_weight: Set(a.target_weight),
-            tolerance_pp: Set(a.tolerance_pp),
-            sort_order: Set(a.sort_order),
-        };
-        if is_new {
-            active.insert(&txn).await?;
-        } else {
-            active.update(&txn).await?;
-        }
+        upsert_asset_class_in_txn(&txn, item).await?;
     }
     let warnings = target_sum_warnings(&txn).await?;
     txn.commit().await?;
@@ -797,6 +987,182 @@ pub struct SectorInput {
     #[serde(default, deserialize_with = "nullable")]
     pub tolerance_pp: Option<Option<f64>>,
     pub sort_order: Option<i64>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct SectorSaveInput {
+    /// 기존 섹터 수정 시 id, 새 섹터 생성 시 None
+    pub id: Option<i64>,
+    pub name: String,
+    #[serde(default)]
+    pub description: Option<String>,
+    pub target_weight: Option<f64>,
+    #[serde(default, deserialize_with = "nullable")]
+    pub max_weight: Option<Option<f64>>,
+    #[serde(default, deserialize_with = "nullable")]
+    pub tolerance_pp: Option<Option<f64>>,
+    pub sort_order: Option<i64>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct SaveSectorsInput {
+    #[serde(default)]
+    pub upsert: Vec<SectorSaveInput>,
+    #[serde(default)]
+    pub delete_ids: Vec<i64>,
+}
+
+/// 주 섹터 추가·수정(id 기준 이름 변경 포함)·삭제를 하나의 트랜잭션으로 저장한다.
+pub async fn save_sectors(db: &DatabaseConnection, input: SaveSectorsInput) -> Result<SaveAllocationResult> {
+    if input.upsert.is_empty() && input.delete_ids.is_empty() {
+        bail!("변경할 섹터 항목이 없습니다");
+    }
+    let txn = db.begin().await?;
+
+    let mut deleted_ids = Vec::new();
+    for id in input.delete_ids {
+        if deleted_ids.contains(&id) {
+            continue;
+        }
+        if input.upsert.iter().any(|u| u.id == Some(id)) {
+            bail!("id={id} 섹터는 동시에 수정하고 삭제할 수 없습니다");
+        }
+        delete_sector_by_id_in_txn(&txn, id).await?;
+        deleted_ids.push(id);
+    }
+
+    let existing = model::load_sectors(&txn).await?;
+    let mut next_order = existing.iter().map(|s| s.sort_order).max().unwrap_or(0) + 1;
+
+    let mut updates: Vec<(Sector, Sector)> = Vec::new();
+    let mut inserts: Vec<Sector> = Vec::new();
+    let mut seen_ids: Vec<i64> = Vec::new();
+
+    for item in input.upsert {
+        let name = non_empty("name", &item.name)?;
+        match item.id {
+            Some(id) => {
+                if seen_ids.contains(&id) {
+                    bail!("id={id} 섹터가 중복 입력되었습니다");
+                }
+                seen_ids.push(id);
+                let old = existing
+                    .iter()
+                    .find(|s| s.id == id)
+                    .cloned()
+                    .ok_or_else(|| anyhow!("id={id} 섹터가 없습니다"))?;
+                let mut updated = old.clone();
+                updated.name = name;
+                if let Some(d) = item.description {
+                    updated.description = d.trim().to_string();
+                }
+                if let Some(t) = item.target_weight {
+                    updated.target_weight = check_weight(&format!("{}.target_weight", updated.name), t)?;
+                }
+                if let Some(m) = item.max_weight {
+                    updated.max_weight = m.map(|v| check_weight("max_weight", v)).transpose()?;
+                }
+                if let Some(t) = item.tolerance_pp {
+                    updated.tolerance_pp = t.map(|v| check_weight("tolerance_pp", v)).transpose()?;
+                }
+                if let Some(o) = item.sort_order {
+                    updated.sort_order = o;
+                }
+                updates.push((old, updated));
+            }
+            None => {
+                let target_weight = match item.target_weight {
+                    Some(t) => check_weight(&format!("{name}.target_weight"), t)?,
+                    None => 0.0,
+                };
+                let max_weight = match item.max_weight {
+                    Some(m) => m.map(|v| check_weight("max_weight", v)).transpose()?,
+                    None => None,
+                };
+                let tolerance_pp = match item.tolerance_pp {
+                    Some(t) => t.map(|v| check_weight("tolerance_pp", v)).transpose()?,
+                    None => None,
+                };
+                let sort_order = item.sort_order.unwrap_or_else(|| {
+                    let o = next_order;
+                    next_order += 1;
+                    o
+                });
+                inserts.push(Sector {
+                    id: 0,
+                    name,
+                    description: item.description.unwrap_or_default().trim().to_string(),
+                    target_weight,
+                    max_weight,
+                    tolerance_pp,
+                    sort_order,
+                });
+            }
+        }
+    }
+
+    // 최종 섹터 이름 중복 검사 (대소문자 무시, SQLite COLLATE NOCASE와 일치)
+    let mut final_names: Vec<String> = Vec::new();
+    for s in &existing {
+        if !seen_ids.contains(&s.id) {
+            final_names.push(s.name.clone());
+        }
+    }
+    for (_, s) in &updates {
+        if final_names.iter().any(|n| n.eq_ignore_ascii_case(&s.name)) {
+            bail!("섹터 이름 '{}'이(가) 중복됩니다", s.name);
+        }
+        final_names.push(s.name.clone());
+    }
+    for s in &inserts {
+        if final_names.iter().any(|n| n.eq_ignore_ascii_case(&s.name)) {
+            bail!("섹터 이름 '{}'이(가) 중복됩니다", s.name);
+        }
+        final_names.push(s.name.clone());
+    }
+
+    // 이름 맞바꾸기 등 일시적 UNIQUE 충돌을 피하기 위해 이름이 바뀌는 행은 먼저 임시 이름으로 변경한다
+    for (idx, (old, updated)) in updates.iter().enumerate() {
+        if !old.name.eq_ignore_ascii_case(&updated.name) {
+            sector::ActiveModel {
+                id: Set(updated.id),
+                name: Set(format!("__tmp_sector_rename_{}_{}", updated.id, idx)),
+                ..Default::default()
+            }
+            .update(&txn)
+            .await?;
+        }
+    }
+    for (_, s) in updates {
+        sector::ActiveModel {
+            id: Set(s.id),
+            name: Set(s.name),
+            description: Set(s.description),
+            target_weight: Set(s.target_weight),
+            max_weight: Set(s.max_weight),
+            tolerance_pp: Set(s.tolerance_pp),
+            sort_order: Set(s.sort_order),
+        }
+        .update(&txn)
+        .await?;
+    }
+    for s in inserts {
+        sector::ActiveModel {
+            id: NotSet,
+            name: Set(s.name),
+            description: Set(s.description),
+            target_weight: Set(s.target_weight),
+            max_weight: Set(s.max_weight),
+            tolerance_pp: Set(s.tolerance_pp),
+            sort_order: Set(s.sort_order),
+        }
+        .insert(&txn)
+        .await?;
+    }
+
+    let warnings = target_sum_warnings(&txn).await?;
+    txn.commit().await?;
+    Ok(SaveAllocationResult { warnings })
 }
 
 pub async fn upsert_sectors(db: &DatabaseConnection, items: Vec<SectorInput>) -> Result<Vec<String>> {
@@ -982,35 +1348,12 @@ pub async fn delete_strategy_items(db: &DatabaseConnection, input: DeleteStrateg
     }
     for name in &input.sectors {
         let sector = require_sector(&txn, name).await?;
-        let used = holding_names_where(&txn, holding::Column::SectorId.eq(sector.id).into()).await?;
-        if !used.is_empty() {
-            bail!(
-                "섹터 '{}'에 종목이 있어 삭제할 수 없습니다: {}. upsert_holdings로 먼저 섹터를 변경하세요",
-                sector.name,
-                used.join(", ")
-            );
-        }
-        sector_group_member::Entity::delete_many()
-            .filter(sector_group_member::Column::SectorId.eq(sector.id))
-            .exec(&txn)
-            .await?;
-        sector::Entity::delete_by_id(sector.id).exec(&txn).await?;
-        deleted.push(format!("섹터: {}", sector.name));
+        let removed_name = delete_sector_by_id_in_txn(&txn, sector.id).await?;
+        deleted.push(format!("섹터: {removed_name}"));
     }
     for code in &input.asset_classes {
-        let code = code.trim().to_ascii_lowercase();
-        if code == EQUITY {
-            bail!("equity(주식 위험자산)는 섹터 계산의 기준이라 삭제할 수 없습니다");
-        }
-        let used = holding_names_where(&txn, holding::Column::AssetClass.eq(code.as_str()).into()).await?;
-        if !used.is_empty() {
-            bail!("자산군 '{code}'에 종목이 있어 삭제할 수 없습니다: {}", used.join(", "));
-        }
-        let res = asset_class::Entity::delete_by_id(code.clone()).exec(&txn).await?;
-        if res.rows_affected == 0 {
-            bail!("자산군 '{code}'이(가) 없습니다");
-        }
-        deleted.push(format!("자산군: {code}"));
+        let removed_code = delete_asset_class_in_txn(&txn, code).await?;
+        deleted.push(format!("자산군: {removed_code}"));
     }
     if deleted.is_empty() {
         bail!("삭제할 항목이 지정되지 않았습니다");
@@ -1079,4 +1422,234 @@ pub async fn update_settings(db: &DatabaseConnection, input: SettingsInput) -> R
     .await?;
     txn.commit().await?;
     Ok(saved.into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct TempDb {
+        path: PathBuf,
+        db: DatabaseConnection,
+    }
+
+    impl TempDb {
+        async fn new() -> Self {
+            static COUNTER: AtomicUsize = AtomicUsize::new(0);
+            let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!("stock_portfolio_test_{}_{n}.db", std::process::id()));
+            let _ = std::fs::remove_file(&path);
+            let db = crate::db::connect(&path).await.expect("임시 DB 생성");
+            Self { path, db }
+        }
+    }
+
+    impl Drop for TempDb {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.path);
+            let _ = std::fs::remove_file(format!("{}-wal", self.path.display()));
+            let _ = std::fs::remove_file(format!("{}-shm", self.path.display()));
+        }
+    }
+
+    #[tokio::test]
+    async fn save_asset_classes_edits_adds_deletes_and_protects_equity() {
+        let tmp = TempDb::new().await;
+
+        // 새 자산군(현물) 추가 + 기존 비중 변경 + 빈 자산군(gold) 삭제
+        let res = save_asset_classes(
+            &tmp.db,
+            SaveAssetClassesInput {
+                upsert: vec![
+                    AssetClassInput { code: "equity".into(), name: Some("위험자산".into()), target_weight: Some(70.0), tolerance_pp: Some(Some(4.0)), sort_order: Some(1) },
+                    AssetClassInput { code: "cash".into(), name: Some("현금".into()), target_weight: Some(10.0), tolerance_pp: Some(None), sort_order: Some(2) },
+                    AssetClassInput { code: "bond".into(), name: Some("채권".into()), target_weight: Some(10.0), tolerance_pp: Some(None), sort_order: Some(3) },
+                    AssetClassInput { code: "commodity".into(), name: Some("현물".into()), target_weight: Some(10.0), tolerance_pp: Some(Some(2.0)), sort_order: Some(4) },
+                ],
+                delete: vec!["gold".into()],
+            },
+        )
+        .await
+        .expect("저장 성공");
+        assert!(res.warnings.is_empty());
+
+        let classes = model::load_asset_classes(&tmp.db).await.unwrap();
+        assert_eq!(classes.iter().map(|c| c.code.as_str()).collect::<Vec<_>>(), vec!["equity", "cash", "bond", "commodity"]);
+        assert_eq!(classes[0].name, "위험자산");
+        assert_eq!(classes[0].tolerance_pp, Some(4.0));
+        assert_eq!(classes[3].name, "현물");
+
+        // equity 삭제는 거부되어야 한다
+        let err = save_asset_classes(
+            &tmp.db,
+            SaveAssetClassesInput { upsert: vec![], delete: vec!["equity".into()] },
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("equity"));
+    }
+
+    #[tokio::test]
+    async fn save_sectors_supports_rename_swap_add_and_delete_guard() {
+        let tmp = TempDb::new().await;
+
+        // 섹터 2개 생성
+        let res = save_sectors(
+            &tmp.db,
+            SaveSectorsInput {
+                upsert: vec![
+                    SectorSaveInput { id: None, name: "AI".into(), description: Some("인공지능".into()), target_weight: Some(60.0), max_weight: Some(Some(70.0)), tolerance_pp: Some(None), sort_order: Some(1) },
+                    SectorSaveInput { id: None, name: "Energy".into(), description: Some("에너지".into()), target_weight: Some(40.0), max_weight: Some(None), tolerance_pp: Some(Some(3.0)), sort_order: Some(2) },
+                ],
+                delete_ids: vec![],
+            },
+        )
+        .await
+        .expect("초기 섹터 생성");
+        assert!(!res.warnings.iter().any(|w| w.contains("주 섹터")));
+
+        let secs = model::load_sectors(&tmp.db).await.unwrap();
+        assert_eq!(secs.len(), 2);
+        let id_ai = secs[0].id;
+        let id_energy = secs[1].id;
+
+        // 종목을 AI 섹터에 배정
+        upsert_holdings(
+            &tmp.db,
+            vec![HoldingInput {
+                name: Some("NVIDIA".into()),
+                symbol: Some(Some("NVDA".into())),
+                asset_class: Some("equity".into()),
+                sector: Some(Some("AI".into())),
+                currency: Some("KRW".into()),
+                market_value: Some(1_000_000.0),
+                ..Default::default()
+            }],
+        )
+        .await
+        .unwrap();
+
+        // 두 섹터의 이름을 맞바꾸고 새 섹터 추가 (UNIQUE 충돌 없이 통과해야 함)
+        save_sectors(
+            &tmp.db,
+            SaveSectorsInput {
+                upsert: vec![
+                    SectorSaveInput { id: Some(id_ai), name: "Energy".into(), description: None, target_weight: Some(50.0), max_weight: None, tolerance_pp: None, sort_order: Some(1) },
+                    SectorSaveInput { id: Some(id_energy), name: "AI".into(), description: None, target_weight: Some(30.0), max_weight: None, tolerance_pp: None, sort_order: Some(2) },
+                    SectorSaveInput { id: None, name: "Bio".into(), description: Some("바이오".into()), target_weight: Some(20.0), max_weight: Some(None), tolerance_pp: Some(None), sort_order: Some(3) },
+                ],
+                delete_ids: vec![],
+            },
+        )
+        .await
+        .expect("이름 맞바꾸기 + 추가 성공");
+
+        // 종목이 남아있는 섹터(id_ai)는 삭제 거부, 빈 섹터(id_energy)는 삭제 성공
+        let err = save_sectors(&tmp.db, SaveSectorsInput { upsert: vec![], delete_ids: vec![id_ai] }).await.unwrap_err();
+        assert!(err.to_string().contains("NVIDIA"));
+
+        let del_res = save_sectors(&tmp.db, SaveSectorsInput { upsert: vec![], delete_ids: vec![id_energy] })
+            .await
+            .expect("빈 섹터 삭제 성공");
+        assert!(del_res.warnings.iter().any(|w| w.contains("주 섹터"))); // 합계 70% 경고
+    }
+
+    #[tokio::test]
+    async fn update_holding_allocations_logs_sector_changes_and_preserves_market_value() {
+        let tmp = TempDb::new().await;
+        save_sectors(
+            &tmp.db,
+            SaveSectorsInput {
+                upsert: vec![
+                    SectorSaveInput { id: None, name: "AI".into(), description: None, target_weight: Some(50.0), max_weight: None, tolerance_pp: None, sort_order: Some(1) },
+                    SectorSaveInput { id: None, name: "Bio".into(), description: None, target_weight: Some(50.0), max_weight: None, tolerance_pp: None, sort_order: Some(2) },
+                ],
+                delete_ids: vec![],
+            },
+        )
+        .await
+        .unwrap();
+
+        // quantity*price != market_value인 행을 직접 생성해 market_value 보존 여부 검증
+        let inserted = holding::ActiveModel {
+            id: NotSet,
+            name: Set("테스트채권형ETF".into()),
+            symbol: Set(Some("TEST".into())),
+            owner: Set("가족".into()),
+            account_id: Set(None),
+            asset_class: Set("equity".into()),
+            sector_id: Set(None),
+            currency: Set("KRW".into()),
+            quantity: Set(Some(10.0)),
+            price: Set(Some(100.0)),
+            market_value: Set(1_234_567.0),
+            target_weight: Set(None),
+            exposures: Set("[]".into()),
+            strategy_tags: Set("[]".into()),
+            note: Set(None),
+            cost_basis: Set(None),
+            purchase_amount: Set(None),
+            unrealized_gain: Set(None),
+            return_rate: Set(None),
+            created_at: Set(now()),
+            updated_at: Set(now()),
+        }
+        .insert(&tmp.db)
+        .await
+        .unwrap();
+
+        // 사유 없이 섹터를 지정하면 실패
+        assert!(
+            update_holding_allocations(
+                &tmp.db,
+                vec![HoldingAllocationInput { id: inserted.id, asset_class: "equity".into(), sector: Some("AI".into()), sector_change_reason: None }],
+            )
+            .await
+            .is_err()
+        );
+
+        // 사유와 함께 섹터 지정 → 이력 기록 + market_value 그대로 유지
+        update_holding_allocations(
+            &tmp.db,
+            vec![HoldingAllocationInput {
+                id: inserted.id,
+                asset_class: "equity".into(),
+                sector: Some("AI".into()),
+                sector_change_reason: Some("초기 섹터 분류".into()),
+            }],
+        )
+        .await
+        .expect("초기 섹터 분류 성공");
+
+        let h = model::load_holding(&tmp.db, inserted.id).await.unwrap().unwrap();
+        assert!((h.market_value - 1_234_567.0).abs() < 1e-6);
+        assert!(h.sector_id.is_some());
+
+        // equity -> bond로 변경 시 섹터 해제 및 이력 기록
+        update_holding_allocations(
+            &tmp.db,
+            vec![HoldingAllocationInput {
+                id: inserted.id,
+                asset_class: "bond".into(),
+                sector: None,
+                sector_change_reason: Some("채권 대분류로 이동".into()),
+            }],
+        )
+        .await
+        .expect("채권 이동 성공");
+
+        let h2 = model::load_holding(&tmp.db, inserted.id).await.unwrap().unwrap();
+        assert_eq!(h2.asset_class, "bond");
+        assert_eq!(h2.sector_id, None);
+        assert!((h2.market_value - 1_234_567.0).abs() < 1e-6);
+
+        let changes = model::load_sector_changes(&tmp.db, Some(inserted.id), 10).await.unwrap();
+        assert_eq!(changes.len(), 2);
+        assert_eq!(changes[0].from_sector.as_deref(), Some("AI"));
+        assert_eq!(changes[0].to_sector, None);
+        assert_eq!(changes[1].from_sector, None);
+        assert_eq!(changes[1].to_sector.as_deref(), Some("AI"));
+    }
 }
