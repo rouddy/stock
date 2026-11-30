@@ -82,12 +82,15 @@ export default function App() {
         {s && data && (
           <main className={loading ? 'dim' : undefined} aria-busy={loading}>
             {s.holdingCount === 0 ? (
-              <div className="card empty-state">
-                <h2>보유 종목이 없습니다</h2>
-                <p>
-                  <code>server/</code> 에서 <code>cargo run -- seed</code> 로 예제 데이터를 넣거나, MCP 도구 <code>upsert_holdings</code> 로 종목을 추가하세요.
-                </p>
-              </div>
+              <>
+                <div className="card empty-state">
+                  <h2>보유 종목이 없습니다</h2>
+                  <p>
+                    <code>server/</code> 에서 <code>cargo run -- seed</code> 로 예제 데이터를 넣거나, 아래에서 증권사 엑셀(.xlsx) 파일을 가져오세요.
+                  </p>
+                </div>
+                <HoldingsTable holdings={data.holdings} total={s.totalValue} onImportSuccess={load} />
+              </>
             ) : (
               <>
                 <KpiRow s={s} />
@@ -101,7 +104,7 @@ export default function App() {
                   <GroupsCard s={s} />
                 </div>
                 <ExposuresCard s={s} />
-                <HoldingsTable holdings={data.holdings} total={s.totalValue} />
+                <HoldingsTable holdings={data.holdings} total={s.totalValue} onImportSuccess={load} />
                 <div className="grid two">
                   <NotesCard s={s} />
                   <SectorChangesCard changes={data.sectorChanges} />

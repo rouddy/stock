@@ -17,6 +17,7 @@ mod ops;
 mod seed;
 mod summary;
 mod web;
+mod xlsx_import;
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -35,35 +36,53 @@ stock-portfolio — 가족 포트폴리오 비중/목표 관리 서버
   stock-portfolio [serve]          웹 대시보드 + GraphQL API(/api/graphql) + MCP(HTTP /mcp) 서버 실행
   stock-portfolio mcp              MCP stdio 서버 실행 (Claude Desktop/Claude Code 등)
   stock-portfolio seed [--force]   example 문서(2026-11-06 기준) 데이터로 초기화
+  stock-portfolio import <path..>  증권사 엑셀(XLSX) 파일 잔고 가져오기
   stock-portfolio schema           GraphQL 스키마(SDL) 출력
 
 옵션:
-  --db <path>   SQLite 파일 경로 (기본: Rocket.toml의 database_path)
-  --force       seed 시 기존 데이터를 지우고 다시 입력
+  --db <path>       SQLite 파일 경로 (기본: Rocket.toml의 database_path)
+  --force           seed 시 기존 데이터를 지우고 다시 입력
+  --account <num>   계좌번호 지정 (엑셀 내에 계좌번호가 없을 때 사용)
+  --company <name>  증권회사 이름 지정 (자동 인식 대신 지정할 때 사용)
 ";
 
 struct Cli {
     command: String,
     db: Option<PathBuf>,
     force: bool,
+    paths: Vec<PathBuf>,
+    account: Option<String>,
+    company: Option<String>,
 }
 
 fn parse_cli() -> Result<Cli> {
     let mut command = None;
     let mut db = None;
     let mut force = false;
+    let mut paths = Vec::new();
+    let mut account = None;
+    let mut company = None;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--db" => db = Some(PathBuf::from(args.next().ok_or_else(|| anyhow!("--db 뒤에 경로가 필요합니다"))?)),
             "--force" => force = true,
+            "--account" => account = Some(args.next().ok_or_else(|| anyhow!("--account 뒤에 계좌번호가 필요합니다"))?),
+            "--company" => company = Some(args.next().ok_or_else(|| anyhow!("--company 뒤에 회사명이 필요합니다"))?),
             "-h" | "--help" => command = Some("help".to_string()),
             other if other.starts_with('-') => bail!("알 수 없는 옵션: {other}"),
             other if command.is_none() => command = Some(other.to_string()),
-            other => bail!("인자가 너무 많습니다: {other}"),
+            other => paths.push(PathBuf::from(other)),
         }
     }
-    Ok(Cli { command: command.unwrap_or_else(|| "serve".into()), db, force })
+    Ok(Cli {
+        command: command.unwrap_or_else(|| "serve".into()),
+        db,
+        force,
+        paths,
+        account,
+        company,
+    })
 }
 
 fn load_config(db_override: Option<PathBuf>) -> Result<(Figment, AppConfig)> {
@@ -120,6 +139,61 @@ async fn run(cli: Cli) -> Result<()> {
                 config.database_path.display(),
                 holding_count(&db).await?
             );
+            Ok(())
+        }
+        "import" | "import-xlsx" => {
+            let (_, config) = load_config(cli.db)?;
+            let db = db::connect(&config.database_path).await?;
+            if cli.paths.is_empty() {
+                bail!("가져올 엑셀(.xlsx) 파일 경로를 지정하세요.\n예: stock-portfolio import example/KB증권.xlsx\n또는 stock-portfolio import example/*.xlsx");
+            }
+
+            let mut files_to_import = Vec::new();
+            for p in &cli.paths {
+                if p.is_dir() {
+                    for entry in std::fs::read_dir(p)? {
+                        let path = entry?.path();
+                        if path.extension().and_then(|s| s.to_str()) == Some("xlsx") {
+                            files_to_import.push(path);
+                        }
+                    }
+                } else if p.is_file() {
+                    files_to_import.push(p.clone());
+                } else {
+                    bail!("파일을 찾을 수 없습니다: {}", p.display());
+                }
+            }
+            files_to_import.sort();
+
+            if files_to_import.is_empty() {
+                bail!("가져올 .xlsx 파일이 없습니다");
+            }
+
+            for file in files_to_import {
+                println!("==> 엑셀 가져오는 중: {}", file.display());
+                let res = xlsx_import::import_file(
+                    &db,
+                    &file,
+                    cli.account.as_deref(),
+                    cli.company.as_deref(),
+                )
+                .await?;
+
+                println!("  [서식: {}]", res.broker_format);
+                for acc in res.accounts {
+                    println!(
+                        "  계좌: {} {} ({}) — 총 {}개 종목 (신규 {}, 갱신 {}, 삭제 {})",
+                        acc.company, acc.account_number, acc.account_type, acc.total, acc.inserted, acc.updated, acc.deleted
+                    );
+                    for h in acc.holdings {
+                        println!("    • {h}");
+                    }
+                }
+                for w in res.warnings {
+                    eprintln!("  [주의] {w}");
+                }
+            }
+            println!("가져오기 완료! 총 보유 종목 수: {}", holding_count(&db).await?);
             Ok(())
         }
         other => bail!("알 수 없는 명령: {other}\n\n{USAGE}"),

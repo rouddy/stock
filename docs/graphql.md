@@ -178,6 +178,10 @@ curl -s -G http://127.0.0.1:8000/api/graphql \
 | `weightInEquity` | 위험자산 내 비중 — equity 종목만, 나머지는 `null` |
 | `targetWeight`, `diffPp` | 이 행의 종목 목표 비중(가족 전체 대비)과 차이 — 설정한 경우만. 경고는 같은 종목 행을 합산해 판단 ([MCP 문서](mcp.md#종목-합산-규칙)) |
 | `exposures`, `strategyTags` | 보조 노출, 전략 태그 |
+| `costBasis` | 매입단가 (보유 통화 기준) |
+| `purchaseAmount` | 매입금액 (보유 통화 기준) |
+| `unrealizedGain`, `unrealizedGainKrw` | 평가손익 (보유 통화 기준 / 원화 환산) |
+| `returnRate` | 수익률 (%) |
 | `updatedAt` | 마지막 수정 시각 (UTC) |
 
 ### AccountView
@@ -535,6 +539,26 @@ type HoldingView {
   exposures: [String!]!
   strategyTags: [String!]!
   note: String
+  """
+  매입단가 (보유 통화 기준)
+  """
+  costBasis: Float
+  """
+  매입금액 (보유 통화 기준)
+  """
+  purchaseAmount: Float
+  """
+  평가손익 (보유 통화 기준)
+  """
+  unrealizedGain: Float
+  """
+  평가손익 (원화 환산)
+  """
+  unrealizedGainKrw: Float
+  """
+  수익률 (%)
+  """
+  returnRate: Float
   updatedAt: String!
 }
 

@@ -155,6 +155,11 @@ export interface HoldingView {
   exposures: string[]
   strategyTags: string[]
   note: string | null
+  costBasis: number | null
+  purchaseAmount: number | null
+  unrealizedGain: number | null
+  unrealizedGainKrw: number | null
+  returnRate: number | null
   updatedAt: string
 }
 
@@ -309,6 +314,11 @@ const DASHBOARD_QUERY = /* GraphQL */ `
       exposures
       strategyTags
       note
+      costBasis
+      purchaseAmount
+      unrealizedGain
+      unrealizedGainKrw
+      returnRate
       updatedAt
     }
     sectorChanges(limit: $changeLimit) {

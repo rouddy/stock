@@ -13,8 +13,9 @@ use sea_orm::{ConnectOptions, ConnectionTrait, Database, DatabaseConnection, DbB
 
 /// 스키마 버전은 PRAGMA user_version에 기록한다. 변경 시 SQL 파일을 추가하고 여기에 등록한다.
 const MIGRATIONS: &[&str] = &[
-    include_str!("../migrations/001_init.sql"),     // user_version 1
-    include_str!("../migrations/002_accounts.sql"), // user_version 2: 계좌 테이블, holdings.account_id
+    include_str!("../migrations/001_init.sql"),            // user_version 1
+    include_str!("../migrations/002_accounts.sql"),        // user_version 2: 계좌 테이블, holdings.account_id
+    include_str!("../migrations/003_holding_details.sql"), // user_version 3: 매입단가, 매입금액, 평가손익, 수익률
 ];
 
 pub async fn connect(path: &Path) -> Result<DatabaseConnection> {

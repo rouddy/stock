@@ -114,6 +114,16 @@ pub struct HoldingView {
     pub exposures: Vec<String>,
     pub strategy_tags: Vec<String>,
     pub note: Option<String>,
+    /// 매입단가 (보유 통화 기준)
+    pub cost_basis: Option<f64>,
+    /// 매입금액 (보유 통화 기준)
+    pub purchase_amount: Option<f64>,
+    /// 평가손익 (보유 통화 기준)
+    pub unrealized_gain: Option<f64>,
+    /// 평가손익 (원화 환산)
+    pub unrealized_gain_krw: Option<f64>,
+    /// 수익률 (%)
+    pub return_rate: Option<f64>,
     pub updated_at: String,
 }
 
@@ -290,6 +300,11 @@ pub fn holding_views(p: &Portfolio) -> Vec<HoldingView> {
                 exposures: h.exposures.clone(),
                 strategy_tags: h.strategy_tags.clone(),
                 note: h.note.clone(),
+                cost_basis: h.cost_basis,
+                purchase_amount: h.purchase_amount,
+                unrealized_gain: h.unrealized_gain,
+                unrealized_gain_krw: h.unrealized_gain.map(|g| krw(g * fx)),
+                return_rate: h.return_rate,
                 updated_at: h.updated_at.clone(),
             }
         })

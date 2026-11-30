@@ -69,6 +69,7 @@ stock-portfolio [명령] [옵션]
 | `mcp` | MCP stdio 서버 실행. stdin이 닫히면 종료 | stdout에는 MCP 메시지만, 로그는 stderr |
 | `seed` | 예제 문서(2026-11-06 기준) 데이터 입력. **데이터가 있으면 거부** | 완료 메시지(종목 수) |
 | `seed --force` | 종목·계좌·섹터·그룹·변경 이력·추가 자산군·추가 환율을 지우고 다시 입력 | 같음 |
+| `import <path..>` | 증권사 엑셀(.xlsx) 파일/디렉터리에서 보유종목 가져오기 (동일 계좌 완전 덮어쓰기) | 계좌별 가져오기 결과 요약 |
 | `schema` | GraphQL 스키마(SDL) 출력. DB에 접근하지 않음 | SDL |
 | `help`, `-h`, `--help` | 사용법 출력 | 사용법 |
 
@@ -76,6 +77,8 @@ stock-portfolio [명령] [옵션]
 |---|---|
 | `--db <path>` | SQLite 파일 경로. `database_path` 설정보다 우선 |
 | `--force` | `seed`에서 기존 데이터를 덮어씀 |
+| `--account <num>` | `import` 시 파일 내 계좌번호가 없거나 강제 지정할 계좌번호 |
+| `--company <name>` | `import` 시 파일 내 증권사명이 없거나 강제 지정할 증권사명 |
 
 - 성공하면 종료 코드 `0`, 실패하면 `오류: ...`를 stderr에 쓰고 `1`로 끝납니다.
 - 알 수 없는 명령·옵션, 인자 개수 초과도 오류(`1`)입니다.
@@ -209,7 +212,7 @@ flowchart LR
 
 ## 6. 데이터베이스 스키마
 
-스키마의 원본은 [migrations/](migrations/)의 SQL([001_init.sql](migrations/001_init.sql), [002_accounts.sql](migrations/002_accounts.sql))이고, [src/entity/](src/entity/)는 이를 SeaORM에 옮겨 적은 것입니다.
+스키마의 원본은 [migrations/](migrations/)의 SQL([001_init.sql](migrations/001_init.sql), [002_accounts.sql](migrations/002_accounts.sql), [003_holding_details.sql](migrations/003_holding_details.sql))이고, [src/entity/](src/entity/)는 이를 SeaORM에 옮겨 적은 것입니다.
 
 ### 6.1 ERD
 
@@ -292,6 +295,10 @@ erDiagram
         TEXT exposures "JSON 문자열 배열"
         TEXT strategy_tags "JSON 문자열 배열"
         TEXT note "NULL 가능"
+        REAL cost_basis "매입단가, NULL 가능"
+        REAL purchase_amount "매입금액, NULL 가능"
+        REAL unrealized_gain "평가손익, NULL 가능"
+        REAL return_rate "수익률(%), NULL 가능"
         TEXT created_at "UTC"
         TEXT updated_at "UTC"
     }
@@ -415,6 +422,10 @@ erDiagram
 | `exposures` | TEXT | | `'[]'` | 보조 노출 태그, JSON 문자열 배열 |
 | `strategy_tags` | TEXT | | `'[]'` | 전략 태그, JSON 문자열 배열 |
 | `note` | TEXT | ✓ | | 분류 이유·메모 |
+| `cost_basis` | REAL | ✓ | | 매입단가 (보유 통화 기준, 3번 마이그레이션) |
+| `purchase_amount` | REAL | ✓ | | 매입금액 (보유 통화 기준, 3번 마이그레이션) |
+| `unrealized_gain` | REAL | ✓ | | 평가손익 (보유 통화 기준, 3번 마이그레이션) |
+| `return_rate` | REAL | ✓ | | 수익률 (%, 3번 마이그레이션) |
 | `created_at`, `updated_at` | TEXT | | `datetime('now')` | 앱이 쓰기마다 `updated_at`을 갱신 |
 
 인덱스: `idx_holdings_sector (sector_id)`, `idx_holdings_symbol (symbol)`, `idx_holdings_account (account_id)`.
@@ -502,9 +513,9 @@ erDiagram
 
 ```rust
 const MIGRATIONS: &[&str] = &[
-    include_str!("../migrations/001_init.sql"),     // user_version 1
-    include_str!("../migrations/002_accounts.sql"), // user_version 2: 계좌 테이블, holdings.account_id
-    // include_str!("../migrations/003_....sql"),   // user_version 3
+    include_str!("../migrations/001_init.sql"),            // user_version 1
+    include_str!("../migrations/002_accounts.sql"),        // user_version 2: 계좌 테이블, holdings.account_id
+    include_str!("../migrations/003_holding_details.sql"), // user_version 3: 매입단가, 매입금액, 평가손익, 수익률
 ];
 ```
 
@@ -512,6 +523,7 @@ const MIGRATIONS: &[&str] = &[
 |---|---|---|
 | 1 | [001_init.sql](migrations/001_init.sql) | 초기 스키마와 기본 행 |
 | 2 | [002_accounts.sql](migrations/002_accounts.sql) | `accounts` 테이블, `holdings.account_id`(FK, NULL 허용) + 인덱스. 기존 종목은 모두 계좌 미지정 |
+| 3 | [003_holding_details.sql](migrations/003_holding_details.sql) | `holdings` 테이블에 `cost_basis`, `purchase_amount`, `unrealized_gain`, `return_rate` 컬럼 추가 |
 
 **규칙**
 

@@ -22,6 +22,10 @@ pub struct Model {
     pub exposures: String,
     pub strategy_tags: String,
     pub note: Option<String>,
+    pub cost_basis: Option<f64>,
+    pub purchase_amount: Option<f64>,
+    pub unrealized_gain: Option<f64>,
+    pub return_rate: Option<f64>,
     pub created_at: String,
     pub updated_at: String,
 }

@@ -184,6 +184,7 @@ async fn run_tool(db: &DatabaseConnection, name: &str, args: Value) -> Option<Re
         "delete_holdings" => delete_holdings(db, args).await,
         "upsert_accounts" => upsert_accounts(db, args).await,
         "delete_accounts" => delete_accounts(db, args).await,
+        "import_holdings_xlsx" => import_holdings_xlsx(db, args).await,
         "update_market_data" => update_market_data(db, args).await,
         "upsert_asset_classes" => upsert_asset_classes(db, args).await,
         "upsert_sectors" => upsert_sectors(db, args).await,
@@ -245,6 +246,25 @@ async fn upsert_accounts(db: &DatabaseConnection, args: Value) -> Result<Value> 
 async fn delete_accounts(db: &DatabaseConnection, args: Value) -> Result<Value> {
     let a: IdsArgs = parse(args)?;
     Ok(json!({ "deleted": ops::delete_accounts(db, &a.ids).await? }))
+}
+
+#[derive(Deserialize)]
+struct ImportXlsxArgs {
+    file_path: String,
+    account_number: Option<String>,
+    company: Option<String>,
+}
+
+async fn import_holdings_xlsx(db: &DatabaseConnection, args: Value) -> Result<Value> {
+    let a: ImportXlsxArgs = parse(args)?;
+    let res = crate::xlsx_import::import_file(
+        db,
+        std::path::Path::new(&a.file_path),
+        a.account_number.as_deref(),
+        a.company.as_deref(),
+    )
+    .await?;
+    Ok(json!(res))
 }
 
 async fn update_market_data(db: &DatabaseConnection, args: Value) -> Result<Value> {
@@ -376,6 +396,10 @@ fn tool_definitions() -> Value {
                                 "exposures": string_array("보조 노출 태그 (예: Cloud Infrastructure). 전달 시 전체 교체"),
                                 "strategy_tags": string_array("전략 태그 (예: Income / Covered Call). 전달 시 전체 교체"),
                                 "note": nullable_string("분류 이유·메모"),
+                                "cost_basis": nullable_number("보유 통화 기준 매입단가"),
+                                "purchase_amount": nullable_number("보유 통화 기준 매입금액"),
+                                "unrealized_gain": nullable_number("보유 통화 기준 평가손익"),
+                                "return_rate": nullable_number("수익률(%)"),
                                 "sector_change_reason": { "type": "string", "description": "기존 종목의 주 섹터를 바꿀 때 필수인 변경 사유" }
                             }
                         }
@@ -431,6 +455,21 @@ fn tool_definitions() -> Value {
                 "type": "object",
                 "required": ["ids"],
                 "properties": { "ids": { "type": "array", "items": { "type": "integer" }, "minItems": 1 } }
+            },
+            "annotations": write(true, true),
+        }),
+        json!({
+            "name": "import_holdings_xlsx",
+            "title": "증권사 엑셀(XLSX) 잔고 가져오기",
+            "description": "증권사별 export 엑셀(.xlsx) 파일(KB증권, 메리츠증권, 미래에셋증권, 삼성증권, 신한투자증권 및 일반 서식)의 서식을 자동 인식하여 계좌 및 보유 종목을 가져온다. 계좌번호가 같은 계좌의 기존 보유 내역이 있으면 덮어쓰며, 엑셀 파일에 없는 종목은 삭제한다.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["file_path"],
+                "properties": {
+                    "file_path": { "type": "string", "description": "가져올 엑셀(.xlsx) 파일의 경로" },
+                    "account_number": { "type": "string", "description": "선택사항. 엑셀 파일 내에 계좌번호가 없을 때 사용할 계좌번호 (예: 미래에셋, 신한)" },
+                    "company": { "type": "string", "description": "선택사항. 증권사 이름" }
+                }
             },
             "annotations": write(true, true),
         }),

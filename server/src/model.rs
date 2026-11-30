@@ -234,6 +234,10 @@ pub struct Holding {
     pub exposures: Vec<String>,
     pub strategy_tags: Vec<String>,
     pub note: Option<String>,
+    pub cost_basis: Option<f64>,
+    pub purchase_amount: Option<f64>,
+    pub unrealized_gain: Option<f64>,
+    pub return_rate: Option<f64>,
     pub updated_at: String,
 }
 
@@ -266,6 +270,10 @@ impl From<holding::Model> for Holding {
             market_value: m.market_value,
             target_weight: m.target_weight,
             note: m.note,
+            cost_basis: m.cost_basis,
+            purchase_amount: m.purchase_amount,
+            unrealized_gain: m.unrealized_gain,
+            return_rate: m.return_rate,
             updated_at: m.updated_at,
         }
     }

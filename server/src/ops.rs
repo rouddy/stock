@@ -130,6 +130,14 @@ pub struct HoldingInput {
     pub strategy_tags: Option<Vec<String>>,
     #[serde(default, deserialize_with = "nullable")]
     pub note: Option<Option<String>>,
+    #[serde(default, deserialize_with = "nullable")]
+    pub cost_basis: Option<Option<f64>>,
+    #[serde(default, deserialize_with = "nullable")]
+    pub purchase_amount: Option<Option<f64>>,
+    #[serde(default, deserialize_with = "nullable")]
+    pub unrealized_gain: Option<Option<f64>>,
+    #[serde(default, deserialize_with = "nullable")]
+    pub return_rate: Option<Option<f64>>,
     pub sector_change_reason: Option<String>,
 }
 
@@ -185,6 +193,10 @@ async fn upsert_one<C: ConnectionTrait>(db: &C, input: HoldingInput, warnings: &
         exposures: Vec::new(),
         strategy_tags: Vec::new(),
         note: None,
+        cost_basis: None,
+        purchase_amount: None,
+        unrealized_gain: None,
+        return_rate: None,
         updated_at: String::new(),
     });
 
@@ -297,6 +309,18 @@ async fn upsert_one<C: ConnectionTrait>(db: &C, input: HoldingInput, warnings: &
     if let Some(note) = input.note {
         h.note = opt_text(note);
     }
+    if let Some(cb) = input.cost_basis {
+        h.cost_basis = cb;
+    }
+    if let Some(pa) = input.purchase_amount {
+        h.purchase_amount = pa;
+    }
+    if let Some(ug) = input.unrealized_gain {
+        h.unrealized_gain = ug;
+    }
+    if let Some(rr) = input.return_rate {
+        h.return_rate = rr;
+    }
 
     let ts = now();
     let mut active = holding::ActiveModel {
@@ -315,6 +339,10 @@ async fn upsert_one<C: ConnectionTrait>(db: &C, input: HoldingInput, warnings: &
         exposures: Set(serde_json::to_string(&h.exposures)?),
         strategy_tags: Set(serde_json::to_string(&h.strategy_tags)?),
         note: Set(h.note.clone()),
+        cost_basis: Set(h.cost_basis),
+        purchase_amount: Set(h.purchase_amount),
+        unrealized_gain: Set(h.unrealized_gain),
+        return_rate: Set(h.return_rate),
         created_at: NotSet,
         updated_at: Set(ts.clone()),
     };

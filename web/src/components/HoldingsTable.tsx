@@ -1,9 +1,20 @@
-import { useMemo, useState } from 'react'
+import { useMemo, useRef, useState } from 'react'
 import type { HoldingView } from '../api'
-import { fmtKrw, fmtMoney, fmtNum, fmtPct, fmtPp } from '../format'
+import { fmtKrw, fmtKrwSigned, fmtMoney, fmtNum, fmtPct, fmtPctSigned, fmtPp } from '../format'
 import { Card } from './Cards'
 
-type SortKey = 'name' | 'owner' | 'account' | 'assetClassName' | 'sector' | 'valueKrw' | 'weight' | 'weightInEquity'
+type SortKey =
+  | 'name'
+  | 'owner'
+  | 'account'
+  | 'assetClassName'
+  | 'sector'
+  | 'valueKrw'
+  | 'weight'
+  | 'weightInEquity'
+  | 'costBasis'
+  | 'unrealizedGainKrw'
+  | 'returnRate'
 
 const COLUMNS: { key: SortKey | null; label: string; num?: boolean }[] = [
   { key: 'name', label: '종목' },
@@ -12,9 +23,12 @@ const COLUMNS: { key: SortKey | null; label: string; num?: boolean }[] = [
   { key: 'assetClassName', label: '자산군' },
   { key: 'sector', label: '주 섹터' },
   { key: null, label: '수량', num: true },
-  { key: null, label: '가격', num: true },
+  { key: 'costBasis', label: '매입단가', num: true },
+  { key: null, label: '현재가', num: true },
   { key: null, label: '평가액(보유 통화)', num: true },
   { key: 'valueKrw', label: '원화 평가액', num: true },
+  { key: 'unrealizedGainKrw', label: '평가손익', num: true },
+  { key: 'returnRate', label: '수익률', num: true },
   { key: 'weight', label: '비중', num: true },
   { key: 'weightInEquity', label: '위험자산 내', num: true },
   { key: null, label: '종목 목표', num: true },
@@ -25,13 +39,66 @@ const ALL = ''
 const NO_ACCOUNT = 'none'
 const TEXT_KEYS: SortKey[] = ['name', 'owner', 'account', 'sector', 'assetClassName']
 
-export function HoldingsTable({ holdings, total }: { holdings: HoldingView[]; total: number }) {
+export function HoldingsTable({
+  holdings,
+  total,
+  onImportSuccess,
+}: {
+  holdings: HoldingView[]
+  total: number
+  onImportSuccess?: () => void
+}) {
   const [assetClass, setAssetClass] = useState(ALL)
   const [sector, setSector] = useState(ALL)
   const [owner, setOwner] = useState(ALL)
   const [account, setAccount] = useState(ALL)
   const [query, setQuery] = useState('')
   const [sort, setSort] = useState<{ key: SortKey; desc: boolean }>({ key: 'valueKrw', desc: true })
+  const [importStatus, setImportStatus] = useState<string | null>(null)
+  const [importing, setImporting] = useState(false)
+  const fileInputRef = useRef<HTMLInputElement>(null)
+
+  const handleFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0]
+    if (!file) return
+    setImporting(true)
+    setImportStatus(null)
+    try {
+      const formData = new FormData()
+      formData.append('file', file)
+      const res = await fetch('/api/import-xlsx', { method: 'POST', body: formData })
+      if (!res.ok) {
+        const text = await res.text()
+        throw new Error(text || `서버 오류 (${res.status})`)
+      }
+      interface ImportAccSummary {
+        company: string
+        accountNumber: string
+        total: number
+        inserted: number
+        updated: number
+        deleted: number
+      }
+      const data = (await res.json()) as {
+        brokerFormat: string
+        accounts: ImportAccSummary[]
+        warnings: string[]
+      }
+      const accSummaries = data.accounts
+        .map(
+          (a) =>
+            `${a.company} ${a.accountNumber}: ${a.total}개 종목 (신규 ${a.inserted}, 갱신 ${a.updated}, 삭제 ${a.deleted})`,
+        )
+        .join(' · ')
+      setImportStatus(`[${data.brokerFormat}] 가져오기 완료: ${accSummaries}`)
+      onImportSuccess?.()
+    } catch (err) {
+      setImportStatus(`오류: ${err instanceof Error ? err.message : String(err)}`)
+    } finally {
+      setImporting(false)
+      if (fileInputRef.current) fileInputRef.current.value = ''
+    }
+  }
 
   const options = useMemo(() => {
     const uniq = (xs: (string | null)[]) => [...new Set(xs.filter((x): x is string => Boolean(x)))].sort()
@@ -104,7 +171,16 @@ export function HoldingsTable({ holdings, total }: { holdings: HoldingView[]; to
           </select>
         )}
         <input type="search" placeholder="종목·티커·태그·메모 검색" value={query} onChange={(e) => setQuery(e.target.value)} aria-label="검색" />
+        <input ref={fileInputRef} type="file" accept=".xlsx" style={{ display: 'none' }} onChange={handleFileChange} />
+        <button type="button" className="button" onClick={() => fileInputRef.current?.click()} disabled={importing}>
+          {importing ? '엑셀 가져오는 중…' : '엑셀(.xlsx) 가져오기'}
+        </button>
       </div>
+      {importStatus && (
+        <div className={importStatus.startsWith('오류') ? 'error-banner' : 'meta'} style={{ margin: '8px 0', fontSize: '13px' }}>
+          {importStatus}
+        </div>
+      )}
       <div className="table-wrap">
         <table className="data holdings">
           <thead>
@@ -142,9 +218,36 @@ export function HoldingsTable({ holdings, total }: { holdings: HoldingView[]; to
                 <td className="nowrap">{h.assetClassName}</td>
                 <td className="nowrap">{h.sector ?? (h.assetClass === 'equity' ? '미분류' : '—')}</td>
                 <td className="num">{h.quantity != null ? fmtNum(h.quantity) : '—'}</td>
+                <td className="num">{h.costBasis != null ? fmtMoney(h.costBasis, h.currency) : '—'}</td>
                 <td className="num">{h.price != null ? fmtMoney(h.price, h.currency) : '—'}</td>
                 <td className="num">{fmtMoney(h.marketValue, h.currency)}</td>
                 <td className="num strong">{fmtKrw(h.valueKrw)}</td>
+                <td
+                  className="num"
+                  style={{
+                    color:
+                      h.unrealizedGainKrw && h.unrealizedGainKrw > 0
+                        ? 'var(--status-good)'
+                        : h.unrealizedGainKrw && h.unrealizedGainKrw < 0
+                          ? 'var(--status-critical)'
+                          : undefined,
+                  }}
+                >
+                  {h.unrealizedGainKrw != null ? fmtKrwSigned(h.unrealizedGainKrw) : '—'}
+                </td>
+                <td
+                  className="num"
+                  style={{
+                    color:
+                      h.returnRate && h.returnRate > 0
+                        ? 'var(--status-good)'
+                        : h.returnRate && h.returnRate < 0
+                          ? 'var(--status-critical)'
+                          : undefined,
+                  }}
+                >
+                  {h.returnRate != null ? fmtPctSigned(h.returnRate) : '—'}
+                </td>
                 <td className="num">{fmtPct(h.weight)}</td>
                 <td className="num">{h.weightInEquity != null ? fmtPct(h.weightInEquity) : '—'}</td>
                 <td className="num">{h.targetWeight != null ? `${fmtPct(h.targetWeight)} (${fmtPp(h.diffPp ?? 0)})` : '—'}</td>
@@ -165,8 +268,9 @@ export function HoldingsTable({ holdings, total }: { holdings: HoldingView[]; to
           </tbody>
           <tfoot>
             <tr>
-              <td colSpan={8}>{rows.length}개 종목</td>
+              <td colSpan={9}>{rows.length}개 종목</td>
               <td className="num strong">{fmtKrw(filteredTotal)}</td>
+              <td colSpan={2} />
               <td className="num">{fmtPct(total > 0 ? (filteredTotal / total) * 100 : 0)}</td>
               <td colSpan={3} />
             </tr>

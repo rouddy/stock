@@ -17,7 +17,7 @@
 
 - **도구(tools)만 제공합니다.** resources, prompts, sampling 같은 다른 MCP 기능은 없습니다.
 - **실제 매매·주문 기능은 없습니다.** 보유 내역과 목표를 저장하고 비중을 계산할 뿐입니다.
-- 읽기 도구 5개와 쓰기 도구 10개가 있습니다. 쓰기 도구는 호출 하나가 하나의 DB 트랜잭션이라, 중간에 실패하면 그 호출의 변경이 모두 취소됩니다.
+- 읽기 도구 5개와 쓰기 도구 11개가 있습니다. 쓰기 도구는 호출 하나가 하나의 DB 트랜잭션이라, 중간에 실패하면 그 호출의 변경이 모두 취소됩니다.
 - 세션을 쓰지 않습니다(stateless). 요청마다 독립적으로 처리합니다.
 
 | 전송 방식 | 주소 / 실행 | 언제 쓰나 |
@@ -209,6 +209,7 @@ curl -s -X POST http://127.0.0.1:8000/mcp \
 | [`upsert_sector_groups`](#upsert_sector_groups) | 쓰기 | idempotent | 섹터 합산 점검 그룹 |
 | [`delete_strategy_items`](#delete_strategy_items) | 쓰기 | destructive, idempotent | 자산군·섹터·그룹 삭제 |
 | [`update_settings`](#update_settings) | 쓰기 | idempotent | 제목, 기준일, 한도 규칙, 메모 |
+| [`import_holdings_xlsx`](#import_holdings_xlsx) | 쓰기 | destructive | 증권사 엑셀(.xlsx) 파일로 계좌별 보유종목 일괄 가져오기·덮어쓰기 |
 
 모든 도구에 `openWorldHint: false`(외부 시스템과 통신하지 않음)가 붙어 있습니다.
 
@@ -307,6 +308,9 @@ curl -s -X POST http://127.0.0.1:8000/mcp \
 | `weight`, `weight_in_equity` | 가족 전체 대비, 위험자산 내 비중 |
 | `target_weight`, `diff_pp` | 종목 목표 비중과 차이 (설정한 경우만) |
 | `exposures[]`, `strategy_tags[]` | 보조 노출, 전략 태그 |
+| `cost_basis`, `purchase_amount` | 매입단가, 매입금액 (보유 통화 기준) |
+| `unrealized_gain`, `unrealized_gain_krw` | 평가손익 (보유 통화 기준 / 원화 환산) |
+| `return_rate` | 수익률 (%) |
 | `updated_at` | 마지막 수정 시각(UTC) |
 
 ```json
@@ -407,6 +411,10 @@ curl -s -X POST http://127.0.0.1:8000/mcp \
 | `target_weight` | number \| null | | 종목 목표 비중(가족 전체 대비 %, 0~100). 같은 종목의 행끼리 **합산**해 점검 |
 | `exposures` | string[] | | 보조 노출 태그. **보내면 전체 교체** (공백 제거, 중복 제거) |
 | `strategy_tags` | string[] | | 전략 태그. 보내면 전체 교체 |
+| `cost_basis` | number \| null | | 매입단가 (보유 통화 기준) |
+| `purchase_amount` | number \| null | | 매입금액 (보유 통화 기준) |
+| `unrealized_gain` | number \| null | | 평가손익 (보유 통화 기준) |
+| `return_rate` | number \| null | | 수익률 (%) |
 | `note` | string \| null | | 분류 이유·메모 |
 | `sector_change_reason` | string | | 기존 종목의 주 섹터를 바꿀 때 **필수** |
 
@@ -637,6 +645,24 @@ Level 2 주 섹터의 목표(주식 위험자산 내부 %)·점검 상한·설�
 
 응답: `settings`. `notes`는 대시보드의 '전략 원칙 · 점검 규칙' 카드에 그대로 보입니다.
 일부만 고치려면 [get_strategy](#get_strategy)로 현재 내용을 읽은 뒤 수정본 전체를 보내세요.
+
+### import_holdings_xlsx
+
+증권사에서 내보낸 보유주식 내역 엑셀 파일(`.xlsx`) 경로를 읽어 지정된 계좌(또는 파일 내 인식된 계좌)의 보유종목을 일괄 가져옵니다.
+서식을 자동 감지(KB증권, 메리츠증권, 미래에셋증권, 삼성증권, 신한투자증권 및 일반 서식)하며, **동일 계좌번호 내의 기존 보유종목은 모두 덮어쓰고 파일에 없는 종목은 삭제**합니다.
+
+| 필드 | 타입 | 설명 |
+|---|---|---|
+| `file_path` | string | **필수**. 가져올 `.xlsx` 파일 경로 (서버 로컬 경로) |
+| `account_number` | string \| null | 계좌번호 (파일 내에 계좌번호가 없거나 강제 지정할 때) |
+| `company` | string \| null | 증권사명 (파일 내 증권사명이 없거나 강제 지정할 때) |
+
+규칙:
+- **계좌 동기화**: 계좌번호가 일치하는 계좌의 기존 종목 중 파일에 있는 종목은 수량·평가액·단가·손익·수익률 등을 갱신하고, 파일에 없는 종목은 전량 매도로 간주하여 DB에서 삭제합니다.
+- **메타데이터 보존 및 추론**: 기존에 등록된 종목의 `target_weight`, `note`, `exposures` 등 사용자가 수동 설정한 정보는 유지되며, 신규 종목은 기존 DB 동일 종목 및 도메인 규칙을 바탕으로 티커·섹터·자산군·전략 태그가 자동 추론됩니다.
+- **환율 및 통화 자동 처리**: 해외주식(USD, JPY 등)의 통화 및 환산, 소수점 수량, 예수금/CMA/금현물 계좌를 자동 분류합니다.
+
+응답: `summaries[]` — 각 계좌별 `company`, `account_number`, `total`, `inserted`, `updated`, `deleted` 통계.
 
 ## 7. 자주 쓰는 작업 흐름
 

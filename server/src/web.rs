@@ -7,13 +7,15 @@ use async_graphql::http::GraphiQLSource;
 use async_graphql_rocket::{GraphQLQuery, GraphQLRequest, GraphQLResponse};
 use rocket::data::{Data, ToByteUnit};
 use rocket::figment::Figment;
-use rocket::fs::FileServer;
+use rocket::form::{Form, FromForm};
+use rocket::fs::{FileServer, TempFile};
 use rocket::http::{ContentType, Status};
 use rocket::request::{self, FromRequest, Outcome, Request};
 use rocket::response::{self, Responder, Response, content::RawHtml};
 use rocket::{Build, Rocket, State, delete, get, post, routes};
 use sea_orm::DatabaseConnection;
 use serde::Deserialize;
+use tokio::io::AsyncReadExt;
 
 use crate::graphql::{self, AppSchema};
 use crate::mcp;
@@ -60,6 +62,76 @@ fn graphiql() -> RawHtml<String> {
 #[get("/health")]
 fn health() -> &'static str {
     "ok"
+}
+
+// ───────────────────────── 엑셀 임포트 API ─────────────────────────
+
+#[derive(FromForm)]
+pub struct ImportUpload<'r> {
+    file: TempFile<'r>,
+    account_number: Option<String>,
+    company: Option<String>,
+}
+
+#[post("/import-xlsx", data = "<form>")]
+async fn import_xlsx_upload(
+    db: &State<DatabaseConnection>,
+    form: Form<ImportUpload<'_>>,
+) -> Result<(ContentType, String), (Status, String)> {
+    let mut bytes = Vec::new();
+    let mut file = form
+        .file
+        .open()
+        .await
+        .map_err(|e| (Status::BadRequest, format!("파일 열기 실패: {e}")))?;
+    file.read_to_end(&mut bytes)
+        .await
+        .map_err(|e| (Status::BadRequest, format!("파일 읽기 실패: {e}")))?;
+
+    let res = crate::xlsx_import::import_bytes(
+        db.inner(),
+        bytes,
+        form.account_number.as_deref(),
+        form.company.as_deref(),
+    )
+    .await
+    .map_err(|e| (Status::BadRequest, format!("임포트 실패: {e:#}")))?;
+
+    let json = serde_json::to_string(&res).map_err(|e| (Status::InternalServerError, e.to_string()))?;
+    Ok((ContentType::JSON, json))
+}
+
+#[derive(Deserialize)]
+struct ImportJsonRequest {
+    file_path: String,
+    account_number: Option<String>,
+    company: Option<String>,
+}
+
+#[post("/import-xlsx-path", data = "<data>", format = "application/json")]
+async fn import_xlsx_json(
+    db: &State<DatabaseConnection>,
+    data: Data<'_>,
+) -> Result<(ContentType, String), (Status, String)> {
+    let body = match data.open(1.mebibytes()).into_string().await {
+        Ok(s) if s.is_complete() => s.into_inner(),
+        Ok(_) => return Err((Status::PayloadTooLarge, "요청 본문이 너무 큽니다".into())),
+        Err(e) => return Err((Status::BadRequest, e.to_string())),
+    };
+    let req: ImportJsonRequest = serde_json::from_str(&body)
+        .map_err(|e| (Status::BadRequest, format!("JSON 파싱 실패: {e}")))?;
+
+    let res = crate::xlsx_import::import_file(
+        db.inner(),
+        std::path::Path::new(&req.file_path),
+        req.account_number.as_deref(),
+        req.company.as_deref(),
+    )
+    .await
+    .map_err(|e| (Status::BadRequest, format!("임포트 실패: {e:#}")))?;
+
+    let json = serde_json::to_string(&res).map_err(|e| (Status::InternalServerError, e.to_string()))?;
+    Ok((ContentType::JSON, json))
 }
 
 // ───────────────────────── MCP (Streamable HTTP) ─────────────────────────
@@ -180,7 +252,7 @@ pub fn build(figment: Figment, config: AppConfig, db: DatabaseConnection) -> Roc
         .manage(graphql::build_schema(db.clone()))
         .manage(db)
         .manage(config)
-        .mount("/api", routes![graphql_post, graphql_get, graphiql, health])
+        .mount("/api", routes![graphql_post, graphql_get, graphiql, health, import_xlsx_upload, import_xlsx_json])
         .mount("/", routes![mcp_post, mcp_get, mcp_delete]);
 
     if static_dir.join("index.html").is_file() {
