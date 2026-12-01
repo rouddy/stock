@@ -20,9 +20,9 @@ use sea_orm::{
 };
 use serde::Serialize;
 
-use crate::entity::{account, fx_rate, holding};
-use crate::model::{AccountType, Holding, Sector};
-use crate::ops::now;
+use crate::entity::{account, fx_rate, holding, settings, stock};
+use crate::model::{AccountType, EQUITY, Sector, Stock};
+use crate::ops::{check_date, now};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub enum BrokerFormat {
@@ -83,6 +83,7 @@ pub struct ImportAccountSummary {
     pub inserted: usize,
     pub updated: usize,
     pub deleted: usize,
+    pub created_stocks: usize,
     pub total: usize,
     pub holdings: Vec<String>,
 }
@@ -90,9 +91,36 @@ pub struct ImportAccountSummary {
 /// 전체 임포트 결과
 #[derive(Debug, Clone, Serialize)]
 pub struct ImportResult {
+    pub dry_run: bool,
+    pub valuation_date: Option<String>,
     pub broker_format: String,
     pub accounts: Vec<ImportAccountSummary>,
     pub warnings: Vec<String>,
+}
+
+/// 엑셀 임포트 옵션
+#[derive(Debug, Clone)]
+pub struct ImportOptions<'a> {
+    pub account_number: Option<&'a str>,
+    pub company: Option<&'a str>,
+    /// true이면 DB에 커밋하지 않고 변경 예정 요약만 반환한다
+    pub dry_run: bool,
+    /// false이면 DB에 등록되지 않은 계좌를 자동 생성하지 않고 오류를 낸다
+    pub allow_new_account: bool,
+    /// 평가 기준일 (YYYY-MM-DD). None이면 오늘(로컬) 날짜로 갱신한다
+    pub valuation_date: Option<&'a str>,
+}
+
+impl Default for ImportOptions<'_> {
+    fn default() -> Self {
+        Self {
+            account_number: None,
+            company: None,
+            dry_run: false,
+            allow_new_account: true,
+            valuation_date: None,
+        }
+    }
 }
 
 // ───────────────────────── 셀 값 추출 헬퍼 ─────────────────────────
@@ -1014,43 +1042,49 @@ fn parse_generic(
 
 // ───────────────────────── 종목 메타데이터 자동 추론 ─────────────────────────
 
+fn find_matching_stock<'a>(
+    name_trim: &str,
+    sym_upper: &str,
+    db_stocks: &'a [Stock],
+) -> Option<&'a Stock> {
+    if !sym_upper.is_empty()
+        && let Some(found) = db_stocks
+            .iter()
+            .find(|s| s.symbol.as_deref().is_some_and(|x| x.eq_ignore_ascii_case(sym_upper)))
+    {
+        return Some(found);
+    }
+    db_stocks.iter().find(|s| s.name.trim().eq_ignore_ascii_case(name_trim))
+}
+
+/// 기존 stocks 매칭 및 도메인 사전 추론. 기존 종목을 찾으면 그 stock_id를 반환한다.
 fn infer_metadata(
     holding: &mut ParsedHolding,
-    db_holdings: &[Holding],
+    db_stocks: &[Stock],
     db_sectors: &[Sector],
-) {
-    let name_trim = holding.name.trim();
+) -> Option<i64> {
+    let name_trim = holding.name.trim().to_string();
     let name_lower = name_trim.to_lowercase();
     let sym_upper = holding.symbol.as_deref().unwrap_or("").trim().to_ascii_uppercase();
 
-    // 1. 기존 DB의 종목과 매칭 (티커 또는 이름 일치)
-    for existing in db_holdings {
-        let match_symbol = !sym_upper.is_empty()
-            && existing
-                .symbol
-                .as_deref()
-                .map(|s| s.eq_ignore_ascii_case(&sym_upper))
-                .unwrap_or(false);
-        let match_name = existing.name.trim().eq_ignore_ascii_case(name_trim);
-
-        if match_symbol || match_name {
-            if holding.symbol.is_none() {
-                holding.symbol = existing.symbol.clone();
-            }
-            if holding.asset_class.is_none() {
-                holding.asset_class = Some(existing.asset_class.clone());
-            }
-            if holding.sector_name.is_none()
-                && let Some(sec_id) = existing.sector_id
-                && let Some(sec) = db_sectors.iter().find(|s| s.id == sec_id)
-            {
-                holding.sector_name = Some(sec.name.clone());
-            }
-            if holding.strategy_tags.is_empty() {
-                holding.strategy_tags = existing.strategy_tags.clone();
-            }
-            return;
+    // 1. 기존 DB stocks와 매칭 (티커 우선, 없으면 이름 일치 — 미보유 모니터링 종목 포함)
+    if let Some(existing) = find_matching_stock(&name_trim, &sym_upper, db_stocks) {
+        if holding.symbol.is_none() {
+            holding.symbol = existing.symbol.clone();
         }
+        if holding.asset_class.is_none() {
+            holding.asset_class = Some(existing.asset_class.clone());
+        }
+        if holding.sector_name.is_none()
+            && let Some(sec_id) = existing.sector_id
+            && let Some(sec) = db_sectors.iter().find(|s| s.id == sec_id)
+        {
+            holding.sector_name = Some(sec.name.clone());
+        }
+        if holding.strategy_tags.is_empty() {
+            holding.strategy_tags = existing.strategy_tags.clone();
+        }
+        return Some(existing.id);
     }
 
     // 2. 알려진 주요 자산/종목 사전
@@ -1150,13 +1184,20 @@ fn infer_metadata(
             if holding.strategy_tags.is_empty() && !rule.tags.is_empty() {
                 holding.strategy_tags = rule.tags.iter().map(|&s| s.to_string()).collect();
             }
-            return;
+            // 추론된 티커로 기존 stocks(예: 모니터링 등록된 NVIDIA/NVDA)와 다시 매칭
+            if let Some(inferred_sym) = holding.symbol.as_deref()
+                && let Some(existing) = find_matching_stock(&name_trim, &inferred_sym.to_ascii_uppercase(), db_stocks)
+            {
+                return Some(existing.id);
+            }
+            return None;
         }
     }
 
     if holding.asset_class.is_none() {
         holding.asset_class = Some("equity".into());
     }
+    None
 }
 
 // ───────────────────────── 통합 파서 진입점 ─────────────────────────
@@ -1201,18 +1242,24 @@ pub fn parse_xlsx_reader<R: Reader<RS>, RS: Read + Seek>(
 // ───────────────────────── DB 저장 및 덮어쓰기 ─────────────────────────
 
 /// 파싱된 계좌/종목 데이터를 DB에 반영한다.
-/// 같은 계좌번호의 기존 보유 내역이 있으면 덮어쓰고, xlsx에 없는 종목은 삭제한다.
+/// 같은 계좌번호의 기존 보유 잔고는 덮어쓰고, xlsx에 없는 보유 행은 삭제한다(stocks 마스터 행은 유지).
 pub async fn apply_import<C: ConnectionTrait>(
     db: &C,
     format: BrokerFormat,
     mut accounts_data: Vec<ParsedAccountData>,
+    opts: &ImportOptions<'_>,
 ) -> Result<ImportResult> {
     let mut warnings = Vec::new();
     let mut summaries = Vec::new();
 
-    let db_holdings = crate::model::load_holdings(db).await?;
+    let mut known_stocks = crate::model::load_stocks(db).await?;
     let db_sectors = crate::model::load_sectors(db).await?;
-    let existing_accounts = crate::model::load_accounts(db).await?;
+    let mut known_accounts = crate::model::load_accounts(db).await?;
+
+    let val_date = match opts.valuation_date {
+        Some(d) if !d.trim().is_empty() => check_date("valuation_date", d)?,
+        _ => chrono::Local::now().format("%Y-%m-%d").to_string(),
+    };
 
     for account_data in &mut accounts_data {
         // 1. 계좌 찾기 또는 생성
@@ -1223,7 +1270,7 @@ pub async fn apply_import<C: ConnectionTrait>(
             .collect::<String>()
             .to_ascii_uppercase();
 
-        let target_account = existing_accounts.iter().find(|a| {
+        let target_account = known_accounts.iter().find(|a| {
             a.company.eq_ignore_ascii_case(&account_data.company)
                 && a.account_number
                     .chars()
@@ -1237,6 +1284,23 @@ pub async fn apply_import<C: ConnectionTrait>(
         let account_id = match target_account {
             Some(a) => a.id,
             None => {
+                if !opts.allow_new_account {
+                    let is_placeholder = matches!(
+                        account_data.account_number.as_str(),
+                        "미래에셋-기본" | "신한-기본" | "기본계좌"
+                    );
+                    if is_placeholder {
+                        bail!(
+                            "{} 엑셀 파일에 계좌번호가 없습니다. list_accounts로 등록된 계좌번호를 확인한 뒤 account_number 인자로 지정하세요",
+                            account_data.company
+                        );
+                    }
+                    bail!(
+                        "등록되지 않은 계좌입니다: {} {}. 계좌 생성은 REST API(/api/accounts)로 먼저 진행하세요",
+                        account_data.company,
+                        account_data.account_number
+                    );
+                }
                 let active = account::ActiveModel {
                     id: NotSet,
                     company: Set(account_data.company.clone()),
@@ -1245,11 +1309,14 @@ pub async fn apply_import<C: ConnectionTrait>(
                     created_at: Set(ts.clone()),
                     updated_at: Set(ts.clone()),
                 };
-                active.insert(db).await?.id
+                let inserted_acc = active.insert(db).await?;
+                let id = inserted_acc.id;
+                known_accounts.push(inserted_acc.try_into()?);
+                id
             }
         };
 
-        // 2. 이 계좌의 기존 보유 종목 조회
+        // 2. 이 계좌의 기존 보유 잔고 조회
         let existing_holdings: Vec<holding::Model> = holding::Entity::find()
             .filter(holding::Column::AccountId.eq(account_id))
             .all(db)
@@ -1258,63 +1325,69 @@ pub async fn apply_import<C: ConnectionTrait>(
         let mut matched_ids = HashSet::new();
         let mut inserted = 0;
         let mut updated = 0;
+        let mut created_stocks = 0;
         let mut holding_names = Vec::new();
 
         for h in &mut account_data.holdings {
-            infer_metadata(h, &db_holdings, &db_sectors);
+            let existing_stock_id = infer_metadata(h, &known_stocks, &db_sectors);
 
-            let sector_id = if let Some(sec_name) = &h.sector_name {
-                db_sectors
-                    .iter()
-                    .find(|s| s.name.eq_ignore_ascii_case(sec_name))
-                    .map(|s| s.id)
-            } else {
-                None
-            };
-
-            let h_sym_upper = h.symbol.as_deref().unwrap_or("").trim().to_ascii_uppercase();
-            let h_name_trim = h.name.trim();
-
-            let existing_match = existing_holdings.iter().find(|ex| {
-                if matched_ids.contains(&ex.id) {
-                    return false;
-                }
-                let sym_match = !h_sym_upper.is_empty()
-                    && ex
+            let stock_id = match existing_stock_id {
+                Some(sid) => sid,
+                None => {
+                    let ac = h.asset_class.clone().unwrap_or_else(|| EQUITY.into());
+                    let sector_id = if ac == EQUITY {
+                        h.sector_name.as_deref().and_then(|sec_name| {
+                            db_sectors
+                                .iter()
+                                .find(|s| s.name.eq_ignore_ascii_case(sec_name))
+                                .map(|s| s.id)
+                        })
+                    } else {
+                        None
+                    };
+                    let symbol = h
                         .symbol
                         .as_deref()
-                        .map(|s| s.eq_ignore_ascii_case(&h_sym_upper))
-                        .unwrap_or(false);
-                let name_match = ex.name.trim().eq_ignore_ascii_case(h_name_trim);
-                sym_match || name_match
-            });
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_ascii_uppercase);
+                    let active = stock::ActiveModel {
+                        id: NotSet,
+                        name: Set(h.name.trim().to_string()),
+                        symbol: Set(symbol),
+                        asset_class: Set(ac),
+                        sector_id: Set(sector_id),
+                        target_weight: Set(None),
+                        exposures: Set("[]".into()),
+                        strategy_tags: Set(serde_json::to_string(&h.strategy_tags)?),
+                        note: Set(None),
+                        created_at: Set(ts.clone()),
+                        updated_at: Set(ts.clone()),
+                    };
+                    let new_stock: Stock = active.insert(db).await?.into();
+                    let sid = new_stock.id;
+                    known_stocks.push(new_stock);
+                    created_stocks += 1;
+                    sid
+                }
+            };
+
+            let existing_match = existing_holdings
+                .iter()
+                .find(|ex| !matched_ids.contains(&ex.id) && ex.stock_id == stock_id);
 
             match existing_match {
                 Some(old) => {
                     matched_ids.insert(old.id);
                     let active = holding::ActiveModel {
                         id: Set(old.id),
-                        name: Set(h.name.clone()),
-                        symbol: Set(h.symbol.clone().or_else(|| old.symbol.clone())),
+                        stock_id: Set(stock_id),
                         owner: Set(old.owner.clone()),
                         account_id: Set(Some(account_id)),
-                        asset_class: Set(h
-                            .asset_class
-                            .clone()
-                            .unwrap_or_else(|| old.asset_class.clone())),
-                        sector_id: Set(sector_id.or(old.sector_id)),
                         currency: Set(h.currency.clone()),
                         quantity: Set(h.quantity),
                         price: Set(h.price),
                         market_value: Set(h.market_value),
-                        target_weight: Set(old.target_weight),
-                        exposures: Set(old.exposures.clone()),
-                        strategy_tags: Set(if !h.strategy_tags.is_empty() {
-                            serde_json::to_string(&h.strategy_tags)?
-                        } else {
-                            old.strategy_tags.clone()
-                        }),
-                        note: Set(old.note.clone()),
                         cost_basis: Set(h.cost_basis),
                         purchase_amount: Set(h.purchase_amount),
                         unrealized_gain: Set(h.unrealized_gain),
@@ -1329,20 +1402,13 @@ pub async fn apply_import<C: ConnectionTrait>(
                 None => {
                     let active = holding::ActiveModel {
                         id: NotSet,
-                        name: Set(h.name.clone()),
-                        symbol: Set(h.symbol.clone()),
+                        stock_id: Set(stock_id),
                         owner: Set("가족".into()),
                         account_id: Set(Some(account_id)),
-                        asset_class: Set(h.asset_class.clone().unwrap_or_else(|| "equity".into())),
-                        sector_id: Set(sector_id),
                         currency: Set(h.currency.clone()),
                         quantity: Set(h.quantity),
                         price: Set(h.price),
                         market_value: Set(h.market_value),
-                        target_weight: Set(None),
-                        exposures: Set("[]".into()),
-                        strategy_tags: Set(serde_json::to_string(&h.strategy_tags)?),
-                        note: Set(None),
                         cost_basis: Set(h.cost_basis),
                         purchase_amount: Set(h.purchase_amount),
                         unrealized_gain: Set(h.unrealized_gain),
@@ -1357,15 +1423,20 @@ pub async fn apply_import<C: ConnectionTrait>(
             }
         }
 
-        // 3. 덮어쓰기: xlsx에 없는 기존 종목 삭제
+        // 3. 덮어쓰기: xlsx에 없는 기존 보유 행 삭제 (stocks 마스터 행은 유지되어 모니터링 상태로 남음)
         let mut deleted = 0;
         for old in &existing_holdings {
             if !matched_ids.contains(&old.id) {
                 holding::Entity::delete_by_id(old.id).exec(db).await?;
                 deleted += 1;
+                let stock_name = known_stocks
+                    .iter()
+                    .find(|s| s.id == old.stock_id)
+                    .map(|s| s.name.as_str())
+                    .unwrap_or("종목");
                 warnings.push(format!(
-                    "{} (계좌 {}): 파일에 없는 기존 종목 '{}'이(가) 삭제되었습니다",
-                    account_data.company, account_data.account_number, old.name
+                    "{} (계좌 {}): 파일에 없는 기존 보유 내역 '{}'이(가) 삭제되었습니다 (종목 모니터링 목록에는 유지)",
+                    account_data.company, account_data.account_number, stock_name
                 ));
             }
         }
@@ -1377,12 +1448,25 @@ pub async fn apply_import<C: ConnectionTrait>(
             inserted,
             updated,
             deleted,
+            created_stocks,
             total: account_data.holdings.len(),
             holdings: holding_names,
         });
     }
 
+    // 평가 기준일 갱신
+    settings::ActiveModel {
+        id: Set(1),
+        valuation_date: Set(Some(val_date.clone())),
+        updated_at: Set(now()),
+        ..Default::default()
+    }
+    .update(db)
+    .await?;
+
     Ok(ImportResult {
+        dry_run: opts.dry_run,
+        valuation_date: Some(val_date),
         broker_format: format.name().to_string(),
         accounts: summaries,
         warnings,
@@ -1393,8 +1477,7 @@ pub async fn apply_import<C: ConnectionTrait>(
 pub async fn import_file(
     db: &DatabaseConnection,
     path: &Path,
-    default_account: Option<&str>,
-    default_company: Option<&str>,
+    opts: &ImportOptions<'_>,
 ) -> Result<ImportResult> {
     if !path.is_file() {
         bail!("파일을 찾을 수 없습니다: {}", path.display());
@@ -1409,11 +1492,15 @@ pub async fn import_file(
     let reader =
         open_workbook_auto(path).with_context(|| format!("엑셀 파일 열기 실패: {}", path.display()))?;
 
-    let (format, accounts_data) = parse_xlsx_reader(reader, default_account, default_company, usd_fx)?;
+    let (format, accounts_data) = parse_xlsx_reader(reader, opts.account_number, opts.company, usd_fx)?;
 
     let txn = db.begin().await?;
-    let result = apply_import(&txn, format, accounts_data).await?;
-    txn.commit().await?;
+    let result = apply_import(&txn, format, accounts_data, opts).await?;
+    if opts.dry_run {
+        txn.rollback().await?;
+    } else {
+        txn.commit().await?;
+    }
 
     Ok(result)
 }
@@ -1422,8 +1509,7 @@ pub async fn import_file(
 pub async fn import_bytes(
     db: &DatabaseConnection,
     bytes: Vec<u8>,
-    default_account: Option<&str>,
-    default_company: Option<&str>,
+    opts: &ImportOptions<'_>,
 ) -> Result<ImportResult> {
     let usd_fx = fx_rate::Entity::find_by_id("USD".to_string())
         .one(db)
@@ -1434,11 +1520,167 @@ pub async fn import_bytes(
     let cursor = Cursor::new(bytes);
     let reader = Xlsx::new(cursor).context("엑셀 파일 파싱 실패")?;
 
-    let (format, accounts_data) = parse_xlsx_reader(reader, default_account, default_company, usd_fx)?;
+    let (format, accounts_data) = parse_xlsx_reader(reader, opts.account_number, opts.company, usd_fx)?;
 
     let txn = db.begin().await?;
-    let result = apply_import(&txn, format, accounts_data).await?;
-    txn.commit().await?;
+    let result = apply_import(&txn, format, accounts_data, opts).await?;
+    if opts.dry_run {
+        txn.rollback().await?;
+    } else {
+        txn.commit().await?;
+    }
 
     Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use crate::ops::{AccountInput, StockInput};
+
+    fn sample_parsed(acc_num: &str, holdings: Vec<ParsedHolding>) -> Vec<ParsedAccountData> {
+        vec![ParsedAccountData {
+            company: "KB증권".into(),
+            account_number: acc_num.into(),
+            account_type: AccountType::General,
+            holdings,
+        }]
+    }
+
+    fn sample_nvda_holding(mv: f64) -> ParsedHolding {
+        ParsedHolding {
+            name: "엔비디아".into(),
+            symbol: None, // KB증권처럼 티커가 없는 경우
+            currency: "KRW".into(),
+            quantity: Some(10.0),
+            price: Some(mv / 10.0),
+            market_value: mv,
+            cost_basis: None,
+            purchase_amount: None,
+            unrealized_gain: None,
+            return_rate: None,
+            asset_class: Some("equity".into()),
+            sector_name: None,
+            strategy_tags: Vec::new(),
+        }
+    }
+
+    #[tokio::test]
+    async fn apply_import_enforces_account_guard_dry_run_and_preserves_stocks() {
+        static CTR: AtomicUsize = AtomicUsize::new(0);
+        let n = CTR.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!("stock_portfolio_xlsx_test_{}_{n}.db", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let db = crate::db::connect(&path).await.unwrap();
+
+        // 사전 등록된 모니터링 종목 NVIDIA (NVDA), 미보유 상태
+        let st = crate::ops::upsert_stocks(
+            &db,
+            vec![StockInput {
+                name: Some("NVIDIA".into()),
+                symbol: Some(Some("NVDA".into())),
+                asset_class: Some("equity".into()),
+                target_weight: Some(Some(15.0)),
+                note: Some(Some("사전 모니터링 메모".into())),
+                ..Default::default()
+            }],
+        )
+        .await
+        .unwrap();
+        let nvda_id = st.ids[0];
+
+        // 1) allow_new_account = false 이면 미등록 계좌 거부
+        let err = {
+            let txn = db.begin().await.unwrap();
+            let opts = ImportOptions {
+                allow_new_account: false,
+                dry_run: false,
+                valuation_date: Some("2026-12-01"),
+                ..Default::default()
+            };
+            apply_import(&txn, BrokerFormat::Kb, sample_parsed("111-222", vec![sample_nvda_holding(1_000_000.0)]), &opts).await
+        }
+        .unwrap_err();
+        assert!(err.to_string().contains("등록되지 않은 계좌"));
+
+        // 2) 계좌 사전 등록
+        crate::ops::upsert_accounts(
+            &db,
+            vec![AccountInput {
+                id: None,
+                company: Some("KB증권".into()),
+                account_number: Some("111-222".into()),
+                account_type: Some("general".into()),
+            }],
+        )
+        .await
+        .unwrap();
+
+        // 3) dry_run = true: 미리보기 결과는 반환하지만 롤백되어 DB 변경 없음
+        let preview = {
+            let txn = db.begin().await.unwrap();
+            let opts = ImportOptions {
+                allow_new_account: false,
+                dry_run: true,
+                valuation_date: Some("2026-12-01"),
+                ..Default::default()
+            };
+            let res = apply_import(&txn, BrokerFormat::Kb, sample_parsed("111-222", vec![sample_nvda_holding(1_000_000.0)]), &opts)
+                .await
+                .unwrap();
+            txn.rollback().await.unwrap();
+            res
+        };
+        assert!(preview.dry_run);
+        assert_eq!(preview.accounts[0].inserted, 1);
+        assert_eq!(preview.accounts[0].created_stocks, 0); // 기존 NVDA와 매칭됨
+        assert_eq!(crate::model::load_holdings(&db).await.unwrap().len(), 0);
+
+        // 4) 실제 반영: 기존 모니터링 종목(NVDA)에 연결되고 valuation_date가 갱신됨
+        {
+            let txn = db.begin().await.unwrap();
+            let opts = ImportOptions {
+                allow_new_account: false,
+                dry_run: false,
+                valuation_date: Some("2026-12-01"),
+                ..Default::default()
+            };
+            let res = apply_import(&txn, BrokerFormat::Kb, sample_parsed("111-222", vec![sample_nvda_holding(1_000_000.0)]), &opts)
+                .await
+                .unwrap();
+            txn.commit().await.unwrap();
+            assert_eq!(res.accounts[0].inserted, 1);
+            assert_eq!(res.accounts[0].created_stocks, 0);
+        }
+        let holdings = crate::model::load_holdings(&db).await.unwrap();
+        assert_eq!(holdings.len(), 1);
+        assert_eq!(holdings[0].stock_id, nvda_id);
+        assert_eq!(crate::model::load_settings(&db).await.unwrap().valuation_date.as_deref(), Some("2026-12-01"));
+
+        // 5) 빈 파일로 재임포트(전량 매도) → holdings 삭제, 하지만 stocks(NVDA)와 목표·메모는 보존!
+        {
+            let txn = db.begin().await.unwrap();
+            let opts = ImportOptions {
+                allow_new_account: false,
+                dry_run: false,
+                valuation_date: Some("2026-12-02"),
+                ..Default::default()
+            };
+            let res = apply_import(&txn, BrokerFormat::Kb, sample_parsed("111-222", vec![]), &opts)
+                .await
+                .unwrap();
+            txn.commit().await.unwrap();
+            assert_eq!(res.accounts[0].deleted, 1);
+        }
+        assert_eq!(crate::model::load_holdings(&db).await.unwrap().len(), 0);
+        let kept = crate::model::load_stock(&db, nvda_id).await.unwrap().expect("stocks 행 유지");
+        assert_eq!(kept.target_weight, Some(15.0));
+        assert_eq!(kept.note.as_deref(), Some("사전 모니터링 메모"));
+
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(format!("{}-wal", path.display()));
+        let _ = std::fs::remove_file(format!("{}-shm", path.display()));
+    }
 }

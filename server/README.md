@@ -135,7 +135,7 @@ flowchart LR
     subgraph proc["stock-portfolio 프로세스"]
         web["web.rs<br/>Rocket 라우트·MCP 인증"]
         gql["graphql.rs<br/>Query (읽기 전용)"]
-        mcp["mcp.rs<br/>JSON-RPC·도구 15개"]
+        mcp["mcp.rs<br/>JSON-RPC·도구 14개"]
         summary["summary.rs<br/>비중·상태·경고 계산"]
         ops["ops.rs<br/>쓰기 작업·검증·트랜잭션"]
         model["model.rs<br/>도메인 타입·전체 로딩"]
@@ -186,6 +186,18 @@ flowchart LR
 | `GET` | `/api/graphql?query=...` | `graphql_get` | GraphQL (쿼리 파라미터) |
 | `GET` | `/api/graphiql` | `graphiql` | GraphQL IDE |
 | `GET` | `/api/health` | `health` | `ok` — 생존 확인용 |
+| `POST` | `/api/accounts` | `api_upsert_accounts` | 증권 계좌 추가/수정 (사실 데이터 REST 전용, `{"accounts":[...]}`) |
+| `DELETE` | `/api/accounts`, `/api/accounts/<id>` | `api_delete_accounts`, `api_delete_account_one` | 증권 계좌 삭제 (보유 잔고가 없는 계좌만 가능) |
+| `POST` | `/api/market-data` | `api_update_market_data` | 환율·시세·평가 기준일 갱신 (사실 데이터 REST 전용) |
+| `POST` | `/api/holdings` | `api_upsert_holdings` | 계좌별 보유 잔고 추가/수정 (사실 데이터 REST 전용, `{"holdings":[...]}`) |
+| `DELETE` | `/api/holdings`, `/api/holdings/<id>` | `api_delete_holdings`, `api_delete_holding_one` | 보유 잔고 행 삭제 (`stocks` 마스터 행은 유지) |
+| `POST` | `/api/stocks` | `api_upsert_stocks` | 모니터링·목표 종목 추가/수정 (`{"stocks":[...]}`) |
+| `DELETE` | `/api/stocks`, `/api/stocks/<id>` | `api_delete_stocks`, `api_delete_stock_one` | 모니터링 종목 삭제 (보유 주식 0일 때만 성공) |
+| `POST` | `/api/import-xlsx` | `import_xlsx_upload` | 증권사 엑셀(`.xlsx`) multipart 업로드 동기화 (`dry_run`, `allow_new_account`, `valuation_date` 지원) |
+| `POST` | `/api/import-xlsx-path` | `import_xlsx_json` | 로컬 경로 기반 엑셀 동기화 (JSON) |
+| `POST` | `/api/allocation/asset-classes` | `save_asset_classes` | 대분류(자산군) 추가·수정·삭제 일괄 저장 |
+| `POST` | `/api/allocation/sectors` | `save_sectors` | 주 섹터 추가·수정·삭제 일괄 저장 |
+| `POST` | `/api/allocation/stocks` | `save_stocks_allocation` | 종목별 대분류·주 섹터·목표 비중 일괄 저장 |
 | `POST` | `/mcp` | `mcp_post` | MCP JSON-RPC. `McpAccess` 가드(Origin → 토큰), 본문 최대 4 MiB |
 | `GET`, `DELETE` | `/mcp` | `mcp_get`, `mcp_delete` | `405` |
 | `GET` | `/<path..>` | `FileServer` (rank 10) | `static_dir`의 정적 파일. 빌드 결과가 없으면 `/`에 안내 페이지(`web_missing`) |
@@ -212,19 +224,20 @@ flowchart LR
 
 ## 6. 데이터베이스 스키마
 
-스키마의 원본은 [migrations/](migrations/)의 SQL([001_init.sql](migrations/001_init.sql), [002_accounts.sql](migrations/002_accounts.sql), [003_holding_details.sql](migrations/003_holding_details.sql))이고, [src/entity/](src/entity/)는 이를 SeaORM에 옮겨 적은 것입니다.
+스키마의 원본은 [migrations/](migrations/)의 SQL([001_init.sql](migrations/001_init.sql), [002_accounts.sql](migrations/002_accounts.sql), [003_holding_details.sql](migrations/003_holding_details.sql), [004_stocks.sql](migrations/004_stocks.sql))이고, [src/entity/](src/entity/)는 이를 SeaORM에 옮겨 적은 것입니다.
 
 ### 6.1 ERD
 
 ```mermaid
 erDiagram
-    asset_classes ||--o{ holdings : "asset_class → code"
+    asset_classes ||--o{ stocks : "asset_class → code"
+    sectors |o--o{ stocks : "sector_id → id (equity만)"
+    stocks ||--o{ holdings : "stock_id → id (ON DELETE RESTRICT)"
     accounts |o--o{ holdings : "account_id → id (NULL = 계좌 미지정)"
     fx_rates ||--o{ holdings : "currency → currency"
-    sectors |o--o{ holdings : "sector_id → id (equity만)"
     sector_groups ||--o{ sector_group_members : "group_id → id"
     sectors ||--o{ sector_group_members : "sector_id → id"
-    holdings |o..o{ sector_changes : "holding_id (논리 참조, FK 없음)"
+    stocks |o..o{ sector_changes : "stock_id (논리 참조, FK 없음)"
 
     settings {
         INTEGER id PK "CHECK (id = 1), 단일 행"
@@ -279,22 +292,28 @@ erDiagram
         TEXT created_at "UTC"
         TEXT updated_at "UTC"
     }
-    holdings {
+    stocks {
         INTEGER id PK "AUTOINCREMENT"
         TEXT name
-        TEXT symbol "대문자, NULL 가능"
-        TEXT owner "기본 '가족'"
-        INTEGER account_id FK "NULL 가능"
+        TEXT symbol "대문자, NULL 가능 (부분 UNIQUE)"
         TEXT asset_class FK "ON UPDATE CASCADE"
-        INTEGER sector_id FK "NULL 가능"
-        TEXT currency FK
-        REAL quantity "NULL 가능"
-        REAL price "보유 통화, NULL 가능"
-        REAL market_value "보유 통화 기준 평가액"
+        INTEGER sector_id FK "NULL 가능 (equity만)"
         REAL target_weight "가족 전체 대비 (%), NULL 가능"
         TEXT exposures "JSON 문자열 배열"
         TEXT strategy_tags "JSON 문자열 배열"
         TEXT note "NULL 가능"
+        TEXT created_at "UTC"
+        TEXT updated_at "UTC"
+    }
+    holdings {
+        INTEGER id PK "AUTOINCREMENT"
+        INTEGER stock_id FK "NOT NULL, ON DELETE RESTRICT"
+        TEXT owner "기본 '가족'"
+        INTEGER account_id FK "NULL 가능"
+        TEXT currency FK
+        REAL quantity "NULL 가능"
+        REAL price "보유 통화, NULL 가능"
+        REAL market_value "보유 통화 기준 평가액"
         REAL cost_basis "매입단가, NULL 가능"
         REAL purchase_amount "매입금액, NULL 가능"
         REAL unrealized_gain "평가손익, NULL 가능"
@@ -304,8 +323,8 @@ erDiagram
     }
     sector_changes {
         INTEGER id PK "AUTOINCREMENT"
-        INTEGER holding_id "holdings.id (FK 없음)"
-        TEXT holding_name "변경 시점 이름"
+        INTEGER stock_id "stocks.id (FK 없음)"
+        TEXT stock_name "변경 시점 종목명"
         TEXT from_sector "섹터 이름, NULL = 미분류"
         TEXT to_sector "섹터 이름, NULL = 미분류"
         TEXT reason
@@ -313,8 +332,8 @@ erDiagram
     }
 ```
 
-계층으로 보면 **자산군(Level 1) → 주 섹터(Level 2, `equity`만) → 종목(Level 3)** 이고, 섹터 그룹은 섹터 위에 겹쳐 놓은 점검선입니다.
-계좌는 이 계층과 별개로 종목 행이 **어느 증권 계좌에 있는지**를 나타냅니다. 같은 종목을 여러 계좌에 보유하면 `holdings`에 계좌마다 한 행이 생깁니다.
+계층으로 보면 **자산군(Level 1) → 주 섹터(Level 2, `equity`만) → 종목 `stocks`(Level 3, 1종목 1행)** 이고, 섹터 그룹은 섹터 위에 겹쳐 놓은 점검선입니다.
+`holdings`는 각 `stocks` 항목을 **어느 증권 계좌에 얼마만큼 보유 중인지** 나타내는 계좌별 보유 잔고 원장(0..N행)입니다. 보유 행이 0건인 `stocks`는 미보유 모니터링 종목이며, 보유 주식이 0일 때만 삭제할 수 있습니다.
 `settings`는 다른 테이블과 연결되지 않는 단일 행입니다.
 
 ### 6.2 테이블 상세
@@ -403,40 +422,50 @@ erDiagram
 
 계좌번호는 표시용 형식(하이픈 등)을 그대로 두고, 같은 계좌인지는 앱이 하이픈·공백을 빼고 비교합니다([6.4](#64-무결성-db와-애플리케이션의-역할)).
 
-#### holdings — 보유 종목 (계좌별 한 행)
+#### stocks — 종목 마스터 (모니터링 · 분류 · 목표, 1종목 1행)
 
 | 컬럼 | 타입 | NULL | 기본값 | 설명 |
 |---|---|---|---|---|
 | `id` | INTEGER PK | | AUTOINCREMENT | |
 | `name` | TEXT | | — | 종목명 |
-| `symbol` | TEXT | ✓ | | 티커. 앱이 대문자로 저장. 가격 일괄 갱신 시 매칭 키이자, 여러 계좌의 같은 종목을 묶는 키 |
-| `owner` | TEXT | | `'가족'` | 소유자 |
-| `account_id` | INTEGER | ✓ | | FK → `accounts.id`. NULL = 계좌 미지정(은행 예금·실물 금 등). 2번 마이그레이션에서 추가되어 테이블 맨 끝 컬럼 |
+| `symbol` | TEXT | ✓ | | 티커. 대문자 저장, 부분 UNIQUE(`WHERE symbol IS NOT NULL`) |
 | `asset_class` | TEXT | | — | FK → `asset_classes.code` `ON UPDATE CASCADE` |
 | `sector_id` | INTEGER | ✓ | | FK → `sectors.id`. `equity` 종목만 값을 가짐 |
+| `target_weight` | REAL | ✓ | | Level 3 종목 목표(가족 전체 대비 %) |
+| `exposures` | TEXT | | `'[]'` | 보조 노출 태그, JSON 문자열 배열 |
+| `strategy_tags` | TEXT | | `'[]'` | 전략 태그, JSON 문자열 배열 |
+| `note` | TEXT | ✓ | | 분류 이유·투자 논리·모니터링 메모 |
+| `created_at`, `updated_at` | TEXT | | `datetime('now')` | 앱이 쓰기마다 `updated_at`을 갱신 |
+
+인덱스: `idx_stocks_symbol` (부분 UNIQUE), `idx_stocks_name_nosym` (부분 UNIQUE), `idx_stocks_sector`, `idx_stocks_asset_class`.
+
+#### holdings — 보유 잔고 원장 (계좌별 한 행)
+
+| 컬럼 | 타입 | NULL | 기본값 | 설명 |
+|---|---|---|---|---|
+| `id` | INTEGER PK | | AUTOINCREMENT | |
+| `stock_id` | INTEGER | | — | FK → `stocks.id` `ON DELETE RESTRICT` |
+| `owner` | TEXT | | `'가족'` | 소유자 |
+| `account_id` | INTEGER | ✓ | | FK → `accounts.id`. NULL = 계좌 미지정(은행 예금·실물 금 등) |
 | `currency` | TEXT | | — | FK → `fx_rates.currency` |
 | `quantity` | REAL | ✓ | | 보유 수량 |
 | `price` | REAL | ✓ | | 보유 통화 기준 가격 |
 | `market_value` | REAL | | — | 보유 통화 기준 평가액. 수량·가격이 모두 있으면 앱이 곱으로 맞춤 |
-| `target_weight` | REAL | ✓ | | Level 3 종목 목표(가족 전체 대비 %) |
-| `exposures` | TEXT | | `'[]'` | 보조 노출 태그, JSON 문자열 배열 |
-| `strategy_tags` | TEXT | | `'[]'` | 전략 태그, JSON 문자열 배열 |
-| `note` | TEXT | ✓ | | 분류 이유·메모 |
-| `cost_basis` | REAL | ✓ | | 매입단가 (보유 통화 기준, 3번 마이그레이션) |
-| `purchase_amount` | REAL | ✓ | | 매입금액 (보유 통화 기준, 3번 마이그레이션) |
-| `unrealized_gain` | REAL | ✓ | | 평가손익 (보유 통화 기준, 3번 마이그레이션) |
-| `return_rate` | REAL | ✓ | | 수익률 (%, 3번 마이그레이션) |
+| `cost_basis` | REAL | ✓ | | 매입단가 (보유 통화 기준) |
+| `purchase_amount` | REAL | ✓ | | 매입금액 (보유 통화 기준) |
+| `unrealized_gain` | REAL | ✓ | | 평가손익 (보유 통화 기준) |
+| `return_rate` | REAL | ✓ | | 수익률 (%) |
 | `created_at`, `updated_at` | TEXT | | `datetime('now')` | 앱이 쓰기마다 `updated_at`을 갱신 |
 
-인덱스: `idx_holdings_sector (sector_id)`, `idx_holdings_symbol (symbol)`, `idx_holdings_account (account_id)`.
+인덱스: `idx_holdings_stock (stock_id)`, `idx_holdings_account (account_id)`.
 
 #### sector_changes — 주 섹터 변경 이력
 
 | 컬럼 | 타입 | NULL | 기본값 | 설명 |
 |---|---|---|---|---|
 | `id` | INTEGER PK | | AUTOINCREMENT | |
-| `holding_id` | INTEGER | | — | 종목 id. **FK 없음** — 종목을 지워도 이력을 남기기 위해 |
-| `holding_name` | TEXT | | — | 변경 시점의 종목명 |
+| `stock_id` | INTEGER | | — | 종목 id (`stocks.id`). **FK 없음** — 종목을 지워도 이력을 남기기 위해 |
+| `stock_name` | TEXT | | — | 변경 시점의 종목명 |
 | `from_sector`, `to_sector` | TEXT | ✓ | | 변경 시점의 **섹터 이름** 스냅샷. NULL = 미분류 |
 | `reason` | TEXT | | — | 변경 사유 (앱에서 필수) |
 | `changed_at` | TEXT | | `datetime('now')` | |
@@ -516,6 +545,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/001_init.sql"),            // user_version 1
     include_str!("../migrations/002_accounts.sql"),        // user_version 2: 계좌 테이블, holdings.account_id
     include_str!("../migrations/003_holding_details.sql"), // user_version 3: 매입단가, 매입금액, 평가손익, 수익률
+    include_str!("../migrations/004_stocks.sql"),          // user_version 4: stocks 마스터 테이블과 holdings 원장 분리
 ];
 ```
 
@@ -524,6 +554,7 @@ const MIGRATIONS: &[&str] = &[
 | 1 | [001_init.sql](migrations/001_init.sql) | 초기 스키마와 기본 행 |
 | 2 | [002_accounts.sql](migrations/002_accounts.sql) | `accounts` 테이블, `holdings.account_id`(FK, NULL 허용) + 인덱스. 기존 종목은 모두 계좌 미지정 |
 | 3 | [003_holding_details.sql](migrations/003_holding_details.sql) | `holdings` 테이블에 `cost_basis`, `purchase_amount`, `unrealized_gain`, `return_rate` 컬럼 추가 |
+| 4 | [004_stocks.sql](migrations/004_stocks.sql) | `stocks` 마스터 테이블 신설, `holdings`를 계좌별 보유 잔고 원장(`stock_id` FK, `ON DELETE RESTRICT`)으로 분리, `sector_changes`를 `stock_id`/`stock_name` 기준으로 이관 |
 
 **규칙**
 

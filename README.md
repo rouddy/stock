@@ -13,8 +13,8 @@ MCP(Model Context Protocol)로 조회/재설정하며, React 대시보드로 현
 │ MCP 클라이언트 │ ─────────────────────────────▶│  Rocket 서버 (Rust)       │
 │ (Claude 등)   │  또는 stdio (`... mcp`)        │  ├─ /mcp    MCP JSON-RPC  │──▶ SQLite
 └──────────────┘                                │  ├─ /api/graphql (Query)  │   server/data/portfolio.db
-┌──────────────┐  POST /api/graphql             │  └─ /       React 빌드     │
-│ 브라우저       │ ─────────────────────────────▶│                          │
+┌──────────────┐  POST /api/graphql · /api/*    │  ├─ /api/*  REST 쓰기 API │
+│ 브라우저 / API │ ─────────────────────────────▶│  └─ /       React 빌드     │
 └──────────────┘                                └──────────────────────────┘
 ```
 
@@ -22,9 +22,9 @@ MCP(Model Context Protocol)로 조회/재설정하며, React 대시보드로 현
 
 | 문서 | 내용 |
 |---|---|
-| [server/README.md](server/README.md) | 서버 빌드·실행, CLI, 설정, 코드 구조, **DB 스키마(ERD)**, 마이그레이션, 백업·운영 |
+| [server/README.md](server/README.md) | 서버 빌드·실행, CLI, 설정, 코드 구조, **REST API**, **DB 스키마(ERD)**, 마이그레이션, 백업·운영 |
 | [web/README.md](web/README.md) | 대시보드 개발·빌드, 데이터 흐름, 화면·차트 구성, 색·숫자 표기 규칙 |
-| [docs/mcp.md](docs/mcp.md) | MCP 연결 방법(Claude Code·Desktop·Inspector), 전송·인증, 도구 15개 레퍼런스, 작업 흐름 |
+| [docs/mcp.md](docs/mcp.md) | MCP 연결 방법(Claude Code·Desktop·Inspector), 전송·인증, 도구 14개 레퍼런스, 작업 흐름 |
 | [docs/graphql.md](docs/graphql.md) | GraphQL 요청 방법, Query·타입 레퍼런스, 예시 쿼리, 전체 스키마 |
 | [example/portfolio_allocation_strategy.md](example/portfolio_allocation_strategy.md) | 자산배분 전략 문서 (seed 데이터와 규칙의 출처) |
 
@@ -49,7 +49,8 @@ CLI 명령·옵션, 설정 키(포트, DB 경로, MCP 토큰 등), 배포 방법
 
 ## MCP
 
-MCP 클라이언트에서 포트폴리오를 조회하고 재설정합니다. 읽기 도구 5개, 쓰기 도구 10개가 있고 매매 기능은 없습니다.
+MCP 클라이언트에서 포트폴리오를 조회하고 종목(모니터링·목표)과 전략을 설정합니다. 읽기 도구 6개, 쓰기 도구 8개가 있고 매매 기능은 없습니다.
+계좌 생성/삭제, 시세·환율·평가 기준일 직접 갱신, 보유 잔고 수량/평가액 직접 수정·삭제 같은 **사실(원장) 데이터 변경은 MCP에서 제공하지 않으며 REST API(`/api/accounts`, `/api/market-data`, `/api/holdings`)로 처리**합니다.
 
 ```bash
 # Claude Code — 서버 실행 중일 때 (HTTP)
@@ -58,36 +59,39 @@ claude mcp add --transport http portfolio http://127.0.0.1:8000/mcp
 
 | 도구 | 용도 |
 |---|---|
-| `get_portfolio_summary`, `list_holdings`, `get_strategy`, `get_sector_change_history`, `list_accounts` | 조회 |
-| `upsert_holdings`, `delete_holdings`, `update_market_data` | 종목·시세·환율 변경 |
-| `upsert_accounts`, `delete_accounts` | 증권 계좌 변경 |
-| `upsert_asset_classes`, `upsert_sectors`, `upsert_sector_groups`, `delete_strategy_items`, `update_settings` | 목표·규칙 변경 |
+| `get_portfolio_summary`, `list_stocks`, `list_holdings`, `get_strategy`, `get_sector_change_history`, `list_accounts` | 조회 |
+| `upsert_stocks`, `delete_stocks` | 모니터링·목표 종목 추가/분류/목표 수정, 미보유(보유 0) 종목 삭제 |
+| `import_holdings_xlsx` | 증권사 엑셀(`.xlsx`)로 등록 계좌 잔고 자동 동기화 (`dry_run` 지원) |
+| `upsert_asset_classes`, `upsert_sectors`, `upsert_sector_groups`, `delete_strategy_items`, `update_settings` | 목표·규칙 변경 (`valuation_date` 제외) |
 
 stdio 연결, Claude Desktop 설정, 인자·응답 형식, 작업 흐름은 **[docs/mcp.md](docs/mcp.md)** 를 보세요.
 
-## GraphQL API
+## GraphQL & REST API
 
-대시보드용 읽기 전용 API입니다. `POST /api/graphql`, IDE는 <http://127.0.0.1:8000/api/graphiql>.
-Query는 `summary`, `holdings`, `accounts`, `strategy`, `sectorChanges` 5개이고, 데이터 변경은 MCP로만 합니다.
+- **GraphQL (읽기 전용)**: `POST /api/graphql`, IDE는 <http://127.0.0.1:8000/api/graphiql>.
+  Query는 `summary`, `stocks`, `holdings`, `accounts`, `strategy`, `sectorChanges` 6개입니다.
+- **REST 쓰기 API**: 사실 데이터와 설정 변경은 `/api/accounts`, `/api/market-data`, `/api/holdings`, `/api/stocks`, `/api/import-xlsx`, `/api/allocation/*`로 제공합니다 ([server/README.md 5.2](server/README.md#52-라우트)).
 
 ```bash
 curl -s -X POST http://127.0.0.1:8000/api/graphql -H 'Content-Type: application/json' \
-  -d '{"query":"{ summary { totalValue alerts { level message } } }"}'
+  -d '{"query":"{ summary { totalValue stockCount unheldStockCount alerts { level message } } }"}'
 ```
 
 요청 방법, 타입, 예시 쿼리, 전체 스키마는 **[docs/graphql.md](docs/graphql.md)** 를 보세요.
 
 ## 데이터 규칙
 
-- **금액**: 종목은 보유 통화 기준 `market_value`를 저장하고, KRW 환산은 `fx_rates`(1 단위당 원)로 계산합니다.
+- **종목(`stocks`)과 보유 잔고(`holdings`) 분리**:
+  - `stocks`는 모니터링·분류·목표 비중 관리 단위(1종목 1행)입니다. 보유 중인 종목은 자동으로 `stocks`에 포함되며, 아직 매수하지 않은 관심·목표 종목도 등록할 수 있습니다.
+  - `delete_stocks`는 연결된 보유 주식이 0일 때만 성공합니다(보유 잔고가 남아 있으면 삭제 불가).
+  - `holdings`는 증권 계좌별 실제 보유 잔고 원장(수량·가격·평가액·매입가·손익)입니다. 같은 종목을 여러 계좌에 보유하면 `holdings`에 계좌마다 행이 생기며, 같은 `stock_id`로 묶여 단일 종목 한도와 종목 목표 점검 시 자동 합산됩니다.
+- **금액**: 보유 행은 보유 통화 기준 `market_value`를 저장하고, KRW 환산은 `fx_rates`(1 단위당 원)로 계산합니다.
   환율만 바꿔도 외화 자산의 원화 평가액이 따라 바뀝니다.
 - **수량·가격**: `quantity`와 `price`가 모두 있으면 `market_value = quantity × price`로 자동 계산합니다.
   둘 중 하나라도 없으면 `market_value`를 직접 지정합니다(금, 펀드 등).
-- **주 섹터**: `equity` 자산군만 가지며 종목당 하나입니다. 다른 사업 노출은 `exposures` 태그로만 기록하고
+- **주 섹터**: `equity` 자산군 종목(`stocks`)만 가지며 종목당 하나입니다. 다른 사업 노출은 `exposures` 태그로만 기록하고
   섹터 합계에 중복 합산하지 않습니다. 기존 종목의 섹터를 바꾸면 `sector_change_reason`이 필수이며 이력에 남습니다.
-- **계좌**: 종목은 증권 계좌(증권회사·계좌번호·종류: 종합/ISA/연금저축/CMA/금거래)별로 한 행입니다.
-  같은 종목을 여러 계좌에 보유하면 계좌마다 행을 만들고 티커를 같게 넣습니다. 계좌 밖 자산(은행 예금 등)은 계좌 미지정으로 둡니다.
-  **단일 종목 한도·종목 목표 경고와 상위 종목은 티커(없으면 종목명)가 같은 행을 합산**해 계산합니다.
+- **계좌**: 보유 잔고는 증권 계좌(증권회사·계좌번호·종류: 종합/ISA/연금저축/CMA/금거래)별로 한 행입니다. 계좌 밖 자산(은행 예금 등)은 계좌 미지정으로 둡니다.
 - **목표 금액**: 섹터 목표 금액 = 가족 전체 평가액 × 위험자산 목표 비중 × 섹터 목표 비중 (문서 5.2의 공식).
 - **상태값**: `ok`(허용 범위 내) · `over`/`under`(목표 ± 허용 범위 이탈) · `over_max`(점검 상한 초과).
   허용 범위는 항목별 `tolerance_pp`, 없으면 `settings.rebalance_band_pp`(기본 5%p).
@@ -107,12 +111,13 @@ curl -s -X POST http://127.0.0.1:8000/api/graphql -H 'Content-Type: application/
 | 종목 | 가족 전체 비중이 `single_holding_max_weight`(기본 30%) 초과 (같은 종목의 계좌별 행 합산) | 위험 (critical) |
 | 종목 | 종목 목표 대비 `holding_rebalance_pp`(기본 5%p) 이상 초과 → 리밸런싱 검토 | 위험 (critical) |
 | 종목 | 종목 목표 대비 `holding_buy_stop_pp`(기본 3%p) 이상 초과 → 신규 매수 중단 검토 | 주의 (warning) |
+| 종목 | 종목 목표가 설정된 미보유 종목 또는 목표 대비 `holding_buy_stop_pp` 이상 부족 (목표 금액/부족액 표시) | 참고 (info) |
 | 종목 | 주 섹터가 없는 주식 위험자산(미분류) | 주의 (warning) |
 | 설정 | 자산군 또는 주 섹터 목표 합계가 100%가 아님 | 주의 (warning) |
 
 - 상태 판정 순서: 점검 상한 초과(`over_max`) → 목표 + 허용 범위 초과(`over`) → 목표 − 허용 범위 미달(`under`) → 그 외 `ok`.
 - 섹터 그룹은 상한 초과일 때만 경고를 만듭니다(목표 이탈은 상태값으로만 표시).
-- 종목 목표 비중(`target_weight`)은 설정한 종목에만 적용됩니다. 같은 종목의 여러 행에 넣으면 목표도 합산되므로 종목 전체 목표는 한 행에만 넣으세요.
+- 종목 목표 비중(`target_weight`)은 `stocks` 단위로 설정하며, 모든 계좌의 합산 비중과 비교해 점검합니다.
 
 ### 예제 데이터(seed)에 관한 주의
 

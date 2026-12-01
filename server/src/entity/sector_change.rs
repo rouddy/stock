@@ -7,8 +7,8 @@ use sea_orm::entity::prelude::*;
 pub struct Model {
     #[sea_orm(primary_key)]
     pub id: i64,
-    pub holding_id: i64,
-    pub holding_name: String,
+    pub stock_id: i64,
+    pub stock_name: String,
     pub from_sector: Option<String>,
     pub to_sector: Option<String>,
     pub reason: String,

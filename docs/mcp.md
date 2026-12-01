@@ -16,8 +16,9 @@
 ## 1. 개요
 
 - **도구(tools)만 제공합니다.** resources, prompts, sampling 같은 다른 MCP 기능은 없습니다.
-- **실제 매매·주문 기능은 없습니다.** 보유 내역과 목표를 저장하고 비중을 계산할 뿐입니다.
-- 읽기 도구 5개와 쓰기 도구 11개가 있습니다. 쓰기 도구는 호출 하나가 하나의 DB 트랜잭션이라, 중간에 실패하면 그 호출의 변경이 모두 취소됩니다.
+- **실제 매매·주문 기능은 없습니다.** 포트폴리오 현황 조회와 종목(모니터링·분류·목표)·자산배분 전략 관리, 증권사 엑셀 잔고 동기화를 제공합니다.
+- 읽기 도구 6개와 쓰기 도구 8개가 있습니다. 쓰기 도구는 호출 하나가 하나의 DB 트랜잭션이라, 중간에 실패하면 그 호출의 변경이 모두 취소됩니다.
+- **사실(원장) 데이터와 전략 데이터의 분리**: 계좌 등록·삭제, 시세·환율·평가 기준일 직접 갱신, 보유 잔고 수량/평가액 직접 수정·삭제는 MCP에서 제공하지 않으며 REST API(`/api/accounts`, `/api/market-data`, `/api/holdings`)로 처리합니다.
 - 세션을 쓰지 않습니다(stateless). 요청마다 독립적으로 처리합니다.
 
 | 전송 방식 | 주소 / 실행 | 언제 쓰나 |
@@ -137,7 +138,7 @@ curl -s -X POST http://127.0.0.1:8000/mcp \
 |---|---|
 | `initialize` | 프로토콜 버전 협상, `capabilities: { tools: { listChanged: false } }`, `serverInfo`, `instructions`(사용 안내문) 응답 |
 | `ping` | `{}` |
-| `tools/list` | 도구 15개의 이름·제목·설명·입력 스키마(JSON Schema)·annotations |
+| `tools/list` | 도구 14개의 이름·제목·설명·입력 스키마(JSON Schema)·annotations |
 | `tools/call` | 도구 실행 ([6장](#6-도구-레퍼런스)) |
 | `resources/list`, `resources/templates/list`, `prompts/list` | 빈 목록 (광고하지 않지만 일부 클라이언트가 호출하므로) |
 | `notifications/*` 등 id 없는 메시지 | 처리 없이 무시 |
@@ -195,23 +196,23 @@ curl -s -X POST http://127.0.0.1:8000/mcp \
 | 도구 | 종류 | annotations | 요약 |
 |---|---|---|---|
 | [`get_portfolio_summary`](#get_portfolio_summary) | 읽기 | readOnly | 현재 상태 전체 계산 결과 |
-| [`list_holdings`](#list_holdings) | 읽기 | readOnly | 종목 목록 + 필터 |
+| [`list_stocks`](#list_stocks) | 읽기 | readOnly | 모니터링·목표 종목 목록 (보유 + 미보유, 합산 비중·부족액) |
+| [`list_holdings`](#list_holdings) | 읽기 | readOnly | 계좌별 보유 잔고 목록 + 필터 |
 | [`get_strategy`](#get_strategy) | 읽기 | readOnly | 목표 설정, 환율, 규칙, 전략 메모 |
 | [`get_sector_change_history`](#get_sector_change_history) | 읽기 | readOnly | 주 섹터 변경 이력 |
 | [`list_accounts`](#list_accounts) | 읽기 | readOnly | 증권 계좌 목록 + 계좌별 평가액 |
-| [`upsert_holdings`](#upsert_holdings) | 쓰기 | — | 종목 추가/수정 |
-| [`delete_holdings`](#delete_holdings) | 쓰기 | destructive, idempotent | 종목 삭제 |
-| [`upsert_accounts`](#upsert_accounts) | 쓰기 | idempotent | 증권 계좌 추가/수정 |
-| [`delete_accounts`](#delete_accounts) | 쓰기 | destructive, idempotent | 증권 계좌 삭제 |
-| [`update_market_data`](#update_market_data) | 쓰기 | idempotent | 환율·가격·평가 기준일 |
+| [`upsert_stocks`](#upsert_stocks) | 쓰기 | idempotent | 모니터링·목표 종목 추가 및 분류·목표·메모 수정 |
+| [`delete_stocks`](#delete_stocks) | 쓰기 | destructive, idempotent | 모니터링 종목 삭제 (**보유 주식 0일 때만 성공**) |
+| [`import_holdings_xlsx`](#import_holdings_xlsx) | 쓰기 | destructive, idempotent | 증권사 엑셀(`.xlsx`)로 등록 계좌 잔고 자동 동기화 (`dry_run` 지원) |
 | [`upsert_asset_classes`](#upsert_asset_classes) | 쓰기 | idempotent | 자산군 목표 |
 | [`upsert_sectors`](#upsert_sectors) | 쓰기 | idempotent | 주 섹터 목표 |
 | [`upsert_sector_groups`](#upsert_sector_groups) | 쓰기 | idempotent | 섹터 합산 점검 그룹 |
 | [`delete_strategy_items`](#delete_strategy_items) | 쓰기 | destructive, idempotent | 자산군·섹터·그룹 삭제 |
-| [`update_settings`](#update_settings) | 쓰기 | idempotent | 제목, 기준일, 한도 규칙, 메모 |
-| [`import_holdings_xlsx`](#import_holdings_xlsx) | 쓰기 | destructive | 증권사 엑셀(.xlsx) 파일로 계좌별 보유종목 일괄 가져오기·덮어쓰기 |
+| [`update_settings`](#update_settings) | 쓰기 | idempotent | 제목, 전략 개정일, 한도 규칙, 메모 (`valuation_date` 제외) |
 
 모든 도구에 `openWorldHint: false`(외부 시스템과 통신하지 않음)가 붙어 있습니다.
+
+> **MCP에서 제공하지 않는 작업 (REST API 전용)**: 계좌 등록·삭제(`/api/accounts`), 시세·환율·평가 기준일 갱신(`/api/market-data`), 보유 잔고 직접 추가·수정·삭제(`/api/holdings`)는 사실(원장) 데이터 보호를 위해 REST API로만 제공합니다. 자세한 경로는 [server/README.md 5.2](../server/README.md#52-라우트)를 보세요.
 
 ### get_portfolio_summary
 
@@ -219,10 +220,11 @@ curl -s -X POST http://127.0.0.1:8000/mcp \
 
 | 필드 | 설명 |
 |---|---|
-| `settings` | 설정·한도 규칙·전략 메모 ([update_settings](#update_settings)의 필드와 같음) |
+| `settings` | 설정·한도 규칙·전략 메모 ([update_settings](#update_settings) 참고) |
 | `fx_rates[]` | `currency`, `rate`(1 단위당 KRW), `updated_at` |
 | `total_value` / `equity_value` | 가족 전체 / 주식 위험자산 원화 평가액 |
-| `holding_count` | 종목 행 수 (같은 종목을 여러 계좌에 나눠 보유하면 계좌마다 1개) |
+| `holding_count` | 계좌별 보유 행 수 (같은 종목을 여러 계좌에 나눠 보유하면 계좌마다 1개) |
+| `stock_count` / `unheld_stock_count` | 전체 모니터링 종목 수 / 미보유 모니터링 종목 수 |
 | `asset_classes[]` | 자산군별 현재 vs 목표 (아래) |
 | `asset_class_target_sum` / `sector_target_sum` | 목표 비중 합계 (100이 아니면 `config` 경고) |
 | `sectors[]` | 주 섹터별 현재 vs 목표 (아래) |
@@ -231,8 +233,8 @@ curl -s -X POST http://127.0.0.1:8000/mcp \
 | `owners[]` | `owner`, `value`, `weight` — 소유자별 합계 |
 | `accounts[]` | 계좌별 합계 — [list_accounts](#list_accounts)의 `accounts[]`와 같음 |
 | `unassigned_account_value` | 계좌가 지정되지 않은 종목 금액 |
-| `exposures[]` / `strategy_tags[]` | `tag`, `value`, `weight`, `holdings[]` — 태그별 합계 (한 종목이 여러 태그에 들어가므로 합이 100%가 아님) |
-| `top_holdings[]` | 상위 10개 종목 `id`, `holding_ids[]`, `name`, `sector`, `value_krw`, `weight` — **같은 종목의 계좌별 행을 합산** ([종목 합산](#종목-합산-규칙)) |
+| `exposures[]` / `strategy_tags[]` | `tag`, `value`, `weight`, `holdings[]` — 태그별 합계 (보유 종목 기준, 합이 100%가 아님) |
+| `top_holdings[]` | 상위 10개 보유 종목 `id`(`stocks.id`), `holding_ids[]`, `name`, `sector`, `value_krw`, `weight` — 계좌별 보유분 합산 |
 | `alerts[]` | `level`, `scope`, `subject`, `message` — 생성 규칙은 [README](../README.md#경고-규칙) |
 
 `asset_classes[]` 항목:
@@ -281,12 +283,38 @@ curl -s -X POST http://127.0.0.1:8000/mcp \
 }
 ```
 
-### list_holdings
+### list_stocks
 
-종목을 원화 평가액 내림차순으로 돌려줍니다.
+모니터링·목표 관리 대상 종목(`stocks`, 1종목 1행)을 합산 평가액 내림차순(미보유 종목은 목표 비중 내림차순)으로 돌려줍니다.
+보유 중인 종목은 자동으로 `stocks`에 포함되며, 미보유 관심·목표 종목도 함께 조회됩니다.
 
 | 인자 | 타입 | 설명 |
 |---|---|---|
+| `asset_class` | string | 자산군 코드 정확히 일치 (대소문자 무시) |
+| `sector` | string | 주 섹터 이름 정확히 일치 (대소문자 무시) |
+| `held` | boolean | `true` = 보유 중인 종목만, `false` = 미보유 모니터링 종목만 |
+| `has_target` | boolean | `true` = 목표 비중(`target_weight`)이 설정된 종목만, `false` = 미설정 종목만 |
+| `query` | string | 종목명·티커·메모·태그 부분 일치 |
+
+응답: `count`, `held_count`, `unheld_count`, `total_value_krw`, `stocks[]`.
+
+| 필드 | 설명 |
+|---|---|
+| `id`, `name`, `symbol`, `note` | 종목 기본 정보 (`id` = `stocks.id`) |
+| `asset_class`, `asset_class_name`, `sector` | 대분류·주 섹터 (`sector`는 `equity`만) |
+| `held`, `holding_count`, `holding_ids[]`, `accounts[]` | 보유 여부, 보유 행 수(0이면 `delete_stocks` 가능), 연결된 보유 id 목록, 보유 계좌 표시 이름 |
+| `value_krw`, `weight`, `weight_in_equity` | 계좌 합산 원화 평가액(미보유면 0), 가족 전체 비중, 위험자산 내 비중 |
+| `target_weight`, `target_value`, `gap_value`, `diff_pp`, `status` | 종목 목표 비중·목표 금액·부족액(양수=부족)·비중 차이·상태 |
+| `exposures[]`, `strategy_tags[]` | 보조 노출, 전략 태그 |
+| `updated_at` | 마지막 수정 시각(UTC) |
+
+### list_holdings
+
+실제 보유 잔고를 원화 평가액 내림차순으로 돌려줍니다(계좌별 한 행).
+
+| 인자 | 타입 | 설명 |
+|---|---|---|
+| `stock_id` | integer | 특정 종목(`stocks.id`)의 보유 행만 |
 | `asset_class` | string | 자산군 코드가 **정확히 일치**하는 종목만 (대소문자 무시) |
 | `sector` | string | 주 섹터 이름이 정확히 일치하는 종목만 (대소문자 무시) |
 | `owner` | string | 소유자가 정확히 일치하는 종목만 |
@@ -294,19 +322,19 @@ curl -s -X POST http://127.0.0.1:8000/mcp \
 | `account_type` | string | 계좌 종류가 일치하는 종목만. 코드(`isa`) 또는 이름(`ISA`, `연금저축`). 알 수 없는 값이면 결과 없음 |
 | `query` | string | 종목명·티커·메모에 **부분 일치**하는 종목만 |
 
-모든 인자는 선택이며, 여러 개를 주면 모두 만족하는 종목만 돌려줍니다.
+모든 인자는 선택이며, 여러 개를 주면 모두 만족하는 행만 돌려줍니다.
 
-응답: `count`, `total_value_krw`(필터 결과 합계), `holdings[]`. 종목은 **계좌별 한 행**이며 필드는 다음과 같습니다.
+응답: `count`, `total_value_krw`(필터 결과 합계), `holdings[]`. 각 행의 필드는 다음과 같습니다.
 
 | 필드 | 설명 |
 |---|---|
-| `id`, `name`, `symbol`, `owner`, `note` | 기본 정보 |
+| `id`, `stock_id`, `name`, `symbol`, `owner`, `note` | 보유 행 id, 소속 종목 id(`stocks.id`), 기본 정보 |
 | `account_id`, `account`, `account_type` | 보유 계좌 id, 표시 이름(`미래에셋증권 ISA 123-45-678901`), 종류 코드. 계좌 미지정이면 모두 `null` |
 | `asset_class`, `asset_class_name`, `sector` | 분류 (`sector`는 equity만) |
 | `currency`, `quantity`, `price`, `market_value` | 보유 통화 기준 값 (`quantity`·`price`는 없을 수 있음) |
 | `fx_rate`, `value_krw` | 적용 환율, 원화 평가액 |
 | `weight`, `weight_in_equity` | 가족 전체 대비, 위험자산 내 비중 |
-| `target_weight`, `diff_pp` | 종목 목표 비중과 차이 (설정한 경우만) |
+| `target_weight`, `diff_pp` | 소속 종목의 목표 비중과 합산 비중 대비 차이 (설정한 경우만) |
 | `exposures[]`, `strategy_tags[]` | 보조 노출, 전략 태그 |
 | `cost_basis`, `purchase_amount` | 매입단가, 매입금액 (보유 통화 기준) |
 | `unrealized_gain`, `unrealized_gain_krw` | 평가손익 (보유 통화 기준 / 원화 환산) |
@@ -350,16 +378,16 @@ curl -s -X POST http://127.0.0.1:8000/mcp \
 
 | 인자 | 타입 | 기본값 | 설명 |
 |---|---|---|---|
-| `holding_id` | integer | — | 특정 종목만 |
+| `stock_id` | integer | — | 특정 종목(`stocks.id`)만 |
 | `limit` | integer | 50 | 1~500 (범위를 벗어나면 잘라서 적용) |
 
-응답: `changes[]` — `id`, `holding_id`, `holding_name`, `from_sector`, `to_sector`(미분류면 `null`), `reason`, `changed_at`(UTC).
-종목을 삭제해도 이력은 남습니다. 이력은 종목 행 단위라, 여러 계좌에 나눠 둔 종목의 섹터를 바꾸면 행마다 하나씩 남습니다.
+응답: `changes[]` — `id`, `stock_id`, `stock_name`, `from_sector`, `to_sector`(미분류면 `null`), `reason`, `changed_at`(UTC).
+종목을 삭제해도 이력은 남습니다. 주 섹터는 종목(`stocks`) 단위 속성이므로 여러 계좌에 나눠 보유한 종목의 섹터를 바꿔도 이력이 한 건만 남습니다.
 
 ### list_accounts
 
-등록된 증권 계좌를 원화 평가액 내림차순으로 돌려줍니다(종목이 없는 계좌 포함). 인자는 없습니다.
-[upsert_holdings](#upsert_holdings)의 `account_id`에는 여기의 `id`를 씁니다.
+등록된 증권 계좌를 원화 평가액 내림차순으로 돌려줍니다(보유 잔고가 없는 계좌 포함). 인자는 없습니다.
+계좌 생성·삭제는 REST API(`/api/accounts`)로 처리하며, [`import_holdings_xlsx`](#import_holdings_xlsx)에서 `account_number`를 지정할 때 여기의 값을 참고합니다.
 
 응답: `accounts[]`, `unassigned_account_value`(계좌 미지정 종목 금액). 계좌 필드:
 
@@ -391,164 +419,54 @@ curl -s -X POST http://127.0.0.1:8000/mcp \
 }
 ```
 
-### upsert_holdings
+### upsert_stocks
 
-종목을 추가하거나 수정합니다. 여러 건을 한 번에 보낼 수 있고 **전부 한 트랜잭션**입니다(하나라도 실패하면 아무것도 저장되지 않음).
+모니터링·목표 관리 종목(`stocks`, 1종목 1행)을 추가하거나 분류·목표·메타데이터를 수정합니다. 여러 건을 한 번에 보낼 수 있고 **전부 한 트랜잭션**입니다(하나라도 실패하면 아무것도 저장되지 않음).
+보유 수량·가격·평가액·계좌 같은 잔고 팩트는 수정하지 않으며, 미보유 관심/목표 종목을 등록하거나 기존 보유 종목의 분류·목표·태그·메모를 관리하는 데 씁니다.
 
 | 필드 | 타입 | 새 종목 | 설명 |
 |---|---|---|---|
-| `id` | integer | — | 있으면 해당 종목 수정, 없으면 새로 생성 |
+| `id` | integer | — | 있으면 해당 종목(`stocks.id`) 수정, 없으면 `symbol`/`name`으로 매칭해 수정하거나 새로 생성 |
 | `name` | string | **필수** | 종목명 |
-| `symbol` | string \| null | | 티커 (예: `NVDA`, `005930.KS`, `7974.T`). **대문자로 저장** |
-| `owner` | string | 기본 `가족` | 소유자 (예: `본인`, `배우자`) |
-| `account_id` | integer \| null | 기본 `null` | 보유 계좌 id ([list_accounts](#list_accounts)). `null` = 계좌 미지정(은행 예금·실물 금 등) |
+| `symbol` | string \| null | | 티커 (예: `NVDA`, `TSM`, `005930.KS`, `7974.T`). **대문자로 저장**, 엑셀 임포트·시세 갱신 매칭 키 |
 | `asset_class` | string | **필수** | 자산군 코드 (`equity`, `cash`, `gold`, `bond` 또는 추가한 코드) |
-| `sector` | string \| null | | 주 섹터 이름 (equity만, 대소문자 무시) |
-| `currency` | string | 기본 `KRW` | 3자리 통화 코드. **환율이 등록된 통화만** |
-| `quantity` | number \| null | | 보유 수량 (0 이상) |
-| `price` | number \| null | | 보유 통화 기준 1단위 가격 (0 이상) |
-| `market_value` | number | `quantity`+`price` 없으면 **필수** | 보유 통화 기준 평가액 |
-| `target_weight` | number \| null | | 종목 목표 비중(가족 전체 대비 %, 0~100). 같은 종목의 행끼리 **합산**해 점검 |
+| `sector` | string \| null | | 주 섹터 이름 (`equity`만, 대소문자 무시) |
+| `target_weight` | number \| null | | 종목 목표 비중(가족 전체 대비 %, 0~100). 미보유 종목도 목표 금액·부족액(`gap_value`) 계산에 사용 |
 | `exposures` | string[] | | 보조 노출 태그. **보내면 전체 교체** (공백 제거, 중복 제거) |
 | `strategy_tags` | string[] | | 전략 태그. 보내면 전체 교체 |
-| `cost_basis` | number \| null | | 매입단가 (보유 통화 기준) |
-| `purchase_amount` | number \| null | | 매입금액 (보유 통화 기준) |
-| `unrealized_gain` | number \| null | | 평가손익 (보유 통화 기준) |
-| `return_rate` | number \| null | | 수익률 (%) |
-| `note` | string \| null | | 분류 이유·메모 |
+| `note` | string \| null | | 분류 이유·투자 논리·모니터링 메모 |
 | `sector_change_reason` | string | | 기존 종목의 주 섹터를 바꿀 때 **필수** |
 
 규칙:
 
-- **수정은 보낸 필드만 바뀝니다.** `{"id": 1, "owner": "본인"}`은 소유자만 바꿉니다.
-- **평가액**: 수정 후 `quantity`와 `price`가 모두 있으면 `market_value = quantity × price`로 다시 계산합니다.
-  이때 `market_value`를 함께 보냈는데 계산값과 다르면 무시하고 `warnings`에 알립니다.
-  평가액을 직접 지정하려면 `quantity`나 `price`를 `null`로 보내세요(금·펀드처럼 수량이 의미 없는 자산).
+- **수정은 보낸 필드만 바뀝니다.** `{"id": 1, "target_weight": 12}`는 목표 비중만 바꿉니다.
 - **주 섹터**: `asset_class`가 `equity`인 종목만 가질 수 있습니다. 다른 자산군 종목에 섹터를 주면 오류이고,
-  자산군을 equity가 아닌 것으로 바꾸면 섹터가 자동으로 비워집니다. equity인데 섹터가 없으면 저장은 되지만
-  `warnings`와 경고에 '미분류'로 나옵니다.
-- **섹터 변경 이력**: 기존 종목의 주 섹터가 바뀌면(자산군 변경으로 비워지는 경우 포함) `sector_change_reason`이 필수이고,
-  변경 전후 섹터·사유·시각이 이력에 남습니다(전략 문서 3.4의 규칙).
-- 새 종목에는 `name`, `asset_class`, 그리고 `market_value`나 `quantity`+`price`가 필요합니다.
-- **계좌**: 종목은 계좌별로 한 행입니다. 같은 종목을 여러 계좌에 보유하면 계좌마다 새 종목으로 만들고 `symbol`을 같게 넣으세요
-  (티커가 없으면 `name`을 같게). 없는 `account_id`는 오류입니다.
-- 저장 후 같은 종목의 다른 행을 찾아 다음 경우 `warnings`에 알립니다(저장은 됨).
-  같은 계좌에 같은 종목이 이미 있음(중복 입력 의심), 자산군이나 주 섹터가 다른 행과 다름(섹터 비중은 행마다 집계되므로 맞춰야 함).
+  자산군을 equity가 아닌 것으로 바꾸면 섹터가 자동으로 비워집니다. equity인데 섹터가 없으면 저장은 되지만 `warnings`와 경고에 '미분류'로 나옵니다.
+- **섹터 변경 이력**: 기존 종목의 주 섹터가 바뀌면(자산군 변경으로 비워지는 경우 포함) `sector_change_reason`이 필수이고, 변경 전후 섹터·사유·시각이 이력에 남습니다.
+- **자동 연동**: 미보유 상태로 등록해 둔 종목을 나중에 실제 매수해 엑셀 임포트(`import_holdings_xlsx`)나 보유 API(`/api/holdings`)로 반영하면 `symbol`(또는 이름)로 자동 매칭되어 설정해 둔 섹터·목표·메모가 그대로 이어집니다.
 
-#### 종목 합산 규칙
-
-같은 종목을 여러 계좌에 나눠 보유하면 **티커(`symbol`)가 같은 행**, 티커가 없으면 **종목명이 같은 행**(대소문자 무시)을 한 종목으로 봅니다.
-
-| 계산 | 행별 / 합산 |
-|---|---|
-| 자산군·주 섹터·태그·소유자·계좌별 합계 | 행별 금액을 더함 (결과는 같음) |
-| 단일 종목 한도(`single_holding_max_weight`) 경고 | **합산** 비중으로 판단. 메시지에 `(보유 N건 합산)` 표시 |
-| 종목 목표(`target_weight`) 경고 | **합산** 비중 vs 행별 목표의 **합**. 종목 전체 목표는 한 행에만 넣으세요 |
-| `top_holdings` | **합산**. `id`는 평가액이 가장 큰 행, `holding_ids`는 합친 행 전체 |
-| `list_holdings`의 `weight`, `diff_pp` | 행별 (그 행의 비중, 그 행의 목표 대비) |
-
-응답: `saved[]`(저장된 종목, [list_holdings](#list_holdings)와 같은 필드), `warnings[]`.
+응답: `saved[]`(저장된 종목, [list_stocks](#list_stocks)와 같은 필드), `warnings[]`.
 
 ```jsonc
-// 새 종목
-{"holdings": [{"name": "VOO", "symbol": "voo", "owner": "본인", "asset_class": "equity",
-               "sector": "Broad Market", "currency": "USD", "quantity": 2, "price": 600}]}
-// → saved[0]: {"id": 33, "symbol": "VOO", "market_value": 1200.0, "value_krw": 1636393.0, "weight": 2.14, ...}
+// 미보유 모니터링·목표 종목 추가
+{"stocks": [{"name": "TSMC", "symbol": "tsm", "asset_class": "equity",
+             "sector": "AI Infrastructure", "target_weight": 4, "note": "조정 시 분할매수 후보"}]}
 
-// 수량 등록 (seed 데이터는 수량이 없음)
-{"holdings": [{"id": 1, "quantity": 150, "price": 136.5}]}
-
-// 주 섹터 변경
-{"holdings": [{"id": 26, "sector": "Mobility", "sector_change_reason": "자동차·모빌리티 섹터 신설"}]}
+// 기존 종목의 주 섹터 변경
+{"stocks": [{"id": 26, "sector": "Mobility", "sector_change_reason": "자동차·모빌리티 섹터 신설"}]}
 
 // 종목 목표 비중 지우기
-{"holdings": [{"id": 1, "target_weight": null}]}
-
-// 같은 종목을 다른 계좌에 추가 (기존 id=1 NVIDIA는 account_id=1)
-{"holdings": [{"name": "NVIDIA", "symbol": "NVDA", "account_id": 2, "asset_class": "equity",
-               "sector": "AI Infrastructure", "currency": "USD", "quantity": 20, "price": 136.5}]}
+{"stocks": [{"id": 1, "target_weight": null}]}
 ```
 
-### delete_holdings
+### delete_stocks
 
 | 인자 | 타입 | 설명 |
 |---|---|---|
-| `ids` | integer[] | **필수**, 1개 이상 |
+| `ids` | integer[] | **필수**, 1개 이상 (`stocks.id`) |
 
-전량 매도·이관 등으로 더 이상 보유하지 않는 종목을 지웁니다. 없는 id가 하나라도 있으면 전체가 취소됩니다.
-응답: `deleted[]` — `"VOO (id=33)"` 형식. 섹터 변경 이력은 남습니다.
-
-### upsert_accounts
-
-증권 계좌를 추가하거나 수정합니다. 여러 건을 한 트랜잭션으로 처리합니다.
-
-| 필드 | 타입 | 새 계좌 | 설명 |
-|---|---|---|---|
-| `id` | integer | — | 있으면 해당 계좌 수정 |
-| `company` | string | **필수** | 증권회사 (예: `미래에셋증권`) |
-| `account_number` | string | **필수** | 계좌번호. 입력한 형식 그대로 저장 (영문·숫자가 하나 이상 있어야 함) |
-| `account_type` | string | **필수** | `general`(종합) · `isa`(ISA) · `pension_savings`(연금저축) · `cma`(CMA) · `gold`(금거래). 한글 이름도 받음 |
-
-- **같은 계좌 판단**: 증권회사(영문 대소문자 무시)와 계좌번호(하이픈·공백 무시)가 같으면 같은 계좌입니다.
-  `123-45-678901`과 `12345678901`은 같은 계좌입니다.
-- `id`가 없으면 같은 계좌를 찾아 **수정**하고(이때 저장된 표기는 그대로, 보낸 `account_type`만 반영), 없으면 새로 만듭니다.
-  그래서 같은 요청을 여러 번 보내도 계좌가 하나만 생깁니다.
-- `id`로 증권회사·계좌번호를 바꿀 때 다른 계좌와 같아지면 오류입니다.
-
-응답: `saved[]` — [list_accounts](#list_accounts)와 같은 필드.
-
-```jsonc
-{"accounts": [
-  {"company": "미래에셋증권", "account_number": "123-45-678901", "account_type": "isa"},
-  {"company": "키움증권", "account_number": "5555-1234", "account_type": "연금저축"}
-]}
-// 계좌 종류만 변경
-{"accounts": [{"id": 2, "account_type": "general"}]}
-```
-
-### delete_accounts
-
-| 인자 | 타입 | 설명 |
-|---|---|---|
-| `ids` | integer[] | **필수**, 1개 이상 |
-
-**종목이 남아 있는 계좌는 지울 수 없습니다.** 먼저 [upsert_holdings](#upsert_holdings)로 종목의 `account_id`를 다른 계좌로 바꾸거나 `null`로 비우세요.
-없는 id가 하나라도 있으면 전체가 취소됩니다. 응답: `deleted[]` — `"키움증권 연금저축 5555-1234 (id=2)"` 형식.
-
-### update_market_data
-
-정기 재평가용입니다. 환율, 가격, 평가 기준일을 한 트랜잭션으로 갱신합니다. 모든 인자는 선택입니다.
-
-| 인자 | 타입 | 설명 |
-|---|---|---|
-| `valuation_date` | string | 평가 기준일 `YYYY-MM-DD` (실재하는 날짜만) |
-| `fx_rates` | object | `{"USD": 1380, "JPY": 8.6}` — 1 단위당 KRW, 0보다 커야 함. **없는 통화는 새로 등록**. KRW는 항상 1 |
-| `prices` | array | `[{"id": 1, "price": 150}, {"symbol": "NVDA", "price": 150}]` — 보유 통화 기준 가격 |
-
-- `prices` 항목은 `id`나 `symbol` 중 하나로 지정합니다. **`symbol`은 같은 티커의 모든 종목**(예: 여러 계좌·본인·배우자 보유분)에 적용됩니다.
-- **`quantity`가 등록된 종목만** `market_value = quantity × price`로 재평가됩니다. 수량이 없는 종목은 저장하지 않고
-  `status: "skipped"`로 보고합니다. 수량이 없는 자산은 [upsert_holdings](#upsert_holdings)로 `market_value`를 직접 바꾸세요.
-- 없는 id·symbol이 있으면 전체가 취소됩니다.
-- 환율이 바뀌면 그 통화로 저장된 모든 종목의 원화 평가액이 따라 바뀝니다.
-
-```json
-// arguments
-{"valuation_date": "2026-11-20", "fx_rates": {"USD": 1380},
- "prices": [{"symbol": "VOO", "price": 610}, {"symbol": "NVDA", "price": 150}]}
-// 응답
-{
-  "result": {
-    "valuation_date": "2026-11-20",
-    "fx_rates": [{"currency": "KRW", "rate": 1.0, ...}, {"currency": "JPY", "rate": 8.6039, ...}, {"currency": "USD", "rate": 1380.0, ...}],
-    "prices": [
-      {"id": 33, "name": "VOO", "price": 610.0, "market_value": 1220.0, "status": "updated", "message": null},
-      {"id": 1, "name": "NVIDIA", "price": 150.0, "market_value": null, "status": "skipped",
-       "message": "수량(quantity)이 없어 가격으로 재평가할 수 없습니다. upsert_holdings로 quantity를 설정하거나 market_value를 직접 수정하세요"}
-    ]
-  },
-  "total_value_krw": 77111080.0
-}
-```
+모니터링·목표 종목을 삭제합니다. **연결된 보유 주식이 0일 때만 성공**하며, 보유 잔고가 남아 있는 종목은 삭제할 수 없습니다.
+없는 id가 하나라도 있으면 전체가 취소됩니다. 응답: `deleted[]` — `"TSMC (id=33)"` 형식. 섹터 변경 이력은 남습니다.
 
 ### upsert_asset_classes
 
@@ -622,20 +540,19 @@ Level 2 주 섹터의 목표(주식 위험자산 내부 %)·점검 상한·설�
 | 필드 | 타입 | 제약 |
 |---|---|---|
 | `sector_groups` | string[] | 그룹 이름 |
-| `sectors` | string[] | **종목이 배정된 섹터는 삭제 불가** (먼저 [upsert_holdings](#upsert_holdings)로 옮겨야 함). 그룹 구성에서도 빠짐 |
-| `asset_classes` | string[] | 종목이 있는 자산군과 `equity`는 삭제 불가 |
+| `sectors` | string[] | **종목(`stocks`)이 배정된 섹터는 삭제 불가** (먼저 [upsert_stocks](#upsert_stocks)로 옮겨야 함). 그룹 구성에서도 빠짐 |
+| `asset_classes` | string[] | 종목(`stocks`)이 있는 자산군과 `equity`는 삭제 불가 |
 
 그룹 → 섹터 → 자산군 순서로 처리하고, 하나라도 실패하면 전체가 취소됩니다.
 응답: `deleted[]`(`"섹터: Mobility"` 형식), `warnings[]`(삭제 후 목표 합계 경고).
 
 ### update_settings
 
-보낸 필드만 바꿉니다.
+보낸 필드만 바꿉니다. **평가 기준일(`valuation_date`)은 사실 데이터이므로 MCP `update_settings`에서 수정할 수 없습니다** (`/api/market-data` 또는 `import_holdings_xlsx` 사용).
 
 | 필드 | 타입 | 설명 |
 |---|---|---|
 | `title` | string | 포트폴리오 제목 |
-| `valuation_date` | string \| null | 평가 기준일 `YYYY-MM-DD` |
 | `strategy_revised_at` | string \| null | 자산배분 전략 개정일 `YYYY-MM-DD` |
 | `single_holding_max_weight` | number | 단일 종목 가족 전체 비중 상한(%, 기본 30) |
 | `holding_buy_stop_pp` | number | 종목 목표 대비 이만큼 넘으면 신규 매수 중단 검토(%p, 기본 3) |
@@ -648,21 +565,24 @@ Level 2 주 섹터의 목표(주식 위험자산 내부 %)·점검 상한·설�
 
 ### import_holdings_xlsx
 
-증권사에서 내보낸 보유주식 내역 엑셀 파일(`.xlsx`) 경로를 읽어 지정된 계좌(또는 파일 내 인식된 계좌)의 보유종목을 일괄 가져옵니다.
-서식을 자동 감지(KB증권, 메리츠증권, 미래에셋증권, 삼성증권, 신한투자증권 및 일반 서식)하며, **동일 계좌번호 내의 기존 보유종목은 모두 덮어쓰고 파일에 없는 종목은 삭제**합니다.
+증권사에서 내려받은 보유주식 내역 엑셀 파일(`.xlsx`) 경로를 읽어 **이미 등록된 계좌**의 보유 잔고를 동기화합니다.
+서식을 자동 감지(KB증권, 메리츠증권, 미래에셋증권, 삼성증권, 신한투자증권 및 일반 서식)하며, **동일 계좌번호 내의 기존 보유 행은 모두 덮어쓰고 파일에 없는 보유 행은 삭제**합니다.
 
 | 필드 | 타입 | 설명 |
 |---|---|---|
 | `file_path` | string | **필수**. 가져올 `.xlsx` 파일 경로 (서버 로컬 경로) |
-| `account_number` | string \| null | 계좌번호 (파일 내에 계좌번호가 없거나 강제 지정할 때) |
+| `account_number` | string \| null | 파일 내에 계좌번호가 없을 때(미래에셋·신한 등) 지정할 등록 계좌번호 ([list_accounts](#list_accounts) 참고) |
 | `company` | string \| null | 증권사명 (파일 내 증권사명이 없거나 강제 지정할 때) |
+| `dry_run` | boolean | `true`이면 DB를 커밋하지 않고 신규·갱신·삭제 예정 요약만 반환 (기본 `false`) |
+| `valuation_date` | string | 평가 기준일 `YYYY-MM-DD` (생략하면 오늘 날짜로 갱신) |
 
 규칙:
-- **계좌 동기화**: 계좌번호가 일치하는 계좌의 기존 종목 중 파일에 있는 종목은 수량·평가액·단가·손익·수익률 등을 갱신하고, 파일에 없는 종목은 전량 매도로 간주하여 DB에서 삭제합니다.
-- **메타데이터 보존 및 추론**: 기존에 등록된 종목의 `target_weight`, `note`, `exposures` 등 사용자가 수동 설정한 정보는 유지되며, 신규 종목은 기존 DB 동일 종목 및 도메인 규칙을 바탕으로 티커·섹터·자산군·전략 태그가 자동 추론됩니다.
-- **환율 및 통화 자동 처리**: 해외주식(USD, JPY 등)의 통화 및 환산, 소수점 수량, 예수금/CMA/금현물 계좌를 자동 분류합니다.
+- **계좌 생성 차단**: MCP에서는 새 계좌를 자동 생성하지 않습니다(`allow_new_account = false`). 등록되지 않은 계좌가 나오면 오류를 돌려주며, 신규 계좌 등록은 REST API(`POST /api/accounts`)나 웹/CLI로 먼저 진행해야 합니다.
+- **계좌 동기화와 종목 보존**: 파일에 없는 기존 보유 행(`holdings`)은 전량 매도로 간주해 삭제하지만, 소속 종목(`stocks`)의 분류·목표 비중·태그·메모는 유지되어 미보유 모니터링 상태로 남습니다.
+- **모니터링 종목 자동 연결**: 미리 `upsert_stocks`로 등록해 둔 관심 종목을 실제 매수해 임포트하면 `symbol`(또는 이름)로 자동 연결됩니다. 새 종목은 기존 DB 및 도메인 규칙으로 자동 추론되어 `stocks`에도 등록됩니다.
+- **미리보기 권장**: 파일 누락으로 기존 잔고가 대량 삭제되는 사고를 막기 위해 `dry_run: true`로 먼저 확인한 뒤 반영하는 것을 권장합니다.
 
-응답: `summaries[]` — 각 계좌별 `company`, `account_number`, `total`, `inserted`, `updated`, `deleted` 통계.
+응답: `dry_run`, `valuation_date`, `broker_format`, `accounts[]`(`company`, `account_number`, `account_type`, `total`, `inserted`, `updated`, `deleted`, `created_stocks`, `holdings[]`), `warnings[]`.
 
 ## 7. 자주 쓰는 작업 흐름
 
@@ -670,32 +590,19 @@ Level 2 주 섹터의 목표(주식 위험자산 내부 %)·점검 상한·설�
 
 | 요청 예 | 도구 호출 |
 |---|---|
-| "11월 20일 종가로 재평가해줘. USD/KRW 1,380, NVDA 152달러" | `update_market_data` → `get_portfolio_summary` |
-| "Broad Market에 VOO 3주를 600달러로 추가했어" | `upsert_holdings` (새 종목) |
-| "미래에셋 ISA 계좌(123-45-678901) 등록해줘" | `upsert_accounts` |
-| "ISA 계좌에 VOO 3주 샀어" | `list_accounts` → `upsert_holdings` (새 종목, `account_id`) |
+| "TSMC를 AI Infrastructure에 목표 비중 4%로 관심 종목에 추가해줘" | `upsert_stocks` (새 미보유 모니터링 종목) |
+| "관심 종목 중 아직 안 산 것들 부족액 보여줘" | `list_stocks` (`held: false`) |
+| "전량 매도해서 보유가 0인 종목 정리해줘" | `list_stocks` (`held: false`) → `delete_stocks` |
+| "방금 내려받은 KB증권 엑셀 반영해줘" | `list_accounts` → `import_holdings_xlsx` (`dry_run: true`) → `import_holdings_xlsx` (`dry_run: false`) |
 | "연금저축 계좌에 뭐 있어?" | `list_holdings` (`account_type: "연금저축"`) |
-| "NVDA 10주 더 샀어" | `list_holdings`(query) → `upsert_holdings`(id, quantity 증가) |
-| "현대차 전량 매도했어" | `list_holdings` → `delete_holdings` |
-| "자동차·모빌리티 섹터를 3%로 만들고 Etc를 1%로 줄여줘" | `upsert_sectors` → (현대차 이동 시) `upsert_holdings` + `sector_change_reason` |
-| "지금 신규 자금은 어느 섹터부터 검토해야 해?" | `get_strategy`(원칙 확인) + `get_portfolio_summary`(gap_value, alerts) |
+| "자동차·모빌리티 섹터를 3%로 만들고 Etc를 1%로 줄여줘" | `upsert_sectors` → (현대차 이동 시) `upsert_stocks` + `sector_change_reason` |
+| "지금 신규 자금은 어느 섹터/종목부터 검토해야 해?" | `get_strategy`(원칙 확인) + `get_portfolio_summary`(gap_value, alerts) + `list_stocks` (`has_target: true`) |
 
-**정기 재평가 (월말 등)**
+**사실(원장) 데이터 갱신 (REST API)**
 
-1. `update_market_data`로 `valuation_date`, `fx_rates`, `prices`를 한 번에 보냅니다.
-2. 응답의 `skipped` 종목(수량 없음)은 `upsert_holdings`로 `market_value`를 직접 갱신하거나 수량을 등록합니다.
-3. `get_portfolio_summary`로 상태와 경고를 확인합니다.
-
-**seed 데이터 정리**
-
-예제 데이터는 수량, 소유자, 계좌 구분이 없습니다([README](../README.md#예제-데이터seed에-관한-주의)).
-
-- 수량 등록: `{"holdings": [{"id": 1, "quantity": 150, "price": 136.5}]}` — 이후부터 가격만으로 재평가됩니다.
-- 소유자 분리: 기존 종목은 본인 몫으로 고치고(`id`, `owner: "본인"`, 수량·가격) 배우자 몫은 새 종목으로 추가합니다.
-  같은 `symbol`을 쓰면 `update_market_data`가 두 종목 가격을 함께 갱신합니다.
-- 합쳐 둔 종목(`Clearway Energy + FirstEnergy` 등) 분리: 하나는 이름·평가액을 고치고 하나는 새로 추가합니다.
-- 계좌 분리: `upsert_accounts`로 계좌를 등록한 뒤, 기존 종목은 한 계좌 몫으로 고치고(`id`, `account_id`, 수량·가격)
-  나머지 계좌 몫은 같은 `symbol`로 새로 추가합니다. 종목 한도 경고와 상위 종목은 자동으로 합산됩니다.
+- 계좌 추가·수정·삭제: `POST /api/accounts`, `DELETE /api/accounts` (또는 `DELETE /api/accounts/<id>`)
+- 시세·환율·평가 기준일 갱신: `POST /api/market-data`
+- 보유 잔고 직접 추가·수정·삭제: `POST /api/holdings`, `DELETE /api/holdings` (또는 `DELETE /api/holdings/<id>`)
 
 ## 8. 구현 메모
 

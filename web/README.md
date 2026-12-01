@@ -3,7 +3,7 @@
 포트폴리오의 현재 상태를 보여 주고 자산배분 설정을 편집하는 React 대시보드입니다.
 
 - 조회 데이터는 서버의 GraphQL API(`/api/graphql`)에서 **쿼리 한 번**으로 받습니다 — [docs/graphql.md](../docs/graphql.md)
-- 설정 화면(`#settings`, **자산배분** 탭)에서 대분류(자산군)·위험자산 섹터·종목별 배분을 직접 편집할 수 있습니다(`/api/allocation/*`). 그 외 변경은 MCP 도구로 합니다 — [docs/mcp.md](../docs/mcp.md)
+- 설정 화면(`#settings`, **자산배분** 탭)에서 대분류(자산군)·위험자산 섹터·종목(모니터링·목표·배분)을 직접 편집할 수 있습니다(`/api/allocation/*`, `/api/stocks`). 전략 설정과 엑셀 자동 동기화는 MCP 도구로도 가능합니다 — [docs/mcp.md](../docs/mcp.md)
 - 빌드 결과(`dist/`)는 Rocket 서버가 `/`에서 제공합니다 — [server/README.md](../server/README.md)
 
 - [1. 기술 스택](#1-기술-스택)
@@ -109,6 +109,7 @@ web/
 | 자산군 배분 | `AssetClassCard` | `assetClasses` | 현재/목표 **분할 막대** 2줄 + 표(항상 표시) |
 | 점검 알림 | `AlertsCard` | `alerts` | 레벨 배지 + 메시지 목록 |
 | 주 섹터 배분 | `SectorCard` | `sectors`, `unclassifiedEquityValue` | **목표 미터 목록**(현재 막대, 목표 눈금, 상한 눈금) ↔ 표 전환 |
+| 모니터링 · 목표 종목 | `MonitoredStocksCard` | `stocks` (미보유 또는 목표 설정 종목) | 보유 상태, 현재 vs 목표 비중·금액, 목표까지 차액 표 (해당 종목이 있을 때 표시) |
 | 상위 10개 종목 | `TopHoldingsCard` | `topHoldings`, `singleHoldingMaxWeight` | **순위 막대** + 단일 종목 한도 선. 여러 계좌의 같은 종목은 서버가 합산 |
 | 섹터 그룹 합산 점검 | `GroupsCard` | `sectorGroups`, `owners`, `accounts`, `unassignedAccountValue` | 목표 미터 목록 + 소유자별 표 + 계좌별 표(계좌가 있을 때) |
 | 보조 노출 · 전략 태그 | `ExposuresCard` | `exposures`, `strategyTags` | 순위 막대 ↔ 표 전환 |

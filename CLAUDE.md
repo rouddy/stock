@@ -4,9 +4,9 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## 프로젝트 개요
 
-가족 포트폴리오의 보유 종목·평가액·목표 비중을 SQLite에 저장하고 비중·상태·경고를 계산하는 시스템입니다. **매매·주문 기능은 없습니다.**
-Rust 실행 파일 하나(`server/`)가 React 대시보드 정적 파일(`/`), 읽기 전용 GraphQL(`/api/graphql`), MCP 서버(HTTP `/mcp`, stdio `mcp` 명령)를 함께 제공합니다.
-도메인 규칙(자산군 → 주 섹터 → 종목 3단계, 상태값, 경고 규칙)은 루트 `README.md`에, seed 데이터의 출처는 `example/portfolio_allocation_strategy.md`에 있습니다.
+가족 포트폴리오의 종목(모니터링·분류·목표)과 계좌별 보유 잔고·평가액을 SQLite에 저장하고 비중·상태·경고를 계산하는 시스템입니다. **매매·주문 기능은 없습니다.**
+Rust 실행 파일 하나(`server/`)가 React 대시보드 정적 파일(`/`), 읽기 전용 GraphQL(`/api/graphql`), REST 쓰기 API(`/api/*`), MCP 서버(HTTP `/mcp`, stdio `mcp` 명령)를 함께 제공합니다.
+도메인 규칙(자산군 → 주 섹터 → 종목 3단계, `stocks` vs `holdings`, 상태값, 경고 규칙)은 루트 `README.md`에, seed 데이터의 출처는 `example/portfolio_allocation_strategy.md`에 있습니다.
 
 코드 주석, 문서, UI 문구는 모두 **한국어**로 씁니다.
 
@@ -50,7 +50,11 @@ web.rs (Rocket 라우트, AppConfig, McpAccess 가드)
 ```
 
 - **요청마다 전체를 다시 읽습니다.** `model::load_portfolio`가 테이블 전체를 읽고 `summary::compute`가 메모리에서 환산·집계·경고를 계산합니다. 캐시가 없으므로 다른 프로세스(stdio MCP)가 쓴 내용도 다음 요청에 바로 보입니다.
-- **쓰기는 MCP로만** 열려 있습니다. GraphQL은 `EmptyMutation`이며, 쓰기를 열려면 `/api/graphql`에도 인증이 필요하고 검증은 `ops.rs` 함수를 재사용해야 합니다.
+- **쓰기 역할 분리**:
+  - **사실(원장) 데이터**(계좌 CRUD, 시세·환율·평가 기준일, 보유 잔고 원장 CRUD)은 **REST API(`/api/accounts`, `/api/market-data`, `/api/holdings`) 전용**이며 MCP에 노출하지 않습니다.
+  - **MCP**는 조회(6개), 모니터링·목표 종목(`upsert_stocks`, `delete_stocks`), 전략·설정(`upsert_*`, `delete_strategy_items`, `update_settings` — `valuation_date` 제외), 증권사 엑셀 동기화(`import_holdings_xlsx` — 기존 등록 계좌만 허용, `dry_run` 지원)만 제공합니다.
+  - 웹 설정 화면은 `/api/allocation/*` 및 `/api/stocks`를 사용합니다. GraphQL은 `EmptyMutation`으로 읽기 전용을 유지합니다.
+- **종목(`stocks`)과 보유 잔고(`holdings`) 분리**: `stocks`는 1종목 1행(모니터링·분류·목표·태그·메모, 미보유 종목 포함), `holdings`는 계좌별 보유 잔고 팩트(`stock_id NOT NULL REFERENCES stocks(id) ON DELETE RESTRICT`). `delete_stocks`는 보유 주식이 0일 때만 성공합니다.
 - **응답 타입은 MCP와 GraphQL이 공유합니다.** `summary.rs`·`model.rs`의 구조체는 serde(MCP, snake_case)와 `SimpleObject`(GraphQL, camelCase)를 함께 derive하므로 필드 하나를 추가하면 양쪽에 나타납니다. Rust 문서 주석(`///`)이 GraphQL description이 됩니다.
 - **SeaORM 엔티티에 Relation이 없습니다.** 조인은 `model.rs`/`summary.rs`에서 Rust로 합니다. 스키마의 원본은 `migrations/*.sql`이고 `entity/*`는 그것을 옮겨 적은 것입니다.
 

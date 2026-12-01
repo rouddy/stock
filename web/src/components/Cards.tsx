@@ -1,5 +1,5 @@
 import { useState, type ReactNode } from 'react'
-import type { SectorChange, Summary } from '../api'
+import type { SectorChange, StockView, Summary } from '../api'
 import { fmtKrw, fmtKrwSigned, fmtNum, fmtPct, fmtPp } from '../format'
 import { MeterLegend, RankedBars, SegmentLegend, SegmentedBar, TargetMeterList, type MeterRow } from './Charts'
 import { LevelBadge, StatusBadge } from './StatusBadge'
@@ -46,7 +46,8 @@ export function KpiRow({ s }: { s: Summary }) {
         <span className="kpi-label">가족 전체 평가액</span>
         <span className="hero-value">{fmtKrw(s.totalValue)}</span>
         <span className="kpi-note">
-          {s.holdingCount}개 보유 · 소유자 {s.owners.length}명
+          {s.holdingCount}개 보유 · {s.stockCount}개 종목
+          {s.unheldStockCount > 0 ? ` (미보유 ${s.unheldStockCount})` : ''} · 소유자 {s.owners.length}명
         </span>
       </div>
       {equity && (
@@ -545,7 +546,7 @@ export function SectorChangesCard({ changes }: { changes: SectorChange[] }) {
               {changes.map((c) => (
                 <tr key={c.id}>
                   <td className="nowrap">{c.changedAt}</td>
-                  <td>{c.holdingName}</td>
+                  <td>{c.stockName}</td>
                   <td>
                     {c.fromSector ?? '미분류'} → {c.toSector ?? '미분류'}
                   </td>
@@ -556,6 +557,76 @@ export function SectorChangesCard({ changes }: { changes: SectorChange[] }) {
           </table>
         </div>
       )}
+    </Card>
+  )
+}
+
+/* ───────────── 모니터링 · 목표 종목 ───────────── */
+
+export function MonitoredStocksCard({ stocks }: { stocks: StockView[] }) {
+  const tracked = stocks.filter((st) => !st.held || st.targetWeight != null)
+  if (tracked.length === 0) return null
+  const unheldCount = tracked.filter((st) => !st.held).length
+  const targetCount = tracked.filter((st) => st.targetWeight != null).length
+
+  return (
+    <Card
+      title="모니터링 · 목표 종목"
+      sub={`미보유 관심 종목 ${unheldCount}개 · 목표 비중 설정 ${targetCount}개 — 목표까지 = 목표 금액 − 현재 평가액 (+는 부족)`}
+    >
+      <div className="table-wrap">
+        <table className="data">
+          <thead>
+            <tr>
+              <th>종목</th>
+              <th>보유 상태</th>
+              <th>분류</th>
+              <th className="num">현재 평가액</th>
+              <th className="num">현재 비중</th>
+              <th className="num">목표 비중</th>
+              <th className="num">목표 금액</th>
+              <th className="num">목표까지</th>
+              <th>상태</th>
+            </tr>
+          </thead>
+          <tbody>
+            {tracked.map((st) => (
+              <tr key={st.id}>
+                <td className="name-cell">
+                  <span className="name">{st.name}</span>
+                  <small>
+                    {st.symbol ?? '티커 없음'} · stock #{st.id}
+                  </small>
+                  {st.note && (
+                    <small className="note" title={st.note}>
+                      {st.note}
+                    </small>
+                  )}
+                </td>
+                <td className="nowrap">
+                  {st.held ? (
+                    <span className="chip">보유 {st.holdingCount}건</span>
+                  ) : (
+                    <span className="chip strategy">미보유 모니터링</span>
+                  )}
+                </td>
+                <td className="nowrap">
+                  {st.assetClassName}
+                  {st.sector && <span className="muted"> · {st.sector}</span>}
+                </td>
+                <td className="num">{fmtKrw(st.valueKrw)}</td>
+                <td className="num">{fmtPct(st.weight)}</td>
+                <td className="num">{st.targetWeight != null ? fmtPct(st.targetWeight) : '—'}</td>
+                <td className="num">{st.targetValue != null ? fmtKrw(st.targetValue) : '—'}</td>
+                <td className="num strong">{st.gapValue != null ? fmtKrwSigned(st.gapValue) : '—'}</td>
+                <td>
+                  <StatusBadge status={st.status} />
+                </td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
     </Card>
   )
 }

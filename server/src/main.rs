@@ -171,13 +171,14 @@ async fn run(cli: Cli) -> Result<()> {
 
             for file in files_to_import {
                 println!("==> 엑셀 가져오는 중: {}", file.display());
-                let res = xlsx_import::import_file(
-                    &db,
-                    &file,
-                    cli.account.as_deref(),
-                    cli.company.as_deref(),
-                )
-                .await?;
+                let opts = xlsx_import::ImportOptions {
+                    account_number: cli.account.as_deref(),
+                    company: cli.company.as_deref(),
+                    dry_run: false,
+                    allow_new_account: true,
+                    valuation_date: None,
+                };
+                let res = xlsx_import::import_file(&db, &file, &opts).await?;
 
                 println!("  [서식: {}]", res.broker_format);
                 for acc in res.accounts {

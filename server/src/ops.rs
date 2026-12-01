@@ -1,4 +1,4 @@
-//! 데이터 변경 작업 (SeaORM). MCP 도구와 시드가 같은 함수를 사용한다.
+//! 데이터 변경 작업 (SeaORM). MCP 도구·REST API·시드가 같은 함수를 사용한다.
 //!
 //! 모든 쓰기 작업은 하나의 트랜잭션으로 실행되어, 중간에 오류가 나면 전체가 롤백된다
 //! (커밋 전에 DatabaseTransaction이 drop되면 롤백).
@@ -14,11 +14,15 @@ use sea_orm::{
 };
 use serde::{Deserialize, Deserializer, Serialize};
 
-use crate::entity::{account, asset_class, fx_rate, holding, sector, sector_change, sector_group, sector_group_member, settings};
-use crate::model::{self, Account, AccountType, AssetClass, EQUITY, FxRate, Holding, Sector, SectorGroup, Settings};
+use crate::entity::{
+    account, asset_class, fx_rate, holding, sector, sector_change, sector_group, sector_group_member, settings, stock,
+};
+use crate::model::{
+    self, Account, AccountType, AssetClass, EQUITY, FxRate, Holding, Sector, SectorGroup, Settings, Stock,
+};
 
 /// 필드 없음 → None, null → Some(None), 값 → Some(Some(v))
-fn nullable<'de, T, D>(d: D) -> std::result::Result<Option<Option<T>>, D::Error>
+pub fn nullable<'de, T, D>(d: D) -> std::result::Result<Option<Option<T>>, D::Error>
 where
     T: Deserialize<'de>,
     D: Deserializer<'de>,
@@ -100,36 +104,406 @@ async fn require_sector<C: ConnectionTrait>(db: &C, name: &str) -> Result<Sector
     })
 }
 
-async fn holding_names_where<C: ConnectionTrait>(db: &C, filter: sea_orm::Condition) -> Result<Vec<String>> {
-    Ok(holding::Entity::find().filter(filter).all(db).await?.into_iter().map(|h| h.name).collect())
+async fn stock_names_where<C: ConnectionTrait>(db: &C, filter: sea_orm::Condition) -> Result<Vec<String>> {
+    Ok(stock::Entity::find().filter(filter).all(db).await?.into_iter().map(|s| s.name).collect())
 }
 
-// ───────────────────────── 종목 ─────────────────────────
+#[derive(Debug, Serialize)]
+pub struct WriteResult {
+    pub ids: Vec<i64>,
+    pub warnings: Vec<String>,
+}
+
+// ───────────────────────── 종목 (stocks: 모니터링 · 분류 · 목표) ─────────────────────────
 
 #[derive(Debug, Default, Deserialize)]
-pub struct HoldingInput {
+pub struct StockInput {
     pub id: Option<i64>,
     pub name: Option<String>,
     #[serde(default, deserialize_with = "nullable")]
     pub symbol: Option<Option<String>>,
-    pub owner: Option<String>,
-    #[serde(default, deserialize_with = "nullable")]
-    pub account_id: Option<Option<i64>>,
     pub asset_class: Option<String>,
     #[serde(default, deserialize_with = "nullable")]
     pub sector: Option<Option<String>>,
-    pub currency: Option<String>,
-    #[serde(default, deserialize_with = "nullable")]
-    pub quantity: Option<Option<f64>>,
-    #[serde(default, deserialize_with = "nullable")]
-    pub price: Option<Option<f64>>,
-    pub market_value: Option<f64>,
     #[serde(default, deserialize_with = "nullable")]
     pub target_weight: Option<Option<f64>>,
     pub exposures: Option<Vec<String>>,
     pub strategy_tags: Option<Vec<String>>,
     #[serde(default, deserialize_with = "nullable")]
     pub note: Option<Option<String>>,
+    pub sector_change_reason: Option<String>,
+}
+
+pub async fn upsert_stocks(db: &DatabaseConnection, items: Vec<StockInput>) -> Result<WriteResult> {
+    if items.is_empty() {
+        bail!("stocks 배열이 비어 있습니다");
+    }
+    let txn = db.begin().await?;
+    let mut ids = Vec::new();
+    let mut warnings = Vec::new();
+    for (idx, item) in items.into_iter().enumerate() {
+        let label = item
+            .name
+            .clone()
+            .or_else(|| item.symbol.as_ref().and_then(|s| s.clone()))
+            .or_else(|| item.id.map(|id| format!("id={id}")))
+            .unwrap_or_default();
+        let id = upsert_stock_in_txn(&txn, item, &mut warnings)
+            .await
+            .with_context(|| format!("stocks[{idx}] ({label}) 처리 실패"))?;
+        ids.push(id);
+    }
+    txn.commit().await?;
+    Ok(WriteResult { ids, warnings })
+}
+
+async fn upsert_stock_in_txn<C: ConnectionTrait>(db: &C, input: StockInput, warnings: &mut Vec<String>) -> Result<i64> {
+    let all_stocks = model::load_stocks(db).await?;
+    let req_symbol = input
+        .symbol
+        .as_ref()
+        .map(|opt| opt_text(opt.clone()).map(|s| s.to_ascii_uppercase()));
+    let req_name = input.name.as_deref().map(str::trim).filter(|s| !s.is_empty());
+
+    let existing = match input.id {
+        Some(id) => Some(
+            all_stocks
+                .iter()
+                .find(|s| s.id == id)
+                .cloned()
+                .ok_or_else(|| anyhow!("id={id} 종목이 없습니다"))?,
+        ),
+        None => {
+            if let Some(Some(sym)) = &req_symbol {
+                all_stocks
+                    .iter()
+                    .find(|s| s.symbol.as_deref().is_some_and(|x| x.eq_ignore_ascii_case(sym)))
+                    .or_else(|| {
+                        req_name.and_then(|n| {
+                            all_stocks
+                                .iter()
+                                .find(|s| s.symbol.is_none() && s.name.eq_ignore_ascii_case(n))
+                        })
+                    })
+                    .cloned()
+            } else if let Some(n) = req_name {
+                // symbol을 지정하지 않은 경우 이름 일치로 기존 종목을 찾는다 (symbol 없는 행 우선)
+                let no_sym = all_stocks.iter().find(|s| s.symbol.is_none() && s.name.eq_ignore_ascii_case(n));
+                if let Some(found) = no_sym {
+                    Some(found.clone())
+                } else {
+                    let by_name: Vec<&Stock> = all_stocks.iter().filter(|s| s.name.eq_ignore_ascii_case(n)).collect();
+                    (by_name.len() == 1).then(|| by_name[0].clone())
+                }
+            } else {
+                None
+            }
+        }
+    };
+
+    let mut s = existing.clone().unwrap_or(Stock {
+        id: 0,
+        name: String::new(),
+        symbol: None,
+        asset_class: String::new(),
+        sector_id: None,
+        target_weight: None,
+        exposures: Vec::new(),
+        strategy_tags: Vec::new(),
+        note: None,
+        updated_at: String::new(),
+    });
+
+    if let Some(name) = &input.name {
+        s.name = non_empty("name", name)?;
+    }
+    if s.name.is_empty() {
+        bail!("새 종목에는 name이 필요합니다");
+    }
+    if let Some(sym) = req_symbol {
+        s.symbol = sym;
+    }
+
+    // 중복 검사 (다른 종목과 티커 또는 무티커 이름 충돌 방지)
+    let self_id = existing.as_ref().map(|x| x.id);
+    if let Some(sym) = &s.symbol {
+        if let Some(dup) = all_stocks
+            .iter()
+            .find(|o| Some(o.id) != self_id && o.symbol.as_deref().is_some_and(|x| x.eq_ignore_ascii_case(sym)))
+        {
+            bail!("티커 '{}' 종목이 이미 있습니다: {} (id={})", sym, dup.name, dup.id);
+        }
+    } else if let Some(dup) = all_stocks
+        .iter()
+        .find(|o| Some(o.id) != self_id && o.symbol.is_none() && o.name.eq_ignore_ascii_case(&s.name))
+    {
+        bail!("종목 '{}'이(가) 이미 있습니다 (id={})", dup.name, dup.id);
+    }
+
+    // 자산군
+    if let Some(ac) = &input.asset_class {
+        s.asset_class = ac.trim().to_ascii_lowercase();
+    }
+    if s.asset_class.is_empty() {
+        bail!("새 종목에는 asset_class가 필요합니다 (예: equity, bond, gold, cash)");
+    }
+    let classes = model::load_asset_classes(db).await?;
+    if !classes.iter().any(|a| a.code == s.asset_class) {
+        bail!(
+            "존재하지 않는 asset_class '{}'. 사용 가능: {}",
+            s.asset_class,
+            classes.iter().map(|a| a.code.as_str()).collect::<Vec<_>>().join(", ")
+        );
+    }
+
+    // 주 섹터 (equity만)
+    match input.sector {
+        Some(Some(name)) if !name.trim().is_empty() => {
+            if s.asset_class != EQUITY {
+                bail!("주 섹터는 asset_class가 equity인 종목에만 지정할 수 있습니다");
+            }
+            s.sector_id = Some(require_sector(db, &name).await?.id);
+        }
+        Some(_) => s.sector_id = None,
+        None => {}
+    }
+    if s.asset_class != EQUITY {
+        s.sector_id = None;
+    } else if s.sector_id.is_none() {
+        warnings.push(format!("{}: 주 섹터가 지정되지 않아 '미분류'로 집계됩니다", s.name));
+    }
+
+    if let Some(t) = input.target_weight {
+        s.target_weight = t.map(|v| check_weight("target_weight", v)).transpose()?;
+    }
+    if let Some(tags) = input.exposures {
+        s.exposures = normalize_tags(tags);
+    }
+    if let Some(tags) = input.strategy_tags {
+        s.strategy_tags = normalize_tags(tags);
+    }
+    if let Some(note) = input.note {
+        s.note = opt_text(note);
+    }
+
+    let ts = now();
+    let mut active = stock::ActiveModel {
+        id: NotSet,
+        name: Set(s.name.clone()),
+        symbol: Set(s.symbol.clone()),
+        asset_class: Set(s.asset_class.clone()),
+        sector_id: Set(s.sector_id),
+        target_weight: Set(s.target_weight),
+        exposures: Set(serde_json::to_string(&s.exposures)?),
+        strategy_tags: Set(serde_json::to_string(&s.strategy_tags)?),
+        note: Set(s.note.clone()),
+        created_at: NotSet,
+        updated_at: Set(ts.clone()),
+    };
+
+    match existing {
+        None => {
+            active.created_at = Set(ts);
+            Ok(active.insert(db).await?.id)
+        }
+        Some(old) => {
+            // 주 섹터 변경은 사유와 함께 이력에 남긴다 (전략 문서 3.4)
+            if old.sector_id != s.sector_id {
+                let reason = opt_text(input.sector_change_reason).ok_or_else(|| {
+                    anyhow!("기존 종목의 주 섹터를 바꾸려면 sector_change_reason(변경 사유)이 필요합니다")
+                })?;
+                let sectors = model::load_sectors(db).await?;
+                let name_of = |id: Option<i64>| id.and_then(|id| sectors.iter().find(|x| x.id == id)).map(|x| x.name.clone());
+                sector_change::ActiveModel {
+                    id: NotSet,
+                    stock_id: Set(old.id),
+                    stock_name: Set(s.name.clone()),
+                    from_sector: Set(name_of(old.sector_id)),
+                    to_sector: Set(name_of(s.sector_id)),
+                    reason: Set(reason),
+                    changed_at: Set(ts),
+                }
+                .insert(db)
+                .await?;
+            }
+            active.id = Set(old.id);
+            active.update(db).await?;
+            Ok(old.id)
+        }
+    }
+}
+
+/// 종목을 삭제한다. 연결된 보유 잔고가 0일 때만 성공한다(보유 주식이 남아 있으면 거부).
+pub async fn delete_stocks(db: &DatabaseConnection, ids: &[i64]) -> Result<Vec<String>> {
+    if ids.is_empty() {
+        bail!("ids 배열이 비어 있습니다");
+    }
+    let txn = db.begin().await?;
+    let mut deleted = Vec::new();
+    for &id in ids {
+        let s = model::load_stock(&txn, id).await?.ok_or_else(|| anyhow!("id={id} 종목이 없습니다"))?;
+        let rows = holding::Entity::find().filter(holding::Column::StockId.eq(id)).all(&txn).await?;
+        let nonzero: Vec<&holding::Model> = rows
+            .iter()
+            .filter(|h| h.market_value.abs() > 1e-9 || h.quantity.is_some_and(|q| q.abs() > 1e-9))
+            .collect();
+        if !nonzero.is_empty() {
+            bail!(
+                "종목 '{}' (id={id})에 보유 잔고 {}건이 남아 있어 삭제할 수 없습니다. 보유 주식이 0일 때만 삭제할 수 있습니다",
+                s.name,
+                nonzero.len()
+            );
+        }
+        // 수량·평가액이 모두 0인 잔여 행이 있으면 함께 정리한 뒤 종목 삭제 (FK ON DELETE RESTRICT 충족)
+        if !rows.is_empty() {
+            holding::Entity::delete_many().filter(holding::Column::StockId.eq(id)).exec(&txn).await?;
+        }
+        stock::Entity::delete_by_id(id).exec(&txn).await?;
+        deleted.push(format!("{} (id={id})", s.name));
+    }
+    txn.commit().await?;
+    Ok(deleted)
+}
+
+#[derive(Debug, Deserialize)]
+pub struct StockAllocationInput {
+    pub id: i64,
+    pub asset_class: String,
+    /// equity 자산군일 때 주 섹터 이름 (None/빈 문자열이면 미분류)
+    #[serde(default)]
+    pub sector: Option<String>,
+    /// 종목 목표 비중 (%). 생략하면 기존 값 유지, null이면 비움
+    #[serde(default, deserialize_with = "nullable")]
+    pub target_weight: Option<Option<f64>>,
+    /// 기존 종목의 주 섹터가 바뀔 때 기록할 사유
+    #[serde(default)]
+    pub sector_change_reason: Option<String>,
+}
+
+/// 종목의 자산군·주 섹터(·목표 비중) 배분만 일괄 변경한다.
+/// 보유 잔고(시세·수량·평가액)는 건드리지 않으며, 주 섹터 변경 시 사유 검증 및 변경 이력 기록 규칙을 지킨다.
+pub async fn update_stock_allocations(db: &DatabaseConnection, items: Vec<StockAllocationInput>) -> Result<WriteResult> {
+    if items.is_empty() {
+        bail!("stocks 배열이 비어 있습니다");
+    }
+    let txn = db.begin().await?;
+    let classes = model::load_asset_classes(&txn).await?;
+    let sectors = model::load_sectors(&txn).await?;
+    let name_of_sector = |id: Option<i64>| id.and_then(|id| sectors.iter().find(|s| s.id == id)).map(|s| s.name.clone());
+
+    let mut ids = Vec::new();
+    let mut warnings = Vec::new();
+    for (idx, item) in items.into_iter().enumerate() {
+        let old = model::load_stock(&txn, item.id)
+            .await?
+            .ok_or_else(|| anyhow!("stocks[{idx}]: id={} 종목이 없습니다", item.id))?;
+        let ac = item.asset_class.trim().to_ascii_lowercase();
+        if !classes.iter().any(|a| a.code == ac) {
+            bail!(
+                "stocks[{idx}] ({}): 존재하지 않는 asset_class '{ac}'. 사용 가능: {}",
+                old.name,
+                classes.iter().map(|a| a.code.as_str()).collect::<Vec<_>>().join(", ")
+            );
+        }
+
+        let sector_name = opt_text(item.sector);
+        let new_sector_id = if ac == EQUITY {
+            match sector_name {
+                Some(name) => {
+                    let sec = sectors
+                        .iter()
+                        .find(|s| s.name.eq_ignore_ascii_case(&name))
+                        .ok_or_else(|| {
+                            anyhow!(
+                                "stocks[{idx}] ({}): 존재하지 않는 섹터 '{name}'. 사용 가능한 섹터: {}",
+                                old.name,
+                                sectors.iter().map(|s| s.name.as_str()).collect::<Vec<_>>().join(", ")
+                            )
+                        })?;
+                    Some(sec.id)
+                }
+                None => {
+                    warnings.push(format!("{}: 주 섹터가 지정되지 않아 '미분류'로 집계됩니다", old.name));
+                    None
+                }
+            }
+        } else {
+            if sector_name.is_some() {
+                bail!("stocks[{idx}] ({}): 주 섹터는 asset_class가 equity인 종목에만 지정할 수 있습니다", old.name);
+            }
+            None
+        };
+
+        let new_target = match item.target_weight {
+            Some(t) => t.map(|v| check_weight("target_weight", v)).transpose()?,
+            None => old.target_weight,
+        };
+
+        let ts = now();
+        if old.sector_id != new_sector_id {
+            let reason = opt_text(item.sector_change_reason).ok_or_else(|| {
+                anyhow!("stocks[{idx}] ({}): 기존 종목의 주 섹터를 바꾸려면 sector_change_reason(변경 사유)이 필요합니다", old.name)
+            })?;
+            sector_change::ActiveModel {
+                id: NotSet,
+                stock_id: Set(old.id),
+                stock_name: Set(old.name.clone()),
+                from_sector: Set(name_of_sector(old.sector_id)),
+                to_sector: Set(name_of_sector(new_sector_id)),
+                reason: Set(reason),
+                changed_at: Set(ts.clone()),
+            }
+            .insert(&txn)
+            .await?;
+        }
+
+        if old.asset_class != ac || old.sector_id != new_sector_id || old.target_weight != new_target {
+            stock::ActiveModel {
+                id: Set(old.id),
+                asset_class: Set(ac),
+                sector_id: Set(new_sector_id),
+                target_weight: Set(new_target),
+                updated_at: Set(ts),
+                ..Default::default()
+            }
+            .update(&txn)
+            .await?;
+        }
+        ids.push(old.id);
+    }
+
+    txn.commit().await?;
+    Ok(WriteResult { ids, warnings })
+}
+
+// ───────────────────────── 보유 잔고 원장 (holdings: REST API · 시드 · XLSX 전용) ─────────────────────────
+
+#[derive(Debug, Default, Deserialize)]
+pub struct HoldingInput {
+    pub id: Option<i64>,
+    /// 연결할 종목 id (stocks.id). 생략하면 name/symbol로 기존 종목을 찾거나 새 종목을 자동 생성한다.
+    pub stock_id: Option<i64>,
+    pub name: Option<String>,
+    #[serde(default, deserialize_with = "nullable")]
+    pub symbol: Option<Option<String>>,
+    pub asset_class: Option<String>,
+    #[serde(default, deserialize_with = "nullable")]
+    pub sector: Option<Option<String>>,
+    #[serde(default, deserialize_with = "nullable")]
+    pub target_weight: Option<Option<f64>>,
+    pub exposures: Option<Vec<String>>,
+    pub strategy_tags: Option<Vec<String>>,
+    #[serde(default, deserialize_with = "nullable")]
+    pub note: Option<Option<String>>,
+    pub owner: Option<String>,
+    #[serde(default, deserialize_with = "nullable")]
+    pub account_id: Option<Option<i64>>,
+    pub currency: Option<String>,
+    #[serde(default, deserialize_with = "nullable")]
+    pub quantity: Option<Option<f64>>,
+    #[serde(default, deserialize_with = "nullable")]
+    pub price: Option<Option<f64>>,
+    pub market_value: Option<f64>,
     #[serde(default, deserialize_with = "nullable")]
     pub cost_basis: Option<Option<f64>>,
     #[serde(default, deserialize_with = "nullable")]
@@ -138,13 +512,6 @@ pub struct HoldingInput {
     pub unrealized_gain: Option<Option<f64>>,
     #[serde(default, deserialize_with = "nullable")]
     pub return_rate: Option<Option<f64>>,
-    pub sector_change_reason: Option<String>,
-}
-
-#[derive(Debug, Serialize)]
-pub struct WriteResult {
-    pub ids: Vec<i64>,
-    pub warnings: Vec<String>,
 }
 
 pub async fn upsert_holdings(db: &DatabaseConnection, items: Vec<HoldingInput>) -> Result<WriteResult> {
@@ -158,57 +525,106 @@ pub async fn upsert_holdings(db: &DatabaseConnection, items: Vec<HoldingInput>) 
         let label = item
             .name
             .clone()
+            .or_else(|| item.stock_id.map(|id| format!("stock_id={id}")))
             .or_else(|| item.id.map(|id| format!("id={id}")))
             .unwrap_or_default();
-        let id = upsert_one(&txn, item, &mut warnings)
+        let id = upsert_holding_in_txn(&txn, item, &mut warnings)
             .await
             .with_context(|| format!("holdings[{idx}] ({label}) 처리 실패"))?;
         ids.push(id);
     }
-    // 배치 전체를 반영한 뒤에 비교한다 (여러 계좌 행의 섹터를 한 번에 바꾸는 중간 상태로 경고하지 않도록)
-    warnings.extend(same_stock_warnings(&txn, &ids).await?);
+    warnings.extend(same_account_holding_warnings(&txn, &ids).await?);
     txn.commit().await?;
     Ok(WriteResult { ids, warnings })
 }
 
-async fn upsert_one<C: ConnectionTrait>(db: &C, input: HoldingInput, warnings: &mut Vec<String>) -> Result<i64> {
+async fn upsert_holding_in_txn<C: ConnectionTrait>(db: &C, input: HoldingInput, warnings: &mut Vec<String>) -> Result<i64> {
     let existing = match input.id {
-        Some(id) => Some(model::load_holding(db, id).await?.ok_or_else(|| anyhow!("id={id} 종목이 없습니다"))?),
+        Some(id) => Some(model::load_holding(db, id).await?.ok_or_else(|| anyhow!("id={id} 보유 내역이 없습니다"))?),
         None => None,
     };
     let is_new = existing.is_none();
+
+    let stock_id = match (input.stock_id, &existing) {
+        (Some(sid), _) => {
+            if model::load_stock(db, sid).await?.is_none() {
+                bail!("stock_id={sid} 종목이 없습니다");
+            }
+            sid
+        }
+        (None, Some(old)) => old.stock_id,
+        (None, None) => {
+            // 새 보유 내역에 stock_id가 없으면 name/symbol로 기존 stocks를 찾거나 자동 등록한다
+            let stocks = model::load_stocks(db).await?;
+            let req_sym = input
+                .symbol
+                .as_ref()
+                .and_then(|o| opt_text(o.clone()))
+                .map(|s| s.to_ascii_uppercase());
+            let req_name = input.name.as_deref().map(str::trim).filter(|s| !s.is_empty());
+
+            let matched = if let Some(sym) = &req_sym {
+                stocks
+                    .iter()
+                    .find(|s| s.symbol.as_deref().is_some_and(|x| x.eq_ignore_ascii_case(sym)))
+                    .map(|s| s.id)
+            } else if let Some(n) = req_name {
+                stocks
+                    .iter()
+                    .find(|s| s.symbol.is_none() && s.name.eq_ignore_ascii_case(n))
+                    .or_else(|| {
+                        let by_name: Vec<&Stock> = stocks.iter().filter(|s| s.name.eq_ignore_ascii_case(n)).collect();
+                        (by_name.len() == 1).then(|| by_name[0])
+                    })
+                    .map(|s| s.id)
+            } else {
+                None
+            };
+
+            match matched {
+                Some(sid) => sid,
+                None => {
+                    upsert_stock_in_txn(
+                        db,
+                        StockInput {
+                            id: None,
+                            name: input.name.clone(),
+                            symbol: input.symbol.clone(),
+                            asset_class: input.asset_class.clone(),
+                            sector: input.sector.clone(),
+                            target_weight: input.target_weight,
+                            exposures: input.exposures.clone(),
+                            strategy_tags: input.strategy_tags.clone(),
+                            note: input.note.clone(),
+                            sector_change_reason: None,
+                        },
+                        warnings,
+                    )
+                    .await?
+                }
+            }
+        }
+    };
+
+    let stock_name = model::load_stock(db, stock_id).await?.map(|s| s.name).unwrap_or_else(|| format!("stock_id={stock_id}"));
+
     let mut h = existing.clone().unwrap_or(Holding {
         id: 0,
-        name: String::new(),
-        symbol: None,
+        stock_id,
         owner: "가족".into(),
         account_id: None,
-        asset_class: String::new(),
-        sector_id: None,
         currency: "KRW".into(),
         quantity: None,
         price: None,
         market_value: 0.0,
-        target_weight: None,
-        exposures: Vec::new(),
-        strategy_tags: Vec::new(),
-        note: None,
         cost_basis: None,
         purchase_amount: None,
         unrealized_gain: None,
         return_rate: None,
         updated_at: String::new(),
     });
+    h.stock_id = stock_id;
 
-    if let Some(name) = &input.name {
-        h.name = non_empty("name", name)?;
-    }
-    if h.name.is_empty() {
-        bail!("새 종목에는 name이 필요합니다");
-    }
-    if let Some(symbol) = input.symbol {
-        h.symbol = opt_text(symbol).map(|s| s.to_ascii_uppercase());
-    }
     if let Some(owner) = &input.owner {
         h.owner = non_empty("owner", owner)?;
     }
@@ -218,42 +634,9 @@ async fn upsert_one<C: ConnectionTrait>(db: &C, input: HoldingInput, warnings: &
         if let Some(id) = account_id
             && account::Entity::find_by_id(id).one(db).await?.is_none()
         {
-            bail!("id={id} 계좌가 없습니다. list_accounts로 확인하거나 upsert_accounts로 먼저 등록하세요");
+            bail!("id={id} 계좌가 없습니다. 계좌 API(/api/accounts)로 먼저 등록하세요");
         }
         h.account_id = account_id;
-    }
-
-    // 자산군
-    if let Some(ac) = &input.asset_class {
-        h.asset_class = ac.trim().to_ascii_lowercase();
-    }
-    if h.asset_class.is_empty() {
-        bail!("새 종목에는 asset_class가 필요합니다 (예: equity, bond, gold, cash)");
-    }
-    let classes = model::load_asset_classes(db).await?;
-    if !classes.iter().any(|a| a.code == h.asset_class) {
-        bail!(
-            "존재하지 않는 asset_class '{}'. 사용 가능: {}",
-            h.asset_class,
-            classes.iter().map(|a| a.code.as_str()).collect::<Vec<_>>().join(", ")
-        );
-    }
-
-    // 주 섹터 (equity만)
-    match input.sector {
-        Some(Some(name)) if !name.trim().is_empty() => {
-            if h.asset_class != EQUITY {
-                bail!("주 섹터는 asset_class가 equity인 종목에만 지정할 수 있습니다");
-            }
-            h.sector_id = Some(require_sector(db, &name).await?.id);
-        }
-        Some(_) => h.sector_id = None,
-        None => {}
-    }
-    if h.asset_class != EQUITY {
-        h.sector_id = None;
-    } else if h.sector_id.is_none() {
-        warnings.push(format!("{}: 주 섹터가 지정되지 않아 '미분류'로 집계됩니다", h.name));
     }
 
     // 통화
@@ -261,7 +644,7 @@ async fn upsert_one<C: ConnectionTrait>(db: &C, input: HoldingInput, warnings: &
         h.currency = normalize_currency(c)?;
     }
     if fx_rate::Entity::find_by_id(h.currency.clone()).one(db).await?.is_none() {
-        bail!("{} 환율이 등록되어 있지 않습니다. 먼저 update_market_data의 fx_rates로 등록하세요", h.currency);
+        bail!("{} 환율이 등록되어 있지 않습니다. 먼저 시세·환율 API(/api/market-data)로 등록하세요", h.currency);
     }
 
     // 수량·가격·평가액
@@ -283,32 +666,19 @@ async fn upsert_one<C: ConnectionTrait>(db: &C, input: HoldingInput, warnings: &
                 && (mv - computed).abs() > 1e-6 * computed.abs().max(1.0)
             {
                 warnings.push(format!(
-                    "{}: quantity×price({computed})가 우선 적용되어 market_value({mv})는 무시되었습니다. \
-                     평가액을 직접 지정하려면 quantity 또는 price를 null로 보내세요",
-                    h.name
+                    "{stock_name}: quantity×price({computed})가 우선 적용되어 market_value({mv})는 무시되었습니다. \
+                     평가액을 직접 지정하려면 quantity 또는 price를 null로 보내세요"
                 ));
             }
             h.market_value = computed;
         }
         _ => match input.market_value {
             Some(mv) => h.market_value = mv,
-            None if is_new => bail!("새 종목에는 market_value(보유 통화 기준) 또는 quantity와 price가 필요합니다"),
+            None if is_new => bail!("새 보유 내역에는 market_value(보유 통화 기준) 또는 quantity와 price가 필요합니다"),
             None => {}
         },
     }
 
-    if let Some(t) = input.target_weight {
-        h.target_weight = t.map(|v| check_weight("target_weight", v)).transpose()?;
-    }
-    if let Some(tags) = input.exposures {
-        h.exposures = normalize_tags(tags);
-    }
-    if let Some(tags) = input.strategy_tags {
-        h.strategy_tags = normalize_tags(tags);
-    }
-    if let Some(note) = input.note {
-        h.note = opt_text(note);
-    }
     if let Some(cb) = input.cost_basis {
         h.cost_basis = cb;
     }
@@ -325,20 +695,13 @@ async fn upsert_one<C: ConnectionTrait>(db: &C, input: HoldingInput, warnings: &
     let ts = now();
     let mut active = holding::ActiveModel {
         id: NotSet,
-        name: Set(h.name.clone()),
-        symbol: Set(h.symbol.clone()),
+        stock_id: Set(h.stock_id),
         owner: Set(h.owner.clone()),
         account_id: Set(h.account_id),
-        asset_class: Set(h.asset_class.clone()),
-        sector_id: Set(h.sector_id),
         currency: Set(h.currency.clone()),
         quantity: Set(h.quantity),
         price: Set(h.price),
         market_value: Set(h.market_value),
-        target_weight: Set(h.target_weight),
-        exposures: Set(serde_json::to_string(&h.exposures)?),
-        strategy_tags: Set(serde_json::to_string(&h.strategy_tags)?),
-        note: Set(h.note.clone()),
         cost_basis: Set(h.cost_basis),
         purchase_amount: Set(h.purchase_amount),
         unrealized_gain: Set(h.unrealized_gain),
@@ -353,56 +716,31 @@ async fn upsert_one<C: ConnectionTrait>(db: &C, input: HoldingInput, warnings: &
             Ok(active.insert(db).await?.id)
         }
         Some(old) => {
-            // 주 섹터 변경은 사유와 함께 이력에 남긴다 (전략 문서 3.4)
-            if old.sector_id != h.sector_id {
-                let reason = opt_text(input.sector_change_reason).ok_or_else(|| {
-                    anyhow!("기존 종목의 주 섹터를 바꾸려면 sector_change_reason(변경 사유)이 필요합니다")
-                })?;
-                let sectors = model::load_sectors(db).await?;
-                let name_of = |id: Option<i64>| id.and_then(|id| sectors.iter().find(|s| s.id == id)).map(|s| s.name.clone());
-                sector_change::ActiveModel {
-                    id: NotSet,
-                    holding_id: Set(h.id),
-                    holding_name: Set(h.name.clone()),
-                    from_sector: Set(name_of(old.sector_id)),
-                    to_sector: Set(name_of(h.sector_id)),
-                    reason: Set(reason),
-                    changed_at: Set(ts),
-                }
-                .insert(db)
-                .await?;
-            }
-            active.id = Set(h.id);
+            active.id = Set(old.id);
             active.update(db).await?;
-            Ok(h.id)
+            Ok(old.id)
         }
     }
 }
 
-/// 저장한 종목과 같은 종목(티커, 없으면 이름)의 다른 행을 비교해 같은 계좌 중복, 자산군·주 섹터 불일치를 알린다.
-/// 종목 한도는 행을 합산해 점검하지만 섹터·자산군은 행마다 집계되므로 분류를 맞춰 두어야 한다.
-async fn same_stock_warnings<C: ConnectionTrait>(db: &C, saved: &[i64]) -> Result<Vec<String>> {
+/// 같은 계좌에 같은 종목(stock_id)의 보유 행이 중복 등록된 경우 경고를 만든다.
+async fn same_account_holding_warnings<C: ConnectionTrait>(db: &C, saved: &[i64]) -> Result<Vec<String>> {
     let holdings = model::load_holdings(db).await?;
+    let stocks = model::load_stocks(db).await?;
     let mut warnings = Vec::new();
     let mut checked: Vec<(i64, i64)> = Vec::new();
     for h in holdings.iter().filter(|h| saved.contains(&h.id)) {
-        let key = h.stock_key();
-        for other in holdings.iter().filter(|o| o.id != h.id && o.stock_key() == key) {
+        for other in holdings.iter().filter(|o| o.id != h.id && o.stock_id == h.stock_id) {
             let pair = (h.id.min(other.id), h.id.max(other.id));
             if checked.contains(&pair) {
                 continue;
             }
             checked.push(pair);
             if h.account_id.is_some() && other.account_id == h.account_id {
+                let name = stocks.iter().find(|s| s.id == h.stock_id).map(|s| s.name.as_str()).unwrap_or("종목");
                 warnings.push(format!(
-                    "{}: id={}와 id={}가 같은 계좌의 같은 종목입니다. 중복 입력이라면 한쪽을 지우고 수량을 합치세요",
-                    h.name, pair.0, pair.1
-                ));
-            }
-            if other.asset_class != h.asset_class || other.sector_id != h.sector_id {
-                warnings.push(format!(
-                    "{}: 같은 종목인 id={}와 id={}의 자산군 또는 주 섹터가 다릅니다. 섹터 비중이 행마다 따로 집계되니 맞춰 주세요",
-                    h.name, pair.0, pair.1
+                    "{name}: id={}와 id={}가 같은 계좌의 같은 종목입니다. 중복 입력이라면 한쪽을 지우고 수량을 합치세요",
+                    pair.0, pair.1
                 ));
             }
         }
@@ -410,125 +748,25 @@ async fn same_stock_warnings<C: ConnectionTrait>(db: &C, saved: &[i64]) -> Resul
     Ok(warnings)
 }
 
+/// 보유 잔고 행을 삭제한다. 소속 종목(stocks)은 유지되며 보유 0 상태의 모니터링 종목이 된다.
 pub async fn delete_holdings(db: &DatabaseConnection, ids: &[i64]) -> Result<Vec<String>> {
     if ids.is_empty() {
         bail!("ids 배열이 비어 있습니다");
     }
     let txn = db.begin().await?;
+    let stocks = model::load_stocks(&txn).await?;
     let mut names = Vec::new();
     for &id in ids {
-        let h = model::load_holding(&txn, id).await?.ok_or_else(|| anyhow!("id={id} 종목이 없습니다"))?;
+        let h = model::load_holding(&txn, id).await?.ok_or_else(|| anyhow!("id={id} 보유 내역이 없습니다"))?;
         holding::Entity::delete_by_id(id).exec(&txn).await?;
-        names.push(format!("{} (id={id})", h.name));
+        let name = stocks.iter().find(|s| s.id == h.stock_id).map(|s| s.name.as_str()).unwrap_or("종목");
+        names.push(format!("{name} (id={id})"));
     }
     txn.commit().await?;
     Ok(names)
 }
 
-#[derive(Debug, Deserialize)]
-pub struct HoldingAllocationInput {
-    pub id: i64,
-    pub asset_class: String,
-    /// equity 자산군일 때 주 섹터 이름 (None/빈 문자열이면 미분류)
-    #[serde(default)]
-    pub sector: Option<String>,
-    /// 기존 종목의 주 섹터가 바뀔 때 기록할 사유
-    #[serde(default)]
-    pub sector_change_reason: Option<String>,
-}
-
-/// 보유 종목의 자산군·주 섹터 배분만 일괄 변경한다.
-/// 시세·수량·평가액 등 다른 필드는 건드리지 않으며, 주 섹터 변경 시 사유 검증 및 변경 이력 기록 규칙을 지킨다.
-pub async fn update_holding_allocations(db: &DatabaseConnection, items: Vec<HoldingAllocationInput>) -> Result<WriteResult> {
-    if items.is_empty() {
-        bail!("holdings 배열이 비어 있습니다");
-    }
-    let txn = db.begin().await?;
-    let classes = model::load_asset_classes(&txn).await?;
-    let sectors = model::load_sectors(&txn).await?;
-    let name_of_sector = |id: Option<i64>| id.and_then(|id| sectors.iter().find(|s| s.id == id)).map(|s| s.name.clone());
-
-    let mut ids = Vec::new();
-    let mut warnings = Vec::new();
-    for (idx, item) in items.into_iter().enumerate() {
-        let old = model::load_holding(&txn, item.id)
-            .await?
-            .ok_or_else(|| anyhow!("holdings[{idx}]: id={} 종목이 없습니다", item.id))?;
-        let ac = item.asset_class.trim().to_ascii_lowercase();
-        if !classes.iter().any(|a| a.code == ac) {
-            bail!(
-                "holdings[{idx}] ({}): 존재하지 않는 asset_class '{ac}'. 사용 가능: {}",
-                old.name,
-                classes.iter().map(|a| a.code.as_str()).collect::<Vec<_>>().join(", ")
-            );
-        }
-
-        let sector_name = opt_text(item.sector);
-        let new_sector_id = if ac == EQUITY {
-            match sector_name {
-                Some(name) => {
-                    let sec = sectors
-                        .iter()
-                        .find(|s| s.name.eq_ignore_ascii_case(&name))
-                        .ok_or_else(|| {
-                            anyhow!(
-                                "holdings[{idx}] ({}): 존재하지 않는 섹터 '{name}'. 사용 가능한 섹터: {}",
-                                old.name,
-                                sectors.iter().map(|s| s.name.as_str()).collect::<Vec<_>>().join(", ")
-                            )
-                        })?;
-                    Some(sec.id)
-                }
-                None => {
-                    warnings.push(format!("{}: 주 섹터가 지정되지 않아 '미분류'로 집계됩니다", old.name));
-                    None
-                }
-            }
-        } else {
-            if sector_name.is_some() {
-                bail!("holdings[{idx}] ({}): 주 섹터는 asset_class가 equity인 종목에만 지정할 수 있습니다", old.name);
-            }
-            None
-        };
-
-        let ts = now();
-        if old.sector_id != new_sector_id {
-            let reason = opt_text(item.sector_change_reason).ok_or_else(|| {
-                anyhow!("holdings[{idx}] ({}): 기존 종목의 주 섹터를 바꾸려면 sector_change_reason(변경 사유)이 필요합니다", old.name)
-            })?;
-            sector_change::ActiveModel {
-                id: NotSet,
-                holding_id: Set(old.id),
-                holding_name: Set(old.name.clone()),
-                from_sector: Set(name_of_sector(old.sector_id)),
-                to_sector: Set(name_of_sector(new_sector_id)),
-                reason: Set(reason),
-                changed_at: Set(ts.clone()),
-            }
-            .insert(&txn)
-            .await?;
-        }
-
-        if old.asset_class != ac || old.sector_id != new_sector_id {
-            holding::ActiveModel {
-                id: Set(old.id),
-                asset_class: Set(ac),
-                sector_id: Set(new_sector_id),
-                updated_at: Set(ts),
-                ..Default::default()
-            }
-            .update(&txn)
-            .await?;
-        }
-        ids.push(old.id);
-    }
-
-    warnings.extend(same_stock_warnings(&txn, &ids).await?);
-    txn.commit().await?;
-    Ok(WriteResult { ids, warnings })
-}
-
-// ───────────────────────── 계좌 ─────────────────────────
+// ───────────────────────── 계좌 (REST API 전용) ─────────────────────────
 
 #[derive(Debug, Default, Deserialize)]
 pub struct AccountInput {
@@ -635,21 +873,32 @@ async fn upsert_account<C: ConnectionTrait>(db: &C, input: AccountInput) -> Resu
     }
 }
 
-/// 종목이 남아 있는 계좌는 지울 수 없다 (먼저 종목의 account_id를 바꾸거나 비운다)
+/// 보유 잔고가 남아 있는 계좌는 지울 수 없다 (먼저 보유 내역의 account_id를 바꾸거나 비운다)
 pub async fn delete_accounts(db: &DatabaseConnection, ids: &[i64]) -> Result<Vec<String>> {
     if ids.is_empty() {
         bail!("ids 배열이 비어 있습니다");
     }
     let txn = db.begin().await?;
+    let stocks = model::load_stocks(&txn).await?;
     let mut deleted = Vec::new();
     for &id in ids {
         let a = model::load_account(&txn, id).await?.ok_or_else(|| anyhow!("id={id} 계좌가 없습니다"))?;
-        let used = holding_names_where(&txn, holding::Column::AccountId.eq(id).into()).await?;
-        if !used.is_empty() {
+        let used_rows = holding::Entity::find().filter(holding::Column::AccountId.eq(id)).all(&txn).await?;
+        if !used_rows.is_empty() {
+            let names: Vec<String> = used_rows
+                .iter()
+                .map(|h| {
+                    stocks
+                        .iter()
+                        .find(|s| s.id == h.stock_id)
+                        .map(|s| s.name.clone())
+                        .unwrap_or_else(|| format!("holding#{}", h.id))
+                })
+                .collect();
             bail!(
-                "계좌 '{}'에 종목이 있어 삭제할 수 없습니다: {}. upsert_holdings로 종목의 account_id를 바꾸거나 null로 비우세요",
+                "계좌 '{}'에 보유 잔고가 있어 삭제할 수 없습니다: {}. 먼저 보유 내역의 계좌를 변경하거나 삭제하세요",
                 a.label(),
-                used.join(", ")
+                names.join(", ")
             );
         }
         account::Entity::delete_by_id(id).exec(&txn).await?;
@@ -659,11 +908,15 @@ pub async fn delete_accounts(db: &DatabaseConnection, ids: &[i64]) -> Result<Vec
     Ok(deleted)
 }
 
-// ───────────────────────── 시세·환율 ─────────────────────────
+// ───────────────────────── 시세·환율 (REST API 전용) ─────────────────────────
 
 #[derive(Debug, Deserialize)]
 pub struct PriceInput {
+    /// 특정 보유 행 id (holdings.id)
     pub id: Option<i64>,
+    /// 종목 id (stocks.id) — 해당 종목의 모든 계좌 보유분에 적용
+    pub stock_id: Option<i64>,
+    /// 티커 — 일치하는 종목의 모든 계좌 보유분에 적용
     pub symbol: Option<String>,
     pub price: f64,
 }
@@ -678,6 +931,7 @@ pub struct MarketDataInput {
 #[derive(Debug, Serialize)]
 pub struct PriceUpdate {
     pub id: i64,
+    pub stock_id: i64,
     pub name: String,
     pub price: f64,
     pub market_value: Option<f64>,
@@ -722,17 +976,20 @@ pub async fn update_market_data(db: &DatabaseConnection, input: MarketDataInput)
         }
     }
 
+    let stocks = model::load_stocks(&txn).await?;
     let mut updates = Vec::new();
     for (idx, p) in input.prices.unwrap_or_default().into_iter().enumerate() {
         let price = check_non_negative("price", p.price).with_context(|| format!("prices[{idx}]"))?;
-        let targets: Vec<Holding> = match (p.id, &p.symbol) {
-            (Some(id), _) => vec![
-                model::load_holding(&txn, id).await?.ok_or_else(|| anyhow!("prices[{idx}]: id={id} 종목이 없습니다"))?,
+        let targets: Vec<Holding> = match (p.id, p.stock_id, &p.symbol) {
+            (Some(id), _, _) => vec![
+                model::load_holding(&txn, id).await?.ok_or_else(|| anyhow!("prices[{idx}]: id={id} 보유 내역이 없습니다"))?,
             ],
-            (None, Some(symbol)) => {
-                // symbol은 저장 시 대문자로 정규화된다
+            (None, Some(sid), _) => {
+                if !stocks.iter().any(|s| s.id == sid) {
+                    bail!("prices[{idx}]: stock_id={sid} 종목이 없습니다");
+                }
                 let rows: Vec<Holding> = holding::Entity::find()
-                    .filter(holding::Column::Symbol.eq(symbol.trim().to_ascii_uppercase()))
+                    .filter(holding::Column::StockId.eq(sid))
                     .order_by_asc(holding::Column::Id)
                     .all(&txn)
                     .await?
@@ -740,13 +997,37 @@ pub async fn update_market_data(db: &DatabaseConnection, input: MarketDataInput)
                     .map(Into::into)
                     .collect();
                 if rows.is_empty() {
-                    bail!("prices[{idx}]: symbol '{symbol}' 종목이 없습니다");
+                    bail!("prices[{idx}]: stock_id={sid} 종목의 보유 잔고가 없습니다");
                 }
                 rows
             }
-            (None, None) => bail!("prices[{idx}]: id 또는 symbol이 필요합니다"),
+            (None, None, Some(symbol)) => {
+                let upper = symbol.trim().to_ascii_uppercase();
+                let st = stocks
+                    .iter()
+                    .find(|s| s.symbol.as_deref().is_some_and(|x| x.eq_ignore_ascii_case(&upper)))
+                    .ok_or_else(|| anyhow!("prices[{idx}]: symbol '{symbol}' 종목이 없습니다"))?;
+                let rows: Vec<Holding> = holding::Entity::find()
+                    .filter(holding::Column::StockId.eq(st.id))
+                    .order_by_asc(holding::Column::Id)
+                    .all(&txn)
+                    .await?
+                    .into_iter()
+                    .map(Into::into)
+                    .collect();
+                if rows.is_empty() {
+                    bail!("prices[{idx}]: symbol '{symbol}' 종목의 보유 잔고가 없습니다");
+                }
+                rows
+            }
+            (None, None, None) => bail!("prices[{idx}]: id, stock_id 또는 symbol이 필요합니다"),
         };
         for h in targets {
+            let name = stocks
+                .iter()
+                .find(|s| s.id == h.stock_id)
+                .map(|s| s.name.clone())
+                .unwrap_or_else(|| format!("stock#{}", h.stock_id));
             match h.quantity {
                 Some(q) => {
                     let mv = q * price;
@@ -759,16 +1040,25 @@ pub async fn update_market_data(db: &DatabaseConnection, input: MarketDataInput)
                     }
                     .update(&txn)
                     .await?;
-                    updates.push(PriceUpdate { id: h.id, name: h.name, price, market_value: Some(mv), status: "updated", message: None });
+                    updates.push(PriceUpdate {
+                        id: h.id,
+                        stock_id: h.stock_id,
+                        name,
+                        price,
+                        market_value: Some(mv),
+                        status: "updated",
+                        message: None,
+                    });
                 }
                 None => updates.push(PriceUpdate {
                     id: h.id,
-                    name: h.name,
+                    stock_id: h.stock_id,
+                    name,
                     price,
                     market_value: None,
                     status: "skipped",
                     message: Some(
-                        "수량(quantity)이 없어 가격으로 재평가할 수 없습니다. upsert_holdings로 quantity를 설정하거나 market_value를 직접 수정하세요".into(),
+                        "수량(quantity)이 없어 가격으로 재평가할 수 없습니다. 보유 API(/api/holdings)로 quantity를 설정하거나 market_value를 직접 수정하세요".into(),
                     ),
                 }),
             }
@@ -886,7 +1176,7 @@ async fn delete_asset_class_in_txn<C: ConnectionTrait>(db: &C, raw_code: &str) -
     if code == EQUITY {
         bail!("equity(주식 위험자산)는 섹터 계산의 기준이라 삭제할 수 없습니다");
     }
-    let used = holding_names_where(db, holding::Column::AssetClass.eq(code.as_str()).into()).await?;
+    let used = stock_names_where(db, stock::Column::AssetClass.eq(code.as_str()).into()).await?;
     if !used.is_empty() {
         bail!("자산군 '{code}'에 종목이 있어 삭제할 수 없습니다: {}", used.join(", "));
     }
@@ -902,7 +1192,7 @@ async fn delete_sector_by_id_in_txn<C: ConnectionTrait>(db: &C, id: i64) -> Resu
         .one(db)
         .await?
         .ok_or_else(|| anyhow!("id={id} 섹터가 없습니다"))?;
-    let used = holding_names_where(db, holding::Column::SectorId.eq(sec.id).into()).await?;
+    let used = stock_names_where(db, stock::Column::SectorId.eq(sec.id).into()).await?;
     if !used.is_empty() {
         bail!(
             "섹터 '{}'에 종목이 있어 삭제할 수 없습니다: {}. 먼저 종목의 섹터를 변경하세요",
@@ -1458,7 +1748,6 @@ mod tests {
     async fn save_asset_classes_edits_adds_deletes_and_protects_equity() {
         let tmp = TempDb::new().await;
 
-        // 새 자산군(현물) 추가 + 기존 비중 변경 + 빈 자산군(gold) 삭제
         let res = save_asset_classes(
             &tmp.db,
             SaveAssetClassesInput {
@@ -1481,7 +1770,6 @@ mod tests {
         assert_eq!(classes[0].tolerance_pp, Some(4.0));
         assert_eq!(classes[3].name, "현물");
 
-        // equity 삭제는 거부되어야 한다
         let err = save_asset_classes(
             &tmp.db,
             SaveAssetClassesInput { upsert: vec![], delete: vec!["equity".into()] },
@@ -1495,7 +1783,6 @@ mod tests {
     async fn save_sectors_supports_rename_swap_add_and_delete_guard() {
         let tmp = TempDb::new().await;
 
-        // 섹터 2개 생성
         let res = save_sectors(
             &tmp.db,
             SaveSectorsInput {
@@ -1515,7 +1802,6 @@ mod tests {
         let id_ai = secs[0].id;
         let id_energy = secs[1].id;
 
-        // 종목을 AI 섹터에 배정
         upsert_holdings(
             &tmp.db,
             vec![HoldingInput {
@@ -1531,7 +1817,6 @@ mod tests {
         .await
         .unwrap();
 
-        // 두 섹터의 이름을 맞바꾸고 새 섹터 추가 (UNIQUE 충돌 없이 통과해야 함)
         save_sectors(
             &tmp.db,
             SaveSectorsInput {
@@ -1546,18 +1831,17 @@ mod tests {
         .await
         .expect("이름 맞바꾸기 + 추가 성공");
 
-        // 종목이 남아있는 섹터(id_ai)는 삭제 거부, 빈 섹터(id_energy)는 삭제 성공
         let err = save_sectors(&tmp.db, SaveSectorsInput { upsert: vec![], delete_ids: vec![id_ai] }).await.unwrap_err();
         assert!(err.to_string().contains("NVIDIA"));
 
         let del_res = save_sectors(&tmp.db, SaveSectorsInput { upsert: vec![], delete_ids: vec![id_energy] })
             .await
             .expect("빈 섹터 삭제 성공");
-        assert!(del_res.warnings.iter().any(|w| w.contains("주 섹터"))); // 합계 70% 경고
+        assert!(del_res.warnings.iter().any(|w| w.contains("주 섹터")));
     }
 
     #[tokio::test]
-    async fn update_holding_allocations_logs_sector_changes_and_preserves_market_value() {
+    async fn update_stock_allocations_logs_sector_changes_and_preserves_holding_value() {
         let tmp = TempDb::new().await;
         save_sectors(
             &tmp.db,
@@ -1572,23 +1856,32 @@ mod tests {
         .await
         .unwrap();
 
-        // quantity*price != market_value인 행을 직접 생성해 market_value 보존 여부 검증
-        let inserted = holding::ActiveModel {
+        let st = stock::ActiveModel {
             id: NotSet,
-            name: Set("테스트채권형ETF".into()),
+            name: Set("테스트종목".into()),
             symbol: Set(Some("TEST".into())),
-            owner: Set("가족".into()),
-            account_id: Set(None),
             asset_class: Set("equity".into()),
             sector_id: Set(None),
-            currency: Set("KRW".into()),
-            quantity: Set(Some(10.0)),
-            price: Set(Some(100.0)),
-            market_value: Set(1_234_567.0),
             target_weight: Set(None),
             exposures: Set("[]".into()),
             strategy_tags: Set("[]".into()),
             note: Set(None),
+            created_at: Set(now()),
+            updated_at: Set(now()),
+        }
+        .insert(&tmp.db)
+        .await
+        .unwrap();
+
+        let inserted = holding::ActiveModel {
+            id: NotSet,
+            stock_id: Set(st.id),
+            owner: Set("가족".into()),
+            account_id: Set(None),
+            currency: Set("KRW".into()),
+            quantity: Set(Some(10.0)),
+            price: Set(Some(100.0)),
+            market_value: Set(1_234_567.0),
             cost_basis: Set(None),
             purchase_amount: Set(None),
             unrealized_gain: Set(None),
@@ -1600,56 +1893,198 @@ mod tests {
         .await
         .unwrap();
 
-        // 사유 없이 섹터를 지정하면 실패
-        assert!(
-            update_holding_allocations(
-                &tmp.db,
-                vec![HoldingAllocationInput { id: inserted.id, asset_class: "equity".into(), sector: Some("AI".into()), sector_change_reason: None }],
-            )
-            .await
-            .is_err()
-        );
-
-        // 사유와 함께 섹터 지정 → 이력 기록 + market_value 그대로 유지
-        update_holding_allocations(
+        // 사유 누락 시 거부
+        let err = update_stock_allocations(
             &tmp.db,
-            vec![HoldingAllocationInput {
-                id: inserted.id,
+            vec![StockAllocationInput {
+                id: st.id,
                 asset_class: "equity".into(),
                 sector: Some("AI".into()),
-                sector_change_reason: Some("초기 섹터 분류".into()),
+                target_weight: None,
+                sector_change_reason: None,
             }],
         )
         .await
-        .expect("초기 섹터 분류 성공");
+        .unwrap_err();
+        assert!(err.to_string().contains("sector_change_reason"));
 
-        let h = model::load_holding(&tmp.db, inserted.id).await.unwrap().unwrap();
-        assert!((h.market_value - 1_234_567.0).abs() < 1e-6);
-        assert!(h.sector_id.is_some());
-
-        // equity -> bond로 변경 시 섹터 해제 및 이력 기록
-        update_holding_allocations(
+        // 사유 포함 시 성공 + 보유 평가액 보존 + 이력 기록
+        update_stock_allocations(
             &tmp.db,
-            vec![HoldingAllocationInput {
-                id: inserted.id,
-                asset_class: "bond".into(),
-                sector: None,
-                sector_change_reason: Some("채권 대분류로 이동".into()),
+            vec![StockAllocationInput {
+                id: st.id,
+                asset_class: "equity".into(),
+                sector: Some("AI".into()),
+                target_weight: Some(Some(5.0)),
+                sector_change_reason: Some("초기 분류".into()),
             }],
         )
         .await
-        .expect("채권 이동 성공");
+        .expect("분류 변경 성공");
 
-        let h2 = model::load_holding(&tmp.db, inserted.id).await.unwrap().unwrap();
-        assert_eq!(h2.asset_class, "bond");
-        assert_eq!(h2.sector_id, None);
-        assert!((h2.market_value - 1_234_567.0).abs() < 1e-6);
+        let reloaded_holding = model::load_holding(&tmp.db, inserted.id).await.unwrap().unwrap();
+        assert_eq!(reloaded_holding.market_value, 1_234_567.0);
+        let reloaded_stock = model::load_stock(&tmp.db, st.id).await.unwrap().unwrap();
+        assert_eq!(reloaded_stock.target_weight, Some(5.0));
 
-        let changes = model::load_sector_changes(&tmp.db, Some(inserted.id), 10).await.unwrap();
-        assert_eq!(changes.len(), 2);
-        assert_eq!(changes[0].from_sector.as_deref(), Some("AI"));
-        assert_eq!(changes[0].to_sector, None);
-        assert_eq!(changes[1].from_sector, None);
-        assert_eq!(changes[1].to_sector.as_deref(), Some("AI"));
+        let changes = model::load_sector_changes(&tmp.db, Some(st.id), 10).await.unwrap();
+        assert_eq!(changes.len(), 1);
+        assert_eq!(changes[0].from_sector, None);
+        assert_eq!(changes[0].to_sector.as_deref(), Some("AI"));
+        assert_eq!(changes[0].reason, "초기 분류");
+    }
+
+    #[tokio::test]
+    async fn delete_stocks_requires_zero_holdings_and_allows_unheld_stocks() {
+        let tmp = TempDb::new().await;
+        save_sectors(
+            &tmp.db,
+            SaveSectorsInput {
+                upsert: vec![SectorSaveInput {
+                    id: None,
+                    name: "AI".into(),
+                    description: None,
+                    target_weight: Some(100.0),
+                    max_weight: None,
+                    tolerance_pp: None,
+                    sort_order: Some(1),
+                }],
+                delete_ids: vec![],
+            },
+        )
+        .await
+        .unwrap();
+
+        // 1) 미보유 모니터링 종목 등록 (보유 0)
+        let res = upsert_stocks(
+            &tmp.db,
+            vec![StockInput {
+                name: Some("TSMC".into()),
+                symbol: Some(Some("tsm".into())),
+                asset_class: Some("equity".into()),
+                sector: Some(Some("AI".into())),
+                target_weight: Some(Some(5.0)),
+                note: Some(Some("관심 종목".into())),
+                ..Default::default()
+            }],
+        )
+        .await
+        .unwrap();
+        let tsm_id = res.ids[0];
+
+        // 2) 보유 잔고 추가 (자동으로 기존 TSM 종목과 연결됨)
+        let h_res = upsert_holdings(
+            &tmp.db,
+            vec![HoldingInput {
+                symbol: Some(Some("TSM".into())),
+                currency: Some("KRW".into()),
+                quantity: Some(Some(10.0)),
+                price: Some(Some(100_000.0)),
+                ..Default::default()
+            }],
+        )
+        .await
+        .unwrap();
+        let holding_id = h_res.ids[0];
+        let loaded_h = model::load_holding(&tmp.db, holding_id).await.unwrap().unwrap();
+        assert_eq!(loaded_h.stock_id, tsm_id);
+
+        // 3) 보유 중일 때는 delete_stocks 거부
+        let err = delete_stocks(&tmp.db, &[tsm_id]).await.unwrap_err();
+        assert!(err.to_string().contains("보유 주식이 0일 때만"));
+
+        // 4) 보유 잔고 삭제 후에도 stocks는 유지(미보유 모니터링 전환)
+        delete_holdings(&tmp.db, &[holding_id]).await.unwrap();
+        assert!(model::load_stock(&tmp.db, tsm_id).await.unwrap().is_some());
+
+        // 5) 보유가 0이 되었으므로 delete_stocks 성공
+        let deleted = delete_stocks(&tmp.db, &[tsm_id]).await.unwrap();
+        assert_eq!(deleted.len(), 1);
+        assert!(model::load_stock(&tmp.db, tsm_id).await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn migration_v4_deduplicates_multi_account_holdings_and_maps_sector_changes() {
+        use sea_orm::{ConnectOptions, Database, DbBackend, Statement};
+        use sea_orm::sqlx::sqlite::SqliteJournalMode;
+
+        static CTR: AtomicUsize = AtomicUsize::new(0);
+        let n = CTR.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!("stock_portfolio_mig_v4_{}_{n}.db", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+
+        // 1) v1~v3 마이그레이션만 수동 적용 후 기존 스키마 형태로 멀티 계좌 데이터 입력
+        {
+            let file = path.clone();
+            let mut opts = ConnectOptions::new(format!("sqlite://{}", path.display()));
+            opts.max_connections(1).min_connections(1).sqlx_logging(false).map_sqlx_sqlite_opts(move |o| {
+                o.filename(&file).create_if_missing(true).journal_mode(SqliteJournalMode::Wal).foreign_keys(true)
+            });
+            let db = Database::connect(opts).await.unwrap();
+            for (v, sql) in [
+                (1, include_str!("../migrations/001_init.sql")),
+                (2, include_str!("../migrations/002_accounts.sql")),
+                (3, include_str!("../migrations/003_holding_details.sql")),
+            ] {
+                db.execute_unprepared(sql).await.unwrap();
+                db.execute_unprepared(&format!("PRAGMA user_version = {v}")).await.unwrap();
+            }
+            db.execute_unprepared(
+                "INSERT INTO sectors (name, target_weight) VALUES ('AI', 100);
+                 INSERT INTO accounts (company, account_number, account_type) VALUES ('KB증권', '111-01', 'general');
+                 INSERT INTO accounts (company, account_number, account_type) VALUES ('미래에셋증권', '222-01', 'isa');
+                 INSERT INTO holdings (name, symbol, owner, account_id, asset_class, sector_id, currency, quantity, price, market_value, target_weight, exposures, note)
+                   VALUES ('NVIDIA', 'NVDA', '본인', 1, 'equity', 1, 'KRW', 10, 100000, 1000000, 15, '[\"GPU\"]', '대표 메모');
+                 INSERT INTO holdings (name, symbol, owner, account_id, asset_class, sector_id, currency, quantity, price, market_value, target_weight)
+                   VALUES ('엔비디아', 'nvda', '배우자', 2, 'equity', 1, 'KRW', 5, 100000, 500000, 5);
+                 INSERT INTO holdings (name, symbol, owner, account_id, asset_class, currency, market_value)
+                   VALUES ('원화 예수금', NULL, '본인', 1, 'cash', 'KRW', 300000);
+                 INSERT INTO holdings (name, symbol, owner, account_id, asset_class, currency, market_value)
+                   VALUES ('원화 예수금', NULL, '배우자', 2, 'cash', 'KRW', 200000);
+                 INSERT INTO sector_changes (holding_id, holding_name, from_sector, to_sector, reason)
+                   VALUES (2, '엔비디아', NULL, 'AI', '최초 분류');",
+            )
+            .await
+            .unwrap();
+            db.close().await.unwrap();
+        }
+
+        // 2) db::connect로 v4 마이그레이션 실행
+        let db = crate::db::connect(&path).await.expect("v4 마이그레이션 성공");
+        let ver: i64 = db
+            .query_one_raw(Statement::from_string(DbBackend::Sqlite, "PRAGMA user_version"))
+            .await
+            .unwrap()
+            .unwrap()
+            .try_get_by_index(0)
+            .unwrap();
+        assert_eq!(ver, 4);
+
+        let stocks = model::load_stocks(&db).await.unwrap();
+        let holdings = model::load_holdings(&db).await.unwrap();
+        let changes = model::load_sector_changes(&db, None, 10).await.unwrap();
+
+        // NVDA 2건 + 원화 예수금 2건 → stocks 2건, holdings 4건
+        assert_eq!(stocks.len(), 2);
+        assert_eq!(holdings.len(), 4);
+
+        let nvda = stocks.iter().find(|s| s.symbol.as_deref() == Some("NVDA")).unwrap();
+        assert_eq!(nvda.name, "NVIDIA");
+        assert_eq!(nvda.target_weight, Some(20.0)); // 15 + 5 합산 보존
+        assert_eq!(nvda.exposures, vec!["GPU".to_string()]);
+        assert_eq!(nvda.note.as_deref(), Some("대표 메모"));
+
+        let nvda_holdings: Vec<_> = holdings.iter().filter(|h| h.stock_id == nvda.id).collect();
+        assert_eq!(nvda_holdings.len(), 2);
+
+        // sector_changes.holding_id=2 가 nvda.id 로 매핑되어야 함
+        assert_eq!(changes.len(), 1);
+        assert_eq!(changes[0].stock_id, nvda.id);
+        assert_eq!(changes[0].stock_name, "엔비디아");
+
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(format!("{}-wal", path.display()));
+        let _ = std::fs::remove_file(format!("{}-shm", path.display()));
     }
 }

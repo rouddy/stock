@@ -10,3 +10,4 @@ pub mod sector_change;
 pub mod sector_group;
 pub mod sector_group_member;
 pub mod settings;
+pub mod stock;

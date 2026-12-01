@@ -7,6 +7,7 @@ import {
   FxLine,
   GroupsCard,
   KpiRow,
+  MonitoredStocksCard,
   NotesCard,
   SectorCard,
   SectorChangesCard,
@@ -145,7 +146,7 @@ export default function App() {
           <main className={loading && page === 'dashboard' ? 'dim' : undefined} aria-busy={loading}>
             {page === 'settings' ? (
               <SettingsPage data={data} onSaved={load} onDirtyChange={setSettingsDirty} />
-            ) : s.holdingCount === 0 ? (
+            ) : s.holdingCount === 0 && s.stockCount === 0 ? (
               <>
                 <div className="card empty-state">
                   <h2>보유 종목이 없습니다</h2>
@@ -163,6 +164,7 @@ export default function App() {
                   <AlertsCard s={s} />
                 </div>
                 <SectorCard s={s} />
+                <MonitoredStocksCard stocks={data.stocks} />
                 <div className="grid two">
                   <TopHoldingsCard s={s} />
                   <GroupsCard s={s} />

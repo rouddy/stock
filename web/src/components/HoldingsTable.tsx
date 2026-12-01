@@ -73,24 +73,24 @@ export function HoldingsTable({
       }
       interface ImportAccSummary {
         company: string
-        accountNumber: string
+        account_number: string
         total: number
         inserted: number
         updated: number
         deleted: number
       }
       const data = (await res.json()) as {
-        brokerFormat: string
+        broker_format: string
         accounts: ImportAccSummary[]
         warnings: string[]
       }
       const accSummaries = data.accounts
         .map(
           (a) =>
-            `${a.company} ${a.accountNumber}: ${a.total}개 종목 (신규 ${a.inserted}, 갱신 ${a.updated}, 삭제 ${a.deleted})`,
+            `${a.company} ${a.account_number}: ${a.total}개 종목 (신규 ${a.inserted}, 갱신 ${a.updated}, 삭제 ${a.deleted})`,
         )
         .join(' · ')
-      setImportStatus(`[${data.brokerFormat}] 가져오기 완료: ${accSummaries}`)
+      setImportStatus(`[${data.broker_format}] 가져오기 완료: ${accSummaries}`)
       onImportSuccess?.()
     } catch (err) {
       setImportStatus(`오류: ${err instanceof Error ? err.message : String(err)}`)

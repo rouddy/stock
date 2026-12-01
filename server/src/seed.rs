@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 use anyhow::{Result, bail};
 use sea_orm::{ConnectionTrait, DatabaseConnection, EntityTrait, PaginatorTrait, TransactionTrait};
 
-use crate::entity::{account, holding, sector};
+use crate::entity::{account, holding, sector, stock};
 
 use crate::ops::{
     self, AssetClassInput, HoldingInput, MarketDataInput, SectorGroupInput, SectorInput, SettingsInput,
@@ -52,8 +52,8 @@ AI Infrastructure 신규 매수 억제 → Broad Market 코어 구축 → 목표
 (매수 순서를 기계적으로 고정하는 규칙이 아니라 집중위험 완화를 위한 우선 검토 순서)
 
 ## 시드 데이터 메모 (2026-11-06 종가 기준 보고서에서 가져옴)
-- 보고서에 보유 수량이 없어 원화 평가액을 당시 환율(USD/KRW 1,363.6612, JPY/KRW 8.6039)로 나눠 보유 통화 평가액으로 저장했다. 수량을 등록하면 update_market_data로 가격 재평가가 가능하다.
-- 보고서에 증권 계좌 정보가 없어 모든 종목을 계좌 미지정으로 저장했다. 계좌를 등록(upsert_accounts)한 뒤 종목을 계좌별 행으로 나눠야 한다.
+- 보고서에 보유 수량이 없어 원화 평가액을 당시 환율(USD/KRW 1,363.6612, JPY/KRW 8.6039)로 나눠 보유 통화 평가액으로 저장했다. 수량을 등록하면 시세·환율 API(/api/market-data)로 가격 재평가가 가능하다.
+- 보고서에 증권 계좌 정보가 없어 모든 종목을 계좌 미지정으로 저장했다. 계좌 API(/api/accounts)로 계좌를 등록하거나 증권사 엑셀(.xlsx)을 가져와 계좌별 보유 내역을 갱신하세요.
 - 본인/배우자 구분이 종목별로 확인되지 않아 소유자를 '가족 합산'으로 저장했다. (보고서 기준 본인 57,041,276원, 배우자 17,687,390원, SGOV는 배우자 보유)
 - SOL AI반도체 ETF, Microsoft, Generate Biomedicines, 단기채 펀드, 원화 현금, 'Clearway + FirstEnergy', 'D-Wave + Rigetti' 금액은 섹터·자산군 합계에서 역산한 값이다.
 "#;
@@ -212,6 +212,7 @@ fn sectors() -> Vec<SectorInput> {
 /// 데이터가 이미 있으면 force 없이는 거부한다.
 pub async fn seed_example(db: &DatabaseConnection, force: bool) -> Result<()> {
     let existing = holding::Entity::find().count(db).await?
+        + stock::Entity::find().count(db).await?
         + sector::Entity::find().count(db).await?
         + account::Entity::find().count(db).await?;
     if existing > 0 && !force {
@@ -221,6 +222,7 @@ pub async fn seed_example(db: &DatabaseConnection, force: bool) -> Result<()> {
     let txn = db.begin().await?;
     txn.execute_unprepared(
         "DELETE FROM holdings;
+         DELETE FROM stocks;
          DELETE FROM accounts;
          DELETE FROM sector_changes;
          DELETE FROM sector_group_members;
@@ -228,7 +230,7 @@ pub async fn seed_example(db: &DatabaseConnection, force: bool) -> Result<()> {
          DELETE FROM sectors;
          DELETE FROM asset_classes WHERE code NOT IN ('equity', 'cash', 'gold', 'bond');
          DELETE FROM fx_rates WHERE currency <> 'KRW';
-         DELETE FROM sqlite_sequence WHERE name IN ('holdings', 'accounts', 'sectors', 'sector_groups', 'sector_changes');",
+         DELETE FROM sqlite_sequence WHERE name IN ('holdings', 'stocks', 'accounts', 'sectors', 'sector_groups', 'sector_changes');",
     )
     .await?;
     txn.commit().await?;

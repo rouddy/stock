@@ -8,7 +8,9 @@ use async_graphql::{Enum, SimpleObject};
 use sea_orm::{ColumnTrait, ConnectionTrait, EntityTrait, QueryFilter, QueryOrder, QuerySelect};
 use serde::Serialize;
 
-use crate::entity::{account, asset_class, fx_rate, holding, sector, sector_change, sector_group, sector_group_member, settings};
+use crate::entity::{
+    account, asset_class, fx_rate, holding, sector, sector_change, sector_group, sector_group_member, settings, stock,
+};
 
 pub const EQUITY: &str = "equity";
 
@@ -215,44 +217,23 @@ impl TryFrom<account::Model> for Account {
     }
 }
 
-/// 내부 계산용 보유 종목 (응답에는 summary::HoldingView를 쓴다)
+/// 종목 마스터 (모니터링 · 분류 · 목표 비중 · 태그 · 메모, 1종목 1행)
 #[derive(Debug, Clone)]
-pub struct Holding {
+pub struct Stock {
     pub id: i64,
     pub name: String,
     pub symbol: Option<String>,
-    pub owner: String,
-    /// None = 계좌 미지정
-    pub account_id: Option<i64>,
     pub asset_class: String,
     pub sector_id: Option<i64>,
-    pub currency: String,
-    pub quantity: Option<f64>,
-    pub price: Option<f64>,
-    pub market_value: f64,
     pub target_weight: Option<f64>,
     pub exposures: Vec<String>,
     pub strategy_tags: Vec<String>,
     pub note: Option<String>,
-    pub cost_basis: Option<f64>,
-    pub purchase_amount: Option<f64>,
-    pub unrealized_gain: Option<f64>,
-    pub return_rate: Option<f64>,
     pub updated_at: String,
 }
 
-impl Holding {
-    /// 계좌별로 나뉜 행을 같은 종목으로 묶는 키: 티커(저장 시 대문자), 없으면 종목명(대소문자 무시)
-    pub fn stock_key(&self) -> String {
-        match &self.symbol {
-            Some(symbol) => format!("symbol:{symbol}"),
-            None => format!("name:{}", self.name.trim().to_lowercase()),
-        }
-    }
-}
-
-impl From<holding::Model> for Holding {
-    fn from(m: holding::Model) -> Self {
+impl From<stock::Model> for Stock {
+    fn from(m: stock::Model) -> Self {
         let tags = |raw: &str| serde_json::from_str::<Vec<String>>(raw).unwrap_or_default();
         Self {
             exposures: tags(&m.exposures),
@@ -260,16 +241,45 @@ impl From<holding::Model> for Holding {
             id: m.id,
             name: m.name,
             symbol: m.symbol,
-            owner: m.owner,
-            account_id: m.account_id,
             asset_class: m.asset_class,
             sector_id: m.sector_id,
+            target_weight: m.target_weight,
+            note: m.note,
+            updated_at: m.updated_at,
+        }
+    }
+}
+
+/// 내부 계산용 보유 잔고 원장 (계좌별 1행; 응답에는 summary::HoldingView를 쓴다)
+#[derive(Debug, Clone)]
+pub struct Holding {
+    pub id: i64,
+    pub stock_id: i64,
+    pub owner: String,
+    /// None = 계좌 미지정
+    pub account_id: Option<i64>,
+    pub currency: String,
+    pub quantity: Option<f64>,
+    pub price: Option<f64>,
+    pub market_value: f64,
+    pub cost_basis: Option<f64>,
+    pub purchase_amount: Option<f64>,
+    pub unrealized_gain: Option<f64>,
+    pub return_rate: Option<f64>,
+    pub updated_at: String,
+}
+
+impl From<holding::Model> for Holding {
+    fn from(m: holding::Model) -> Self {
+        Self {
+            id: m.id,
+            stock_id: m.stock_id,
+            owner: m.owner,
+            account_id: m.account_id,
             currency: m.currency,
             quantity: m.quantity,
             price: m.price,
             market_value: m.market_value,
-            target_weight: m.target_weight,
-            note: m.note,
             cost_basis: m.cost_basis,
             purchase_amount: m.purchase_amount,
             unrealized_gain: m.unrealized_gain,
@@ -283,8 +293,8 @@ impl From<holding::Model> for Holding {
 #[derive(Debug, Clone, Serialize, SimpleObject)]
 pub struct SectorChange {
     pub id: i64,
-    pub holding_id: i64,
-    pub holding_name: String,
+    pub stock_id: i64,
+    pub stock_name: String,
     pub from_sector: Option<String>,
     pub to_sector: Option<String>,
     pub reason: String,
@@ -296,8 +306,8 @@ impl From<sector_change::Model> for SectorChange {
     fn from(m: sector_change::Model) -> Self {
         Self {
             id: m.id,
-            holding_id: m.holding_id,
-            holding_name: m.holding_name,
+            stock_id: m.stock_id,
+            stock_name: m.stock_name,
             from_sector: m.from_sector,
             to_sector: m.to_sector,
             reason: m.reason,
@@ -315,6 +325,7 @@ pub struct Portfolio {
     pub sectors: Vec<Sector>,
     pub sector_groups: Vec<SectorGroup>,
     pub accounts: Vec<Account>,
+    pub stocks: Vec<Stock>,
     pub holdings: Vec<Holding>,
 }
 
@@ -333,6 +344,10 @@ impl Portfolio {
 
     pub fn account(&self, id: i64) -> Option<&Account> {
         self.accounts.iter().find(|a| a.id == id)
+    }
+
+    pub fn stock(&self, id: i64) -> Option<&Stock> {
+        self.stocks.iter().find(|s| s.id == id)
     }
 }
 
@@ -405,6 +420,20 @@ pub async fn load_account<C: ConnectionTrait>(db: &C, id: i64) -> Result<Option<
     account::Entity::find_by_id(id).one(db).await?.map(TryInto::try_into).transpose()
 }
 
+pub async fn load_stock<C: ConnectionTrait>(db: &C, id: i64) -> Result<Option<Stock>> {
+    Ok(stock::Entity::find_by_id(id).one(db).await?.map(Into::into))
+}
+
+pub async fn load_stocks<C: ConnectionTrait>(db: &C) -> Result<Vec<Stock>> {
+    Ok(stock::Entity::find()
+        .order_by_asc(stock::Column::Id)
+        .all(db)
+        .await?
+        .into_iter()
+        .map(Into::into)
+        .collect())
+}
+
 pub async fn load_holding<C: ConnectionTrait>(db: &C, id: i64) -> Result<Option<Holding>> {
     Ok(holding::Entity::find_by_id(id).one(db).await?.map(Into::into))
 }
@@ -419,10 +448,10 @@ pub async fn load_holdings<C: ConnectionTrait>(db: &C) -> Result<Vec<Holding>> {
         .collect())
 }
 
-pub async fn load_sector_changes<C: ConnectionTrait>(db: &C, holding_id: Option<i64>, limit: u64) -> Result<Vec<SectorChange>> {
+pub async fn load_sector_changes<C: ConnectionTrait>(db: &C, stock_id: Option<i64>, limit: u64) -> Result<Vec<SectorChange>> {
     let mut query = sector_change::Entity::find().order_by_desc(sector_change::Column::Id);
-    if let Some(id) = holding_id {
-        query = query.filter(sector_change::Column::HoldingId.eq(id));
+    if let Some(id) = stock_id {
+        query = query.filter(sector_change::Column::StockId.eq(id));
     }
     Ok(query.limit(limit).all(db).await?.into_iter().map(Into::into).collect())
 }
@@ -435,6 +464,7 @@ pub async fn load_portfolio<C: ConnectionTrait>(db: &C) -> Result<Portfolio> {
         sectors: load_sectors(db).await?,
         sector_groups: load_sector_groups(db).await?,
         accounts: load_accounts(db).await?,
+        stocks: load_stocks(db).await?,
         holdings: load_holdings(db).await?,
     })
 }

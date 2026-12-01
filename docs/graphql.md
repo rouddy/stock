@@ -1,6 +1,6 @@
 # GraphQL API
 
-웹 대시보드가 쓰는 **읽기 전용** API 문서입니다. 데이터 변경은 [MCP 도구](mcp.md)로만 합니다.
+웹 대시보드가 쓰는 **읽기 전용** API 문서입니다. 데이터 변경은 REST API([server/README.md](../server/README.md#52-라우트))와 [MCP 도구](mcp.md)로 합니다.
 상태값·경고·목표 금액 계산 규칙은 [README의 데이터 규칙](../README.md#데이터-규칙)을 참고하세요.
 
 - [1. 개요](#1-개요)
@@ -74,22 +74,36 @@ curl -s -G http://127.0.0.1:8000/api/graphql \
 | Query | 인자 | 반환 | 대응 MCP 도구 |
 |---|---|---|---|
 | `summary` | — | `Summary!` | `get_portfolio_summary` |
-| `holdings` | `assetClass`, `sector`, `owner`, `query` (`String`), `accountId: Int`, `accountType: AccountType` (모두 선택) | `[HoldingView!]!` | `list_holdings` |
+| `stocks` | `assetClass`, `sector`, `query` (`String`), `held`, `hasTarget` (`Boolean`) (모두 선택) | `[StockView!]!` | `list_stocks` |
+| `holdings` | `stockId: Int`, `assetClass`, `sector`, `owner`, `query` (`String`), `accountId: Int`, `accountType: AccountType` (모두 선택) | `[HoldingView!]!` | `list_holdings` |
 | `accounts` | — | `[AccountView!]!` | `list_accounts` |
 | `strategy` | — | `Strategy!` | `get_strategy` |
-| `sectorChanges` | `holdingId: Int`, `limit: Int! = 50` | `[SectorChange!]!` | `get_sector_change_history` |
+| `sectorChanges` | `stockId: Int`, `limit: Int! = 50` | `[SectorChange!]!` | `get_sector_change_history` |
 
 ### summary
 
-현재 포트폴리오 상태 전체입니다: 총 평가액, 자산군·주 섹터별 현재 vs 목표(목표 금액, 차액, 상태), 섹터 그룹 합산 점검,
-소유자별·계좌별 합계, 보조 노출·전략 태그 집계, 상위 10개 종목(같은 종목은 계좌 합산), 경고. 필드 설명은 [4장](#4-주요-타입)을 보세요.
+현재 포트폴리오 상태 전체입니다: 총 평가액, 보유·모니터링 종목 수(`holdingCount`, `stockCount`, `unheldStockCount`), 자산군·주 섹터별 현재 vs 목표(목표 금액, 차액, 상태), 섹터 그룹 합산 점검,
+소유자별·계좌별 합계, 보조 노출·전략 태그 집계, 상위 10개 보유 종목(계좌 합산), 경고. 필드 설명은 [4장](#4-주요-타입)을 보세요.
 
-### holdings
+### stocks
 
-종목을 원화 평가액 내림차순으로 돌려줍니다. 종목은 **계좌별 한 행**입니다(같은 종목을 두 계좌에 보유하면 두 행).
+모니터링·목표 관리 종목(1종목 1행, 모든 계좌 보유분 합산 + 미보유 관심/목표 종목 포함)을 합산 평가액 내림차순(미보유는 목표 비중 내림차순)으로 돌려줍니다.
 
 | 인자 | 일치 방식 |
 |---|---|
+| `assetClass` | 자산군 코드 정확히 일치 (`equity`, `cash`, `gold`, `bond` 등, 대소문자 무시) |
+| `sector` | 주 섹터 이름 정확히 일치 (대소문자 무시) |
+| `held` | 보유 여부 (`true` = 보유 중만, `false` = 미보유 모니터링만) |
+| `hasTarget` | 종목 목표 비중(`targetWeight`) 설정 여부 |
+| `query` | 종목명·티커·메모·태그에 부분 일치 (대소문자 무시) |
+
+### holdings
+
+실제 보유 잔고를 원화 평가액 내림차순으로 돌려줍니다. **계좌별 한 행**입니다(같은 종목을 두 계좌에 보유하면 두 행).
+
+| 인자 | 일치 방식 |
+|---|---|
+| `stockId` | 소속 종목 id (`stocks.id`) 일치 |
 | `assetClass` | 자산군 코드 정확히 일치 (`equity`, `cash`, `gold`, `bond` 등, 대소문자 무시) |
 | `sector` | 주 섹터 이름 정확히 일치 (대소문자 무시). 다른 자산군 종목은 섹터가 없으므로 빠짐 |
 | `owner` | 소유자 정확히 일치 |
@@ -126,7 +140,7 @@ curl -s -G http://127.0.0.1:8000/api/graphql \
 | `settings` | `Settings` — 제목, 평가 기준일, 전략 개정일, 한도 규칙, 전략 메모 |
 | `fxRates` | `[FxRate]` — 통화별 1 단위당 KRW. KRW가 맨 앞 |
 | `totalValue`, `equityValue` | 가족 전체 / 주식 위험자산 원화 평가액 |
-| `holdingCount` | 종목 행 수 (같은 종목을 여러 계좌에 나눠 보유하면 계좌마다 1개) |
+| `holdingCount`, `stockCount`, `unheldStockCount` | 계좌별 보유 행 수, 전체 모니터링 종목 수, 미보유 모니터링 종목 수 |
 | `assetClasses` | `[AssetClassView]` — 자산군별 현재 vs 목표 |
 | `assetClassTargetSum`, `sectorTargetSum` | 목표 합계 (100이 아니면 `CONFIG` 경고) |
 | `sectors` | `[SectorView]` — 주 섹터별 현재 vs 목표 |
@@ -164,11 +178,25 @@ curl -s -G http://127.0.0.1:8000/api/graphql \
 `weightInEquity`는 구성 섹터의 위험자산 내 비중 합입니다. `targetWeight`·`maxWeight`는 없을 수 있고,
 `status`는 상한 초과(`OVER_MAX`)를 먼저 보고 그다음 목표 ± `settings.rebalanceBandPp`로 판정합니다.
 
+### StockView
+
+모니터링·목표 관리 종목(1종목 1행, 모든 계좌 합산 + 미보유 포함).
+
+| 필드 | 설명 |
+|---|---|
+| `id`, `name`, `symbol`, `note` | 종목 id(`stocks.id`)와 기본 정보 (`symbol`은 대문자) |
+| `assetClass`, `assetClassName`, `sector` | 대분류·주 섹터 (`sector`는 equity만) |
+| `held`, `holdingCount`, `holdingIds`, `accounts` | 보유 여부, 보유 행 수(0이면 미보유), 보유 행 id 목록, 보유 계좌 표시 이름 |
+| `valueKrw`, `weight`, `weightInEquity` | 합산 원화 평가액(미보유면 0), 가족 전체 비중, 위험자산 내 비중 |
+| `targetWeight`, `targetValue`, `gapValue`, `diffPp`, `status` | 종목 목표 비중, 목표 금액, 부족액(양수=부족), 차이, 상태 |
+| `exposures`, `strategyTags` | 보조 노출, 전략 태그 |
+| `updatedAt` | 마지막 수정 시각 (UTC) |
+
 ### HoldingView
 
 | 필드 | 설명 |
 |---|---|
-| `id`, `name`, `symbol`, `owner`, `note` | 기본 정보 (`symbol`은 대문자) |
+| `id`, `stockId`, `name`, `symbol`, `owner`, `note` | 보유 행 id, 소속 종목 id(`stocks.id`), 기본 정보 (`symbol`은 대문자) |
 | `accountId`, `account`, `accountType` | 보유 계좌 id, 표시 이름(`미래에셋증권 ISA 123-45-678901`), 종류. 계좌 미지정이면 모두 `null` |
 | `assetClass`, `assetClassName` | 자산군 코드와 이름 |
 | `sector` | 주 섹터 이름. equity가 아니거나 미분류면 `null` |
@@ -265,8 +293,9 @@ query Dashboard($changeLimit: Int!) {
     topHoldings { name weight holdingIds }
     alerts { level message }
   }
-  holdings { id name symbol owner accountId account assetClassName sector valueKrw weight }
-  sectorChanges(limit: $changeLimit) { holdingName fromSector toSector reason changedAt }
+  stocks { id name symbol assetClass sector held valueKrw weight targetWeight gapValue status }
+  holdings { id stockId name symbol owner accountId account assetClassName sector valueKrw weight }
+  sectorChanges(limit: $changeLimit) { stockName fromSector toSector reason changedAt }
 }
 ```
 
@@ -317,7 +346,7 @@ query Dashboard($changeLimit: Int!) {
 
 ```graphql
 query History($id: Int!) {
-  sectorChanges(holdingId: $id, limit: 10) { fromSector toSector reason changedAt }
+  sectorChanges(stockId: $id, limit: 10) { fromSector toSector reason changedAt }
 }
 ```
 
@@ -498,10 +527,14 @@ type FxRate {
 }
 
 """
-보유 종목(계좌별 한 행) + 환산 금액·비중
+보유 잔고(계좌별 한 행) + 환산 금액·비중
 """
 type HoldingView {
   id: Int!
+  """
+  소속 종목 id (stocks.id)
+  """
+  stockId: Int!
   name: String!
   symbol: String
   owner: String!
@@ -534,7 +567,13 @@ type HoldingView {
   주식 위험자산 내 비중(%) — equity 자산군만
   """
   weightInEquity: Float
+  """
+  소속 종목의 목표 비중 (가족 전체 대비 %)
+  """
   targetWeight: Float
+  """
+  소속 종목 합산 비중 − 종목 목표 비중 (%p)
+  """
   diffPp: Float
   exposures: [String!]!
   strategyTags: [String!]!
@@ -574,9 +613,38 @@ type Query {
   """
   summary: Summary!
   """
-  보유 종목 (계좌별 한 행, 평가액 내림차순). 모든 필터는 선택이며 대소문자를 구분하지 않는다.
+  종목 목록 (1종목 1행, 모든 계좌 보유분 합산 + 미보유 모니터링 종목 포함). 모든 필터는 선택이며 대소문자를 구분하지 않는다.
+  """
+  stocks(
+    """
+    자산군 code (equity, cash, gold, bond 등)
+    """
+    assetClass: String,
+    """
+    주 섹터 이름
+    """
+    sector: String,
+    """
+    보유 여부 필터 (true=보유 중만, false=미보유 모니터링만)
+    """
+    held: Boolean,
+    """
+    종목 목표 비중 설정 여부 필터
+    """
+    hasTarget: Boolean,
+    """
+    종목명·티커·메모·태그 부분 일치
+    """
+    query: String
+  ): [StockView!]!
+  """
+  보유 잔고 (계좌별 한 행, 평가액 내림차순). 모든 필터는 선택이며 대소문자를 구분하지 않는다.
   """
   holdings(
+    """
+    종목 id (stocks.id)
+    """
+    stockId: Int,
     """
     자산군 code (equity, cash, gold, bond 등)
     """
@@ -613,7 +681,7 @@ type Query {
   """
   주 섹터 변경 이력 (최신순)
   """
-  sectorChanges(holdingId: Int, limit: Int! = 50): [SectorChange!]!
+  sectorChanges(stockId: Int, limit: Int! = 50): [SectorChange!]!
 }
 
 """
@@ -640,8 +708,8 @@ type Sector {
 """
 type SectorChange {
   id: Int!
-  holdingId: Int!
-  holdingName: String!
+  stockId: Int!
+  stockName: String!
   fromSector: String
   toSector: String
   reason: String!
@@ -705,6 +773,9 @@ type SectorView {
   maxWeight: Float
   tolerancePp: Float!
   status: Status!
+  """
+  이 섹터에서 현재 보유 중인 종목 이름
+  """
   holdings: [String!]!
 }
 
@@ -768,6 +839,67 @@ enum Status {
 }
 
 """
+종목(모니터링 · 분류 · 목표 관리, 1종목 1행). 모든 계좌의 보유분을 합산하며 미보유 종목도 포함한다.
+"""
+type StockView {
+  id: Int!
+  name: String!
+  symbol: String
+  assetClass: String!
+  assetClassName: String!
+  sector: String
+  """
+  보유 여부 (연결된 보유 행이 1건 이상이고 평가액/수량이 0보다 큼)
+  """
+  held: Boolean!
+  """
+  연결된 계좌별 보유 행 수 (0이면 미보유 모니터링 종목)
+  """
+  holdingCount: Int!
+  """
+  연결된 보유 행 id 목록 (평가액 내림차순)
+  """
+  holdingIds: [Int!]!
+  """
+  보유 계좌 표시 이름 목록 (중복 제거)
+  """
+  accounts: [String!]!
+  """
+  합산 원화 평가액 (미보유면 0)
+  """
+  valueKrw: Float!
+  """
+  가족 전체 대비 현재 비중(%)
+  """
+  weight: Float!
+  """
+  주식 위험자산 내 비중(%) — equity 자산군만
+  """
+  weightInEquity: Float
+  """
+  Level 3 종목 목표 비중 (가족 전체 대비 %)
+  """
+  targetWeight: Float
+  """
+  종목 목표 금액 (= 가족 전체 × 종목 목표 비중)
+  """
+  targetValue: Float
+  """
+  목표 금액 − 현재 평가액 (양수면 부족/매수 여력, 음수면 초과)
+  """
+  gapValue: Float
+  """
+  현재 비중 − 종목 목표 비중 (%p)
+  """
+  diffPp: Float
+  status: Status!
+  exposures: [String!]!
+  strategyTags: [String!]!
+  note: String
+  updatedAt: String!
+}
+
+"""
 목표 설정 전체
 """
 type Strategy {
@@ -788,7 +920,18 @@ type Summary {
   fxRates: [FxRate!]!
   totalValue: Float!
   equityValue: Float!
+  """
+  계좌별 보유 행 수
+  """
   holdingCount: Int!
+  """
+  전체 관리·모니터링 종목 수 (보유 + 미보유)
+  """
+  stockCount: Int!
+  """
+  미보유 모니터링 종목 수
+  """
+  unheldStockCount: Int!
   assetClasses: [AssetClassView!]!
   assetClassTargetSum: Float!
   sectors: [SectorView!]!
@@ -815,7 +958,7 @@ type Summary {
 
 """
 보조 노출/전략 태그 집계. 같은 종목이 여러 태그에 중복 포함되므로 합계는 100%가 아니다.
-holdings는 종목명 목록이며, 여러 계좌에 나눠 보유한 종목도 한 번만 나온다.
+holdings는 현재 보유 중인 종목명 목록이며, 여러 계좌에 나눠 보유한 종목도 한 번만 나온다.
 """
 type TagView {
   tag: String!
@@ -829,11 +972,11 @@ type TagView {
 """
 type TopHolding {
   """
-  평가액이 가장 큰 행의 id
+  종목 id (stocks.id)
   """
   id: Int!
   """
-  합산한 행 id 전체 (평가액 내림차순)
+  합산한 보유 행 id 전체 (평가액 내림차순)
   """
   holdingIds: [Int!]!
   name: String!
