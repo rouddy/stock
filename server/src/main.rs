@@ -8,6 +8,9 @@
 //! 공통 옵션:
 //!   --db <path>                    SQLite 파일 경로 (Rocket.toml의 database_path 대신 사용)
 
+mod allocation_plan;
+mod kb;
+mod research;
 mod db;
 mod entity;
 mod graphql;
@@ -128,7 +131,7 @@ async fn run(cli: Cli) -> Result<()> {
             let (_, config) = load_config(cli.db)?;
             let db = db::connect(&config.database_path).await?;
             eprintln!("[db] {}", config.database_path.display());
-            mcp::run_stdio(&db).await
+            mcp::run_stdio(&db, &kb::Kb::new(&config.database_path)).await
         }
         "seed" => {
             let (_, config) = load_config(cli.db)?;

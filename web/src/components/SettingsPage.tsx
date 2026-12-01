@@ -8,6 +8,7 @@ import {
   type StockView,
 } from '../api'
 import { fmtKrw, fmtPct, fmtPp } from '../format'
+import { KbConnection } from './KbConnection'
 import { Card } from './Cards'
 import { SegmentedBar } from './Charts'
 import { LevelBadge, StatusBadge } from './StatusBadge'
@@ -17,9 +18,9 @@ const EQUITY = 'equity'
 const CODE_RE = /^[a-z0-9_]+$/
 const UNCLASSIFIED_FILTER = '__unclassified__'
 
-type SettingsTabId = 'allocation'
+type SettingsTabId = 'allocation' | 'kb'
 
-const SETTINGS_TABS: { id: SettingsTabId; label: string }[] = [{ id: 'allocation', label: '자산배분' }]
+const SETTINGS_TABS: { id: SettingsTabId; label: string }[] = [{ id: 'allocation', label: '자산배분' }, { id: 'kb', label: 'KB증권 연결' }]
 
 function slotOf(index: number): number {
   return index < 8 ? index + 1 : 8
@@ -1777,14 +1778,16 @@ export function SettingsPage({
   const [activeTab, setActiveTab] = useState<SettingsTabId>('allocation')
   const [dirtyAc, setDirtyAc] = useState(false)
   const [dirtySec, setDirtySec] = useState(false)
+  const [visitedKb, setVisitedKb] = useState(false)
+  const [dirtyKb, setDirtyKb] = useState(false)
   const [dirtyStocks, setDirtyStocks] = useState(false)
   const [filterAssetClass, setFilterAssetClass] = useState('')
   const [filterSector, setFilterSector] = useState('')
   const stocksSectionRef = useRef<HTMLDivElement>(null)
 
   useEffect(() => {
-    onDirtyChange(dirtyAc || dirtySec || dirtyStocks)
-  }, [dirtyAc, dirtySec, dirtyStocks, onDirtyChange])
+    onDirtyChange(dirtyAc || dirtySec || dirtyStocks || dirtyKb)
+  }, [dirtyAc, dirtySec, dirtyStocks, dirtyKb, onDirtyChange])
 
   useEffect(() => {
     if (filterAssetClass && !data.strategy.assetClasses.some((a) => a.code === filterAssetClass)) {
@@ -1826,14 +1829,14 @@ export function SettingsPage({
             aria-selected={activeTab === tab.id}
             aria-controls={`panel-${tab.id}`}
             className={`tab-btn ${activeTab === tab.id ? 'active' : ''}`}
-            onClick={() => setActiveTab(tab.id)}
+            onClick={() => { setActiveTab(tab.id); if (tab.id === 'kb') setVisitedKb(true) }}
           >
             {tab.label}
           </button>
         ))}
       </div>
 
-      {activeTab === 'allocation' && (
+      <div hidden={activeTab !== 'allocation'}>
         <div role="tabpanel" id="panel-allocation" aria-labelledby="tab-allocation" className="settings-panel">
           <AssetClassEditor
             data={data}
@@ -1859,7 +1862,10 @@ export function SettingsPage({
             sectionRef={stocksSectionRef}
           />
         </div>
-      )}
+      </div>
+      {visitedKb && <div hidden={activeTab !== 'kb'} role="tabpanel" id="panel-kb" aria-labelledby="tab-kb">
+        <KbConnection onDirtyChange={setDirtyKb} />
+      </div>}
     </div>
   )
 }

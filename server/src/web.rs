@@ -317,7 +317,9 @@ async fn save_stocks_allocation(db: &State<DatabaseConnection>, data: Data<'_>) 
 // ───────────────────────── MCP (Streamable HTTP) ─────────────────────────
 
 /// Origin 검증(DNS rebinding 방지)과 선택적 Bearer 토큰 인증
-pub struct McpAccess;
+pub struct McpAccess {
+    kb_allowed: bool,
+}
 
 fn origin_allowed(origin: &str, extra: &[String]) -> bool {
     if extra.iter().any(|o| o.trim_end_matches('/') == origin.trim_end_matches('/')) {
@@ -361,8 +363,81 @@ impl<'r> FromRequest<'r> for McpAccess {
                 return Outcome::Error((Status::Unauthorized, "invalid or missing bearer token"));
             }
         }
-        Outcome::Success(McpAccess)
+        let authenticated = cfg.mcp_token.as_deref().is_some_and(|v| !v.is_empty());
+        let local_host = |host: &str| matches!(host, "localhost" | "127.0.0.1" | "[::1]" | "::1");
+        let local_request = req.rocket().config().address.is_loopback()
+            && req.remote().is_some_and(|addr| addr.ip().is_loopback())
+            && req.host().is_some_and(|host| local_host(host.domain().as_str()))
+            && req.headers().get_one("Origin").is_none_or(|origin| {
+                reqwest::Url::parse(origin)
+                    .ok()
+                    .is_some_and(|url| url.host_str().is_some_and(local_host))
+            });
+        Outcome::Success(McpAccess {
+            kb_allowed: authenticated || local_request,
+        })
     }
+}
+
+struct KbAccess;
+
+#[rocket::async_trait]
+impl<'r> FromRequest<'r> for KbAccess {
+    type Error = &'static str;
+    async fn from_request(req: &'r Request<'_>) -> request::Outcome<Self, Self::Error> {
+        match req.guard::<McpAccess>().await {
+            Outcome::Success(access) if access.kb_allowed => Outcome::Success(Self),
+            Outcome::Error(error) => Outcome::Error(error),
+            _ => Outcome::Error((Status::Forbidden, "KB 연결에는 로컬 접속이나 서버 인증이 필요합니다")),
+        }
+    }
+}
+
+#[get("/integrations/kb")]
+async fn kb_status(_access: KbAccess, db: &State<DatabaseConnection>) -> JsonApiResult {
+    let status = crate::kb::Kb::status(db)
+        .await
+        .map_err(|_| (Status::InternalServerError, "KB 연결 상태 조회 실패".into()))?;
+    to_json_response(&status)
+}
+
+#[post("/integrations/kb", format = "application/json", data = "<data>")]
+async fn kb_save(
+    _access: KbAccess,
+    db: &State<DatabaseConnection>,
+    kb: &State<crate::kb::Kb>,
+    data: Data<'_>,
+) -> JsonApiResult {
+    let bytes = data
+        .open(4.kibibytes())
+        .into_bytes()
+        .await
+        .map_err(|_| (Status::BadRequest, "본문 읽기 실패".into()))?;
+    if !bytes.is_complete() {
+        return Err((Status::PayloadTooLarge, "요청 크기 초과".into()));
+    }
+    let keys =
+        serde_json::from_slice(&bytes).map_err(|_| (Status::BadRequest, "App Key와 App Secret을 입력하세요".into()))?;
+    let status = kb
+        .connect(db, keys)
+        .await
+        .map_err(|e| (Status::BadRequest, e.to_string()))?;
+    to_json_response(&status)
+}
+
+#[post("/integrations/kb/test")]
+async fn kb_test(_access: KbAccess, db: &State<DatabaseConnection>, kb: &State<crate::kb::Kb>) -> JsonApiResult {
+    let status = kb.test(db).await.map_err(|e| (Status::BadRequest, e.to_string()))?;
+    to_json_response(&status)
+}
+
+#[delete("/integrations/kb")]
+async fn kb_disconnect(_access: KbAccess, db: &State<DatabaseConnection>, kb: &State<crate::kb::Kb>) -> JsonApiResult {
+    let status = kb
+        .disconnect(db)
+        .await
+        .map_err(|_| (Status::InternalServerError, "KB 연결 해제 실패".into()))?;
+    to_json_response(&status)
 }
 
 pub enum McpResponse {
@@ -390,13 +465,18 @@ impl<'r> Responder<'r, 'static> for McpResponse {
 }
 
 #[post("/mcp", data = "<data>")]
-async fn mcp_post(_access: McpAccess, db: &State<DatabaseConnection>, data: Data<'_>) -> McpResponse {
+async fn mcp_post(
+    access: McpAccess,
+    kb: &State<crate::kb::Kb>,
+    db: &State<DatabaseConnection>,
+    data: Data<'_>,
+) -> McpResponse {
     let body = match data.open(4.mebibytes()).into_string().await {
         Ok(s) if s.is_complete() => s.into_inner(),
         Ok(_) => return McpResponse::Error(Status::PayloadTooLarge, "request body too large".into()),
         Err(e) => return McpResponse::Error(Status::BadRequest, e.to_string()),
     };
-    match mcp::handle_raw(db.inner(), &body).await {
+    match mcp::handle_raw(db.inner(), access.kb_allowed.then_some(kb.inner()), &body).await {
         Some(json) => McpResponse::Json(json),
         None => McpResponse::Accepted,
     }
@@ -431,6 +511,7 @@ pub fn build(figment: Figment, config: AppConfig, db: DatabaseConnection) -> Roc
     let rocket = rocket::custom(figment)
         .manage(graphql::build_schema(db.clone()))
         .manage(db)
+        .manage(crate::kb::Kb::new(&config.database_path))
         .manage(config)
         .mount(
             "/api",
@@ -439,6 +520,10 @@ pub fn build(figment: Figment, config: AppConfig, db: DatabaseConnection) -> Roc
                 graphql_get,
                 graphiql,
                 health,
+                kb_status,
+                kb_save,
+                kb_test,
+                kb_disconnect,
                 import_xlsx_upload,
                 import_xlsx_json,
                 api_upsert_accounts,
@@ -497,6 +582,75 @@ mod tests {
         let _ = std::fs::remove_file(path);
         let _ = std::fs::remove_file(format!("{}-wal", path.display()));
         let _ = std::fs::remove_file(format!("{}-shm", path.display()));
+    }
+
+    #[tokio::test]
+    async fn kb_settings_auth_and_secret_free_status() {
+        use rocket::http::Header;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("kb.db");
+        let (figment, cfg) = crate::load_config(Some(path.clone())).unwrap();
+        let db = crate::db::connect(&path).await.unwrap();
+        let client = Client::tracked(build(
+            figment,
+            AppConfig {
+                mcp_token: Some("test-admin".into()),
+                ..cfg
+            },
+            db,
+        ))
+        .await
+        .unwrap();
+        let auth = || Header::new("Authorization", "Bearer test-admin");
+        assert_eq!(
+            client.get("/api/integrations/kb").dispatch().await.status(),
+            Status::Unauthorized
+        );
+        let res = client.get("/api/integrations/kb").header(auth()).dispatch().await;
+        assert_eq!(res.status(), Status::Ok);
+        let value: Value = serde_json::from_str(&res.into_string().await.unwrap()).unwrap();
+        assert_eq!(value, json!({"configured":false,"verified_at":null}));
+        let res = client
+            .post("/api/integrations/kb")
+            .header(auth())
+            .header(ContentType::JSON)
+            .body(r#"{"app_key":false,"app_secret":"secret-must-not-echo"}"#)
+            .dispatch()
+            .await;
+        assert_eq!(res.status(), Status::BadRequest);
+        assert!(!res.into_string().await.unwrap().contains("secret-must-not-echo"));
+        assert_eq!(
+            client
+                .post("/api/integrations/kb/test")
+                .header(auth())
+                .dispatch()
+                .await
+                .status(),
+            Status::BadRequest
+        );
+        assert_eq!(
+            client
+                .delete("/api/integrations/kb")
+                .header(auth())
+                .header(Header::new("Origin", "https://other.example"))
+                .dispatch()
+                .await
+                .status(),
+            Status::Forbidden
+        );
+        let req = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"query_kb","arguments":{"kind":"fx"}}});
+        let res = client
+            .post("/mcp")
+            .header(auth())
+            .body(req.to_string())
+            .dispatch()
+            .await
+            .into_string()
+            .await
+            .unwrap();
+        let data: Value = serde_json::from_str(&res).unwrap();
+        assert_eq!(data["result"]["isError"], true);
+        assert!(res.contains("등록하세요"));
     }
 
     #[tokio::test]

@@ -322,7 +322,7 @@ pub struct Summary {
     pub alerts: Vec<Alert>,
 }
 
-fn value_krw(p: &Portfolio, h: &Holding) -> f64 {
+pub(crate) fn value_krw(p: &Portfolio, h: &Holding) -> f64 {
     h.market_value * p.fx(&h.currency).unwrap_or(0.0)
 }
 

@@ -17,6 +17,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/002_accounts.sql"),        // user_version 2: 계좌 테이블, holdings.account_id
     include_str!("../migrations/003_holding_details.sql"), // user_version 3: 매입단가, 매입금액, 평가손익, 수익률
     include_str!("../migrations/004_stocks.sql"),          // user_version 4: stocks 마스터 테이블과 holdings 원장 분리
+    include_str!("../migrations/005_kb_connection.sql"),
 ];
 
 pub async fn connect(path: &Path) -> Result<DatabaseConnection> {

@@ -1286,3 +1286,13 @@ tr.row-unclassified td:first-child {
 :focus-visible {
   outline: 2px solid var(--series-1);
 }
+
+.kb-connection { max-width: 36rem; }
+.kb-connection form, .kb-connection label { display: grid; gap: .5rem; }
+.kb-connection form { gap: 1rem; }
+.kb-connection label { font-weight: 600; }
+.kb-connection input {
+  width: 100%; min-width: 0; box-sizing: border-box; padding: .65rem .8rem;
+  font: inherit; color: inherit; background: var(--surface-1); border: 1px solid var(--border); border-radius: .5rem;
+}
+.kb-actions { display: flex; gap: .5rem; flex-wrap: wrap; }

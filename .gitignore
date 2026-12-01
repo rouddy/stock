@@ -3,3 +3,5 @@
 /server/data/*.db-*
 /web/node_modules
 /web/dist
+
+*.kb-key

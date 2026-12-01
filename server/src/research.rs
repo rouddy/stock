@@ -1,0 +1,268 @@
+//! 운용사 공개 보유내역과 로컬 섹터 목표를 같은 분모로 비교한다.
+use crate::{kb, model, summary};
+use anyhow::{Context, Result, ensure};
+use sea_orm::DatabaseConnection;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::collections::BTreeMap;
+
+#[derive(Serialize)]
+pub struct Benchmark {
+    pub symbol: &'static str,
+    objective: &'static str,
+    holdings_url: &'static str,
+}
+
+pub const FUNDS: &[Benchmark] = &[
+    Benchmark {
+        symbol: "SOXX",
+        objective: "미국 상장 반도체 기업, 반도체 설계·제조·장비",
+        holdings_url: "https://www.ishares.com/us/products/239705/ishares-semiconductor-etf/latest-holdings.csv",
+    },
+    Benchmark {
+        symbol: "ICLN",
+        objective: "글로벌 청정에너지 전환, 재생에너지 생산과 관련 기술·장비",
+        holdings_url: "https://www.ishares.com/us/products/239738/ishares-global-clean-energy-etf/latest-holdings.csv",
+    },
+    Benchmark {
+        symbol: "IVV",
+        objective: "미국 대형주 전반, S&P 500 시장 대표 지수",
+        holdings_url: "https://www.ishares.com/us/products/239726/ishares-core-sp-500-etf/latest-holdings.csv",
+    },
+];
+
+pub fn sector<'a>(p: &'a model::Portfolio, name: &str) -> Result<&'a model::Sector> {
+    p.sectors
+        .iter()
+        .find(|s| s.name.eq_ignore_ascii_case(name.trim()))
+        .context("등록된 주 섹터를 지정하세요")
+}
+pub fn sector_budget(p: &model::Portfolio, s: &model::Sector) -> Result<f64> {
+    Ok(p.asset_class(model::EQUITY).context("equity 자산군 누락")?.target_weight * s.target_weight / 100.0)
+}
+
+struct Holding {
+    name: String,
+    symbol: String,
+    exchange: String,
+    weight: Option<f64>,
+}
+struct Basket {
+    date: String,
+    stocks: Vec<Holding>,
+    other_weight: f64,
+    missing_weights: usize,
+}
+
+fn parse_csv(bytes: &[u8]) -> Result<Basket> {
+    let mut csv = csv::ReaderBuilder::new()
+        .has_headers(false)
+        .flexible(true)
+        .trim(csv::Trim::All)
+        .from_reader(bytes);
+    let mut records = csv.records();
+    let mut date = None;
+    let headers = loop {
+        let row = records.next().context("ETF CSV 열 제목을 찾을 수 없습니다")??;
+        match row.get(0) {
+            Some("Fund Holdings as of") => {
+                date = row
+                    .get(1)
+                    .and_then(|d| chrono::NaiveDate::parse_from_str(d, "%b %e, %Y").ok())
+            }
+            Some("Ticker") => break row,
+            _ => (),
+        }
+    };
+    let index = |key: &str| {
+        headers
+            .iter()
+            .position(|v| v == key)
+            .with_context(|| format!("ETF CSV 필드 누락: {key}"))
+    };
+    let (name, weight, class, exchange) = (
+        index("Name")?,
+        index("Weight (%)").or_else(|_| index("Market Weight"))?,
+        index("Asset Class")?,
+        index("Exchange")?,
+    );
+    let mut stocks = Vec::new();
+    let mut other_weight = 0.0;
+    let mut missing_weights = 0;
+    for record in records {
+        let row = record?;
+        if row.len() == 1 && !stocks.is_empty() {
+            break;
+        }
+        ensure!(row.len() == headers.len(), "ETF 보유내역 행의 열 수가 다릅니다");
+        let weight = match &row[weight] {
+            "-" | "--" | "" | "N/A" => {
+                missing_weights += 1;
+                None
+            }
+            raw => {
+                let w: f64 = raw.parse().context("ETF 편입 비중 형식 오류")?;
+                ensure!(w.is_finite(), "ETF 편입 비중 오류");
+                Some(w)
+            }
+        };
+        if row[class].eq_ignore_ascii_case("equity") {
+            stocks.push(Holding {
+                symbol: row[0].to_ascii_uppercase(),
+                name: row[name].into(),
+                exchange: row[exchange].into(),
+                weight,
+            });
+        } else if let Some(w) = weight {
+            other_weight += w;
+        }
+    }
+    ensure!(!stocks.is_empty(), "ETF 주식 보유내역이 비어 있습니다");
+    Ok(Basket {
+        date: date.context("ETF 보유내역 기준일 누락")?.to_string(),
+        stocks,
+        other_weight,
+        missing_weights,
+    })
+}
+
+// 거래소가 다른 동명 티커를 같은 주식으로 취급하지 않는다.
+fn local_symbol(h: &Holding) -> Option<String> {
+    if h.symbol == "-" || h.symbol.is_empty() {
+        return None;
+    }
+    let ex = h.exchange.to_ascii_uppercase();
+    let suffix = if ex.contains("NASDAQ") || ex.contains("NYSE") || ex.contains("NEW YORK STOCK EXCHANGE") || ex.contains("CBOE")
+    {
+        ""
+    } else if ex.contains("TOKYO") {
+        ".T"
+    } else if ex.contains("KOSDAQ") {
+        ".KQ"
+    } else if ex.contains("KOREA") {
+        ".KS"
+    } else if ex.contains("SHANGHAI") {
+        ".SS"
+    } else if ex.contains("SHENZHEN") {
+        ".SZ"
+    } else {
+        return None;
+    };
+    Some(format!("{}{suffix}", h.symbol))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Comparison {
+    sector: String,
+    etf: String,
+    offset: Option<usize>,
+    limit: Option<usize>,
+}
+
+fn benchmark(input: &str) -> Result<(String, Value)> {
+    if let Some(fund) = FUNDS.iter().find(|f| f.symbol.eq_ignore_ascii_case(input.trim())) {
+        return Ok((fund.holdings_url.to_owned(), serde_json::to_value(fund)?));
+    }
+    // 항상 동일한 운용사 호스트와 고정 파일명으로 요청한다. 자격증명을 보내지 않는다.
+    let product = input
+        .trim()
+        .trim_end_matches('/')
+        .strip_prefix("https://www.ishares.com/us/products/")
+        .context("지원 ETF 코드 또는 iShares 미국 상품 페이지 주소를 지정하세요")?;
+    let (id, slug) = product.split_once('/').context("iShares 상품 경로 오류")?;
+    ensure!(
+        id.len() == 6
+            && id.bytes().all(|v| v.is_ascii_digit())
+            && !slug.is_empty()
+            && slug.len() <= 160
+            && slug.bytes().all(|v| v.is_ascii_alphanumeric() || v == b'-'),
+        "iShares 상품 경로 오류"
+    );
+    let product_url = format!("https://www.ishares.com/us/products/{id}/{slug}");
+    let url = format!("{product_url}/latest-holdings.csv");
+    Ok((url.clone(), json!({"product_url":product_url,"holdings_url":url})))
+}
+
+pub async fn compare(db: &DatabaseConnection, args: Comparison) -> Result<Value> {
+    let (url, fund) = benchmark(&args.etf)?;
+    let limit = args.limit.unwrap_or(50);
+    ensure!((1..=200).contains(&limit), "limit은 1~200입니다");
+    let p = model::load_portfolio(db).await?;
+    let s = sector(&p, &args.sector)?;
+    let response = kb::http_client().get(url).send().await?;
+    let basket = parse_csv(&kb::limited_body(response, 4 * 1024 * 1024).await?)?;
+    let budget = sector_budget(&p, s)?;
+    let stocks: Vec<_> = summary::stock_views(&p)
+        .into_iter()
+        .filter(|row| row.sector.as_deref() == Some(&s.name))
+        .collect();
+    let mut values = BTreeMap::<i64, f64>::new();
+    for h in &p.holdings {
+        if p.stock(h.stock_id).is_some_and(|stock| stock.sector_id == Some(s.id)) {
+            *values.entry(h.stock_id).or_default() += summary::value_krw(&p, h);
+        }
+    }
+    let total: f64 = values.values().sum();
+    let mut members: BTreeMap<String, (&str, Option<f64>)> = BTreeMap::new();
+    let mut rows = Vec::new();
+    for holding in &basket.stocks {
+        if let Some(key) = local_symbol(holding) {
+            let row = members.entry(key).or_insert((&holding.name, Some(0.0)));
+            row.1 = row.1.zip(holding.weight).map(|(sum, w)| sum + w);
+        } else {
+            rows.push(json!({"name":holding.name,"symbol":holding.symbol,"exchange":holding.exchange,"etf_weight":holding.weight,"match_status":"unresolved","current_sector_weight":null,"target_sector_weight":null,"diff_pp":null}));
+        }
+    }
+    for stock in &stocks {
+        let matched = stock.symbol.as_ref().and_then(|key| members.remove(key));
+        let weight = matched.and_then(|(_, weight)| weight);
+        let target = stock.target_weight.filter(|_| budget > 0.0).map(|w| 100.0 * w / budget);
+        rows.push(json!({"name":stock.name,"symbol":stock.symbol,"id":stock.id,"held":stock.held,"etf_weight":weight,
+            "match_status":if matched.is_some(){"matched"}else{"portfolio_only"},
+            "current_sector_weight":(total>0.0).then(||100.0*values.get(&stock.id).copied().unwrap_or(0.0)/total),"target_sector_weight":target,
+            "diff_pp":target.zip(weight).map(|(t,w)|t-w)}));
+    }
+    for (symbol, (name, weight)) in members {
+        rows.push(json!({"name":name,"symbol":symbol,"etf_weight":weight,"match_status":"etf_only",
+            "tracked_stock_id":p.stocks.iter().find(|s|s.symbol.as_ref()==Some(&symbol)).map(|s|s.id),
+            "current_sector_weight":(total>0.0).then_some(0),"target_sector_weight":(budget>0.0).then_some(0),"diff_pp":weight.filter(|_|budget>0.0).map(|v|-v)}));
+    }
+    rows.sort_by(|a, b| {
+        b["etf_weight"]
+            .as_f64()
+            .unwrap_or(-1.0)
+            .total_cmp(&a["etf_weight"].as_f64().unwrap_or(-1.0))
+    });
+    let count = rows.len();
+    let offset = args.offset.unwrap_or(0);
+    Ok(
+        json!({"source":"iShares","benchmark":fund,"as_of":basket.date,"valuation_date":p.settings.valuation_date,
+        "sector":s.name,"description":s.description,"non_equity_weight":basket.other_weight,"missing_weight_count":basket.missing_weights,"count":count,
+        "next_offset":offset.checked_add(limit).filter(|v|*v<count),"rows":rows.into_iter().skip(offset).take(limit).collect::<Vec<_>>() }),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn unpublished_weights_and_product_urls() {
+        let csv=b"Fund Holdings as of,\"Nov 27, 2026\"\nTicker,Name,Asset Class,Exchange,Market Weight\nAAA,Company,Equity,NASDAQ,-\nUSD,Cash,Cash,-,2.1\n";
+        let basket = parse_csv(csv).unwrap();
+        assert_eq!(basket.missing_weights, 1);
+        assert!(basket.stocks[0].weight.is_none());
+        let product = "https://www.ishares.com/us/products/239705/ishares-semiconductor-etf";
+        assert_eq!(benchmark(product).unwrap().0, format!("{product}/latest-holdings.csv"));
+        assert!(benchmark("https://example.com/us/products/239705/fund").is_err());
+        assert!(benchmark(&format!("{product}/../file")).is_err());
+    }
+    #[test]
+    fn csv_preserves_date_cash_and_exchange() {
+        let b=parse_csv(b"Demo ETF\nFund Holdings as of,\"Nov 27, 2026\"\nTicker,Name,Sector,Asset Class,Exchange,Weight (%)\nAAA,\"AA, Inc\",IT,Equity,NASDAQ,95.3\nUSD,Cash,Cash,Cash,-,4.7\n").unwrap();
+        assert_eq!(b.date, "2026-11-27");
+        assert_eq!(local_symbol(&b.stocks[0]).as_deref(), Some("AAA"));
+        assert_eq!(b.other_weight, 4.7);
+        assert!(parse_csv(b"<html>maintenance</html>").is_err());
+    }
+}

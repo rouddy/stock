@@ -135,7 +135,7 @@ flowchart LR
     subgraph proc["stock-portfolio 프로세스"]
         web["web.rs<br/>Rocket 라우트·MCP 인증"]
         gql["graphql.rs<br/>Query (읽기 전용)"]
-        mcp["mcp.rs<br/>JSON-RPC·도구 14개"]
+        mcp["mcp.rs<br/>JSON-RPC·도구 19개"]
         summary["summary.rs<br/>비중·상태·경고 계산"]
         ops["ops.rs<br/>쓰기 작업·검증·트랜잭션"]
         model["model.rs<br/>도메인 타입·전체 로딩"]
@@ -198,6 +198,8 @@ flowchart LR
 | `POST` | `/api/allocation/asset-classes` | `save_asset_classes` | 대분류(자산군) 추가·수정·삭제 일괄 저장 |
 | `POST` | `/api/allocation/sectors` | `save_sectors` | 주 섹터 추가·수정·삭제 일괄 저장 |
 | `POST` | `/api/allocation/stocks` | `save_stocks_allocation` | 종목별 대분류·주 섹터·목표 비중 일괄 저장 |
+| `GET/POST/DELETE` | `/api/integrations/kb` | KB 연결 설정 | 상태 조회 / 토큰 발급 확인 후 키 쌍 저장 / 연결 해제 |
+| `POST` | `/api/integrations/kb/test` | KB 연결 확인 | 저장된 키로 환율 조회, 성공 시 확인 시각 갱신 |
 | `POST` | `/mcp` | `mcp_post` | MCP JSON-RPC. `McpAccess` 가드(Origin → 토큰), 본문 최대 4 MiB |
 | `GET`, `DELETE` | `/mcp` | `mcp_get`, `mcp_delete` | `405` |
 | `GET` | `/<path..>` | `FileServer` (rank 10) | `static_dir`의 정적 파일. 빌드 결과가 없으면 `/`에 안내 페이지(`web_missing`) |
@@ -224,7 +226,7 @@ flowchart LR
 
 ## 6. 데이터베이스 스키마
 
-스키마의 원본은 [migrations/](migrations/)의 SQL([001_init.sql](migrations/001_init.sql), [002_accounts.sql](migrations/002_accounts.sql), [003_holding_details.sql](migrations/003_holding_details.sql), [004_stocks.sql](migrations/004_stocks.sql))이고, [src/entity/](src/entity/)는 이를 SeaORM에 옮겨 적은 것입니다.
+스키마의 원본은 [migrations/](migrations/)의 SQL([001_init.sql](migrations/001_init.sql), [002_accounts.sql](migrations/002_accounts.sql), [003_holding_details.sql](migrations/003_holding_details.sql), [004_stocks.sql](migrations/004_stocks.sql), [005_kb_connection.sql](migrations/005_kb_connection.sql))이고, [src/entity/](src/entity/)는 이를 SeaORM에 옮겨 적은 것입니다.
 
 ### 6.1 ERD
 
@@ -355,6 +357,10 @@ erDiagram
 | `rebalance_band_pp` | REAL | | `5` | 자산군·섹터·그룹 기본 허용 범위(%p) |
 | `notes` | TEXT | | `''` | 전략 원칙·점검 규칙 (markdown) |
 | `updated_at` | TEXT | | `datetime('now')` | 마지막 수정 시각 |
+
+#### kb_connection — KB증권 연결
+
+`id=1` 단일 행의 `sealed` 열에 App Key와 App Secret을 AES-256-GCM으로 봉인해 저장합니다. `verified_at`은 마지막 연결 확인 시각(UTC)입니다. 상태 조회 응답에는 `configured`와 `verified_at`만 포함됩니다. 최초 저장 때 생성되는 `<DB 파일>.kb-key`를 DB와 함께 복구할 수 있도록 접근 권한을 제한해 따로 백업하세요. 파일을 잃어버리면 설정에서 새 키 쌍을 등록할 수 있습니다. 액세스 토큰은 프로세스 메모리에만 캐시하며, HTTP와 stdio는 요청 시 DB의 현재 연결을 확인합니다.
 
 #### fx_rates — 환율
 
@@ -546,6 +552,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/002_accounts.sql"),        // user_version 2: 계좌 테이블, holdings.account_id
     include_str!("../migrations/003_holding_details.sql"), // user_version 3: 매입단가, 매입금액, 평가손익, 수익률
     include_str!("../migrations/004_stocks.sql"),          // user_version 4: stocks 마스터 테이블과 holdings 원장 분리
+    include_str!("../migrations/005_kb_connection.sql"),  // user_version 5: KB증권 연결
 ];
 ```
 
@@ -555,6 +562,7 @@ const MIGRATIONS: &[&str] = &[
 | 2 | [002_accounts.sql](migrations/002_accounts.sql) | `accounts` 테이블, `holdings.account_id`(FK, NULL 허용) + 인덱스. 기존 종목은 모두 계좌 미지정 |
 | 3 | [003_holding_details.sql](migrations/003_holding_details.sql) | `holdings` 테이블에 `cost_basis`, `purchase_amount`, `unrealized_gain`, `return_rate` 컬럼 추가 |
 | 4 | [004_stocks.sql](migrations/004_stocks.sql) | `stocks` 마스터 테이블 신설, `holdings`를 계좌별 보유 잔고 원장(`stock_id` FK, `ON DELETE RESTRICT`)으로 분리, `sector_changes`를 `stock_id`/`stock_name` 기준으로 이관 |
+| 5 | [005_kb_connection.sql](migrations/005_kb_connection.sql) | KB 연결 정보와 확인 시각 |
 
 **규칙**
 

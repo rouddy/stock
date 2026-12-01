@@ -52,7 +52,7 @@ web.rs (Rocket 라우트, AppConfig, McpAccess 가드)
 - **요청마다 전체를 다시 읽습니다.** `model::load_portfolio`가 테이블 전체를 읽고 `summary::compute`가 메모리에서 환산·집계·경고를 계산합니다. 캐시가 없으므로 다른 프로세스(stdio MCP)가 쓴 내용도 다음 요청에 바로 보입니다.
 - **쓰기 역할 분리**:
   - **사실(원장) 데이터**(계좌 CRUD, 시세·환율·평가 기준일, 보유 잔고 원장 CRUD)은 **REST API(`/api/accounts`, `/api/market-data`, `/api/holdings`) 전용**이며 MCP에 노출하지 않습니다.
-  - **MCP**는 조회(6개), 모니터링·목표 종목(`upsert_stocks`, `delete_stocks`), 전략·설정(`upsert_*`, `delete_strategy_items`, `update_settings` — `valuation_date` 제외), 증권사 엑셀 동기화(`import_holdings_xlsx` — 기존 등록 계좌만 허용, `dry_run` 지원)만 제공합니다.
+  - **MCP**는 조회(10개, KB 조회·ETF 비교·배분안 미리보기 포함), 모니터링·목표 종목(`upsert_stocks`, `delete_stocks`), 전략·설정(`apply_sector_allocation`, `upsert_*`, `delete_strategy_items`, `update_settings` — `valuation_date` 제외), 증권사 엑셀 동기화(`import_holdings_xlsx` — 기존 등록 계좌만 허용, `dry_run` 지원)만 제공합니다.
   - 웹 설정 화면은 `/api/allocation/*` 및 `/api/stocks`를 사용합니다. GraphQL은 `EmptyMutation`으로 읽기 전용을 유지합니다.
 - **종목(`stocks`)과 보유 잔고(`holdings`) 분리**: `stocks`는 1종목 1행(모니터링·분류·목표·태그·메모, 미보유 종목 포함), `holdings`는 계좌별 보유 잔고 팩트(`stock_id NOT NULL REFERENCES stocks(id) ON DELETE RESTRICT`). `delete_stocks`는 보유 주식이 0일 때만 성공합니다.
 - **응답 타입은 MCP와 GraphQL이 공유합니다.** `summary.rs`·`model.rs`의 구조체는 serde(MCP, snake_case)와 `SimpleObject`(GraphQL, camelCase)를 함께 derive하므로 필드 하나를 추가하면 양쪽에 나타납니다. Rust 문서 주석(`///`)이 GraphQL description이 됩니다.

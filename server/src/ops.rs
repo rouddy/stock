@@ -157,7 +157,7 @@ pub async fn upsert_stocks(db: &DatabaseConnection, items: Vec<StockInput>) -> R
     Ok(WriteResult { ids, warnings })
 }
 
-async fn upsert_stock_in_txn<C: ConnectionTrait>(db: &C, input: StockInput, warnings: &mut Vec<String>) -> Result<i64> {
+pub(crate) async fn upsert_stock_in_txn<C: ConnectionTrait>(db: &C, input: StockInput, warnings: &mut Vec<String>) -> Result<i64> {
     let all_stocks = model::load_stocks(db).await?;
     let req_symbol = input
         .symbol
@@ -2058,7 +2058,7 @@ mod tests {
             .unwrap()
             .try_get_by_index(0)
             .unwrap();
-        assert_eq!(ver, 4);
+        assert_eq!(ver, 5);
 
         let stocks = model::load_stocks(&db).await.unwrap();
         let holdings = model::load_holdings(&db).await.unwrap();

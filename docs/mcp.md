@@ -17,7 +17,7 @@
 
 - **도구(tools)만 제공합니다.** resources, prompts, sampling 같은 다른 MCP 기능은 없습니다.
 - **실제 매매·주문 기능은 없습니다.** 포트폴리오 현황 조회와 종목(모니터링·분류·목표)·자산배분 전략 관리, 증권사 엑셀 잔고 동기화를 제공합니다.
-- 읽기 도구 6개와 쓰기 도구 8개가 있습니다. 쓰기 도구는 호출 하나가 하나의 DB 트랜잭션이라, 중간에 실패하면 그 호출의 변경이 모두 취소됩니다.
+- 읽기 도구 10개와 쓰기 도구 9개가 있습니다. 쓰기 도구는 호출 하나가 하나의 DB 트랜잭션이라, 중간에 실패하면 그 호출의 변경이 모두 취소됩니다.
 - **사실(원장) 데이터와 전략 데이터의 분리**: 계좌 등록·삭제, 시세·환율·평가 기준일 직접 갱신, 보유 잔고 수량/평가액 직접 수정·삭제는 MCP에서 제공하지 않으며 REST API(`/api/accounts`, `/api/market-data`, `/api/holdings`)로 처리합니다.
 - 세션을 쓰지 않습니다(stateless). 요청마다 독립적으로 처리합니다.
 
@@ -138,7 +138,7 @@ curl -s -X POST http://127.0.0.1:8000/mcp \
 |---|---|
 | `initialize` | 프로토콜 버전 협상, `capabilities: { tools: { listChanged: false } }`, `serverInfo`, `instructions`(사용 안내문) 응답 |
 | `ping` | `{}` |
-| `tools/list` | 도구 14개의 이름·제목·설명·입력 스키마(JSON Schema)·annotations |
+| `tools/list` | 도구 19개의 이름·제목·설명·입력 스키마(JSON Schema)·annotations |
 | `tools/call` | 도구 실행 ([6장](#6-도구-레퍼런스)) |
 | `resources/list`, `resources/templates/list`, `prompts/list` | 빈 목록 (광고하지 않지만 일부 클라이언트가 호출하므로) |
 | `notifications/*` 등 id 없는 메시지 | 처리 없이 무시 |
@@ -195,6 +195,11 @@ curl -s -X POST http://127.0.0.1:8000/mcp \
 
 | 도구 | 종류 | annotations | 요약 |
 |---|---|---|---|
+| [`query_kb`](#query_kb) | 읽기 | readOnly, openWorld | KB증권의 시세·기업개요·잔고·환율 조회 |
+| [`list_etf_benchmarks`](#list_etf_benchmarks) | 읽기 | readOnly | 비교 ETF 목록과 투자 목적 |
+| [`compare_sector_etf`](#compare_sector_etf) | 읽기 | readOnly, openWorld | 운용사 보유내역과 섹터 내 현재·목표 비중 비교 |
+| [`preview_sector_allocation`](#preview_sector_allocation) | 읽기 | readOnly | 섹터 내부 % 변경안과 전체 자산 기준 환산값 |
+| [`apply_sector_allocation`](#apply_sector_allocation) | 쓰기 | | 승인한 변경안을 재검증 후 일괄 저장 |
 | [`get_portfolio_summary`](#get_portfolio_summary) | 읽기 | readOnly | 현재 상태 전체 계산 결과 |
 | [`list_stocks`](#list_stocks) | 읽기 | readOnly | 모니터링·목표 종목 목록 (보유 + 미보유, 합산 비중·부족액) |
 | [`list_holdings`](#list_holdings) | 읽기 | readOnly | 계좌별 보유 잔고 목록 + 필터 |
@@ -210,9 +215,50 @@ curl -s -X POST http://127.0.0.1:8000/mcp \
 | [`delete_strategy_items`](#delete_strategy_items) | 쓰기 | destructive, idempotent | 자산군·섹터·그룹 삭제 |
 | [`update_settings`](#update_settings) | 쓰기 | idempotent | 제목, 전략 개정일, 한도 규칙, 메모 (`valuation_date` 제외) |
 
-모든 도구에 `openWorldHint: false`(외부 시스템과 통신하지 않음)가 붙어 있습니다.
+`query_kb`와 `compare_sector_etf`는 서버에서 외부 HTTPS 요청을 보내므로 `openWorldHint: true`입니다. 두 도구 모두 포트폴리오 데이터를 읽기만 합니다.
 
 > **MCP에서 제공하지 않는 작업 (REST API 전용)**: 계좌 등록·삭제(`/api/accounts`), 시세·환율·평가 기준일 갱신(`/api/market-data`), 보유 잔고 직접 추가·수정·삭제(`/api/holdings`)는 사실(원장) 데이터 보호를 위해 REST API로만 제공합니다. 자세한 경로는 [server/README.md 5.2](../server/README.md#52-라우트)를 보세요.
+
+### query_kb
+
+설정 → **KB증권 연결**에서 개인 Open API의 App Key와 App Secret을 입력하고 **연결 확인 및 저장**을 누릅니다. 서버는 토큰 발급에 성공한 키 쌍만 저장합니다. 교체에 실패하면 기존 연결로 계속 조회할 수 있습니다. 저장 후 **연결 테스트**는 환율 조회를 실행합니다. **연결 해제**는 이 포트폴리오에서 자격증명을 제거합니다. 증권사 측 키 폐기는 KB 포털에서 진행합니다. [KB 개발 가이드](https://openapi.kbsec.com/guide_b2c)
+
+HTTP에서 로컬 바인드·루프백 접속 외에는 설치 시 설정한 `mcp_token`으로 인증해야 KB 기능을 쓸 수 있습니다. 원격 브라우저는 HTTPS 및 허용 Origin을 설정하세요. 서버에서 국내 IP로 KB 운영 서버에 접속할 수 있어야 합니다. stdio는 웹과 같은 DB 경로와 같은 보호 키 파일을 사용합니다. [KB 접속 정책](https://openapi.kbsec.com/intro)
+
+| `kind` | 추가 인자 | KB 조회 |
+|---|---|---|
+| `candidates` | 없음 | 국내 당일 거래대금 상위 30종목 IVU10210 |
+| `company` | `symbol` | 국내 기업개요 IVM10050 |
+| `quote` | `symbol`, 선택 `exchange` | 국내 IVU10140, 해외 GSS10030 |
+| `fx` | 없음 | 환율종합 IVA60190 |
+| `domestic_balance` | 선택 `next_key` | 인증 계좌 국내 보유주식 SSQM1801 |
+| `overseas_balance` | 선택 `next_key` | 인증 계좌 해외주식 잔고평가 SPQM2226 |
+
+예를 들어 `{"kind":"quote","symbol":"005930"}`, `{"kind":"quote","symbol":"MSFT","exchange":"NAS"}`를 사용할 수 있습니다. 국내 코드는 `.KS`, `.KQ` 접미사를 허용합니다. 거래소 기본값은 `KRX`이며, 해외 코드는 NAS, NYS, AMX, HKS, SHS, SZS, TSE, HSX, HNX입니다. 응답에는 `source`, `tr`, UTC 조회 시각 `retrieved_at`, KB 업무 응답 `data`가 들어갑니다. 잔고에 다음 키가 있으면 같은 종류로 다음 페이지를 조회합니다. 서버 조회 시각과 원천 시세의 기준 시각은 구분해서 표시하세요. 라이브 조회 결과와 로컬 원장의 평가 기준일은 각각 유지됩니다.
+
+### list_etf_benchmarks
+
+인자 없이 `benchmarks[]`의 종목 코드, 투자 목적, 운용사 CSV 주소를 조회합니다. 기본 목록은 SOXX(반도체), ICLN(청정에너지), IVV(미국 대형주)입니다. 같은 보유내역 CSV를 제공하는 다른 iShares 미국 상품은 공식 상품 페이지 주소를 `compare_sector_etf.etf`로 전달할 수 있습니다. 에이전트는 섹터 설명과 후보의 투자 목적을 비교해 벤치마크 선택 근거를 제시합니다.
+
+### compare_sector_etf
+
+예시 입력은 `{"sector":"AI Infrastructure","etf":"SOXX","limit":50,"offset":0}`입니다. `sector`, `etf`는 필수입니다. 매 호출 시 서버가 운용사 공개 보유내역을 읽습니다. `as_of`는 ETF 기준일, `valuation_date`는 포트폴리오 평가 기준일입니다. `rows[]`에 종목별 `current_sector_weight`, `target_sector_weight`, `etf_weight`, `diff_pp`(섹터 내부 목표 − ETF 편입 비중)를 반환합니다. 분모가 0이거나 목표가 없으면 해당 값은 null입니다. 운용사가 비중을 미공시한 종목은 비중과 차이를 null로 표시하며, 전체 미공시 행 수는 `missing_weight_count`에 담습니다. 주식 이외 자산의 공시 비중 합계는 `non_equity_weight`로 표시합니다. 비교 비중은 ETF 전체를 분모로 유지합니다. [운용사 보유내역 예시](https://www.ishares.com/us/products/239705/ishares-semiconductor-etf/latest-holdings.csv)
+
+`match_status`는 `matched`, `portfolio_only`, `etf_only`, `unresolved` 중 하나입니다. 식별할 수 없는 거래소·티커의 비중은 미확인 상태로 남깁니다. ETF에만 포함된 종목은 새 후보로 검토하고, `tracked_stock_id`가 있으면 다른 섹터에 이미 등록된 종목인지 확인하세요. `limit` 기본 50, 최대 200이며 `next_offset`이 null이면 마지막 페이지입니다.
+
+### preview_sector_allocation
+
+`sector`와 `stocks[]`를 입력합니다. 기존 종목은 `id`, 신규 종목은 `name`과 `symbol`을 사용합니다. 각 항목의 `weight_in_sector`는 해당 섹터 **내부**의 목표 %입니다. 변경 대상만 보내며, 생략한 기존 목표도 합계 검증에 포함합니다. 섹터 예산에 여유를 남길 수 있습니다. 변경 후 합계가 예산을 넘으면 줄일 종목도 함께 제안하세요.
+
+```json
+{"sector":"전력망","stocks":[{"id":12,"weight_in_sector":60},{"name":"후보 B","symbol":"BBB","weight_in_sector":40}]}
+```
+
+예를 들어 주식 목표 80%, 전력망 목표 25%에서 위 변경은 가족 전체 목표 12%와 8%가 됩니다. 응답의 `changes[]`에는 각 종목의 변경 전후 전체·섹터 내부 목표가 있으며, `unallocated_weight_in_sector`는 남은 섹터 예산입니다. 사용자에게 변경안과 근거를 보여주고 승인을 받습니다.
+
+### apply_sector_allocation
+
+승인받은 미리보기 입력에 응답의 `preview_id`를 추가해 호출합니다. 서버는 현재 DB를 기준으로 변경안을 다시 계산하고 일치하는 변경만 하나의 트랜잭션으로 반영합니다. 성공 결과에는 `saved_ids[]`와 `warnings[]`가 추가됩니다. 예산·대상·기존 목표가 바뀌어 변경안이 달라지면 다시 미리보기 후 승인을 받습니다. 사용자 확인은 MCP 호스트가 담당하며 `preview_id`는 변경안 일치 검사에 사용합니다. 관심 등록만 승인한 경우에는 목표를 생략한 `upsert_stocks`를 호출합니다.
 
 ### get_portfolio_summary
 
@@ -590,6 +636,8 @@ Level 2 주 섹터의 목표(주식 위험자산 내부 %)·점검 상한·설�
 
 | 요청 예 | 도구 호출 |
 |---|---|
+| "전력망 섹터에 편입할 후보를 찾아줘" | `get_strategy` → `list_etf_benchmarks` 및 `query_kb` → 후보별 근거 확인 → 관심 등록 승인 후 `upsert_stocks` |
+| "반도체 ETF와 비교해서 조정안을 보여줘" | `compare_sector_etf` → `preview_sector_allocation` → 사용자가 승인한 경우 `apply_sector_allocation` |
 | "TSMC를 AI Infrastructure에 목표 비중 4%로 관심 종목에 추가해줘" | `upsert_stocks` (새 미보유 모니터링 종목) |
 | "관심 종목 중 아직 안 산 것들 부족액 보여줘" | `list_stocks` (`held: false`) |
 | "전량 매도해서 보유가 0인 종목 정리해줘" | `list_stocks` (`held: false`) → `delete_stocks` |

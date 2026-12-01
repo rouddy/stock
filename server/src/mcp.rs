@@ -15,7 +15,7 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
 use crate::summary::{self, HoldingFilter, StockFilter};
-use crate::{model, ops};
+use crate::{model, ops, kb::Kb};
 
 const SUPPORTED_PROTOCOL_VERSIONS: &[&str] = &["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
 
@@ -30,7 +30,9 @@ const INSTRUCTIONS: &str = "가족 투자 포트폴리오의 현황을 조회하
 - 역할 경계(사실 데이터 보호): 계좌 등록/삭제, 시세·환율·평가 기준일 직접 갱신, 보유 잔고 직접 수정/삭제는 MCP에서 불가능하며 REST API(/api/accounts, /api/market-data, /api/holdings)로 처리해야 합니다.\n\
 - 증권사 엑셀(.xlsx) 자동 동기화: 이미 등록된 계좌의 잔고는 import_holdings_xlsx로 반영할 수 있습니다(먼저 dry_run: true로 미리보기 권장, 새 계좌 자동 생성은 불가).\n\
 - 주식 종목은 주 섹터 하나에만 속하고, 다른 사업 노출은 exposures 태그로만 기록합니다(중복 합산 금지).\n\
-- 전략 원칙과 점검 규칙은 get_strategy 결과의 settings.notes에 있으니 조언 전에 확인하세요.";
+- 전략 원칙과 점검 규칙은 get_strategy 결과의 settings.notes에 있으니 조언 전에 확인하세요.\n\
+- 후보 근거는 query_kb, ETF 비교는 list_etf_benchmarks → compare_sector_etf를 사용하세요. 조회 기준일과 출처를 표시하세요.\n\
+- 관심종목만 등록할지 비중도 조정할지 사용자에게 확인하세요. 섹터 내 % 변경은 preview_sector_allocation 결과를 제시하고 사용자가 승인한 동일 입력과 preview_id로 apply_sector_allocation을 호출하세요.";
 
 // ───────────────────────── JSON-RPC ─────────────────────────
 
@@ -39,7 +41,7 @@ fn error_response(id: Value, code: i64, message: &str) -> Value {
 }
 
 /// 원문 메시지 하나(또는 배치)를 처리한다. 응답할 것이 없으면(알림 등) None.
-pub async fn handle_raw(db: &DatabaseConnection, raw: &str) -> Option<String> {
+pub async fn handle_raw(db: &DatabaseConnection, kb: Option<&Kb>, raw: &str) -> Option<String> {
     let parsed: Value = match serde_json::from_str(raw) {
         Ok(v) => v,
         Err(e) => return Some(error_response(Value::Null, -32700, &format!("Parse error: {e}")).to_string()),
@@ -49,18 +51,18 @@ pub async fn handle_raw(db: &DatabaseConnection, raw: &str) -> Option<String> {
         Value::Array(items) => {
             let mut responses = Vec::new();
             for item in items {
-                if let Some(r) = handle_message(db, item).await {
+                if let Some(r) = handle_message(db, kb, item).await {
                     responses.push(r);
                 }
             }
             (!responses.is_empty()).then_some(Value::Array(responses))
         }
-        single => handle_message(db, single).await,
+        single => handle_message(db, kb, single).await,
     };
     out.map(|v| v.to_string())
 }
 
-async fn handle_message(db: &DatabaseConnection, msg: Value) -> Option<Value> {
+async fn handle_message(db: &DatabaseConnection, kb: Option<&Kb>, msg: Value) -> Option<Value> {
     let Value::Object(obj) = msg else {
         return Some(error_response(Value::Null, -32600, "Invalid Request"));
     };
@@ -80,7 +82,7 @@ async fn handle_message(db: &DatabaseConnection, msg: Value) -> Option<Value> {
         "initialize" => Ok(initialize(&params)),
         "ping" => Ok(json!({})),
         "tools/list" => Ok(json!({ "tools": tool_definitions() })),
-        "tools/call" => tools_call(db, &params).await,
+        "tools/call" => tools_call(db, kb, &params).await,
         // 광고하지 않은 기능이지만 일부 클라이언트가 호출하므로 빈 목록으로 응답한다.
         "resources/list" => Ok(json!({ "resources": [] })),
         "resources/templates/list" => Ok(json!({ "resourceTemplates": [] })),
@@ -110,7 +112,7 @@ fn initialize(params: &Value) -> Value {
     })
 }
 
-async fn tools_call(db: &DatabaseConnection, params: &Value) -> Result<Value, (i64, String)> {
+async fn tools_call(db: &DatabaseConnection, kb: Option<&Kb>, params: &Value) -> Result<Value, (i64, String)> {
     let name = params
         .get("name")
         .and_then(Value::as_str)
@@ -119,7 +121,7 @@ async fn tools_call(db: &DatabaseConnection, params: &Value) -> Result<Value, (i
         None | Some(Value::Null) => json!({}),
         Some(v) => v.clone(),
     };
-    match run_tool(db, name, args).await {
+    match run_tool(db, kb, name, args).await {
         None => Err((-32602, format!("Unknown tool: {name}"))),
         Some(Ok(value)) => Ok(json!({
             "content": [{ "type": "text", "text": value.to_string() }],
@@ -194,8 +196,20 @@ struct McpSettingsArgs {
 }
 
 /// None이면 알 수 없는 도구
-async fn run_tool(db: &DatabaseConnection, name: &str, args: Value) -> Option<Result<Value>> {
+async fn run_tool(db: &DatabaseConnection, kb: Option<&Kb>, name: &str, args: Value) -> Option<Result<Value>> {
     Some(match name {
+        "query_kb" => {
+            async {
+                let kb = kb.context("원격 KB 조회에는 인증된 MCP 연결이 필요합니다")?;
+                kb.query(db, parse(args)?).await
+            }
+            .await
+        }
+        "list_etf_benchmarks" => Ok(json!({"benchmarks":crate::research::FUNDS})),
+        "compare_sector_etf" => async { crate::research::compare(db, parse(args)?).await }.await,
+        "preview_sector_allocation" | "apply_sector_allocation" => {
+            async { crate::allocation_plan::run(db, parse(args)?, name == "apply_sector_allocation").await }.await
+        }
         "get_portfolio_summary" => get_portfolio_summary(db).await,
         "list_stocks" => list_stocks(db, args).await,
         "list_holdings" => list_holdings(db, args).await,
@@ -340,7 +354,32 @@ fn tool_definitions() -> Value {
     let nullable_string = |desc: &str| json!({ "type": ["string", "null"], "description": desc });
     let string_array = |desc: &str| json!({ "type": "array", "items": { "type": "string" }, "description": desc });
 
+    let plan_properties = json!({
+        "sector":{"type":"string","description":"등록된 주 섹터 이름"},
+        "stocks":{"type":"array","minItems":1,"maxItems":200,"items":{
+            "type":"object","additionalProperties":false,"required":["weight_in_sector"],
+            "oneOf":[{"required":["id"],"not":{"anyOf":[{"required":["name"]},{"required":["symbol"]}]}},{"required":["symbol","name"],"not":{"required":["id"]}}],
+            "properties":{"id":{"type":"integer"},"name":{"type":"string"},"symbol":{"type":"string"},
+                "weight_in_sector":{"type":"number","minimum":0,"maximum":100,"description":"해당 섹터 내부의 목표 %"}}
+        }}
+    });
+    let mut apply_properties = plan_properties.clone();
+    apply_properties["preview_id"] = json!({"type":"string","description":"사용자가 검토한 변경안의 preview_id"});
+    let external_read = json!({"readOnlyHint":true,"openWorldHint":true});
     Value::Array(vec![
+        json!({"name":"query_kb","title":"KB증권 투자정보 조회",
+            "description":"서버에 등록한 키로 KB증권을 조회한다. candidates는 국내 거래대금 상위 30개, company는 국내 기업개요, quote는 국내·해외 현재가, fx는 환율, domestic_balance 및 overseas_balance는 인증된 계좌 잔고 한 페이지. quote/company는 symbol 필수, 해외 현재가는 exchange도 지정한다. 연속 잔고는 응답의 다음키를 next_key로 전달한다. 원장에는 쓰지 않는다.",
+            "inputSchema":{"type":"object","additionalProperties":false,"required":["kind"],"properties":{
+                "kind":{"type":"string","enum":["candidates","company","quote","fx","domestic_balance","overseas_balance"]},
+                "symbol":{"type":"string"},"exchange":{"type":"string","enum":["KRX","NAS","NYS","AMX","HKS","SHS","SZS","TSE","HSX","HNX"]},"next_key":{"type":"string","maxLength":512}
+            }},"annotations":external_read}),
+        json!({"name":"list_etf_benchmarks","title":"비교 ETF 목록","description":"지원하는 ETF의 투자 목적과 운용사 보유내역 출처를 읽고 섹터 설명과 유사한 ETF를 고른다.","inputSchema":{"type":"object","properties":{}},"annotations":read_only()}),
+        json!({"name":"compare_sector_etf","title":"ETF와 섹터 구성 비교","description":"iShares의 공개 CSV를 조회해 섹터 안의 현재·목표 비중과 ETF 편입 비중을 비교한다. ETF에만 있는 종목도 반환한다. 기준일과 미매칭 항목을 확인하고 조정을 제안한다.",
+            "inputSchema":{"type":"object","additionalProperties":false,"required":["sector","etf"],"properties":{"sector":{"type":"string"},"etf":{"type":"string","description":"벤치마크 코드 또는 iShares 미국 상품 페이지 HTTPS 주소"},"limit":{"type":"integer","minimum":1,"maximum":200},"offset":{"type":"integer","minimum":0}}},"annotations":external_read}),
+        json!({"name":"preview_sector_allocation","title":"섹터 내 목표 변경 미리보기","description":"기존 종목은 id, 신규 종목은 name과 symbol을 지정한다. 섹터 내부 %를 전체 기준으로 환산하고 기존·신규 목표, 미배정 비중과 preview_id를 반환한다. 변경하지 않는 종목은 생략한다.",
+            "inputSchema":{"type":"object","required":["sector","stocks"],"additionalProperties":false,"properties":plan_properties},"annotations":read_only()}),
+        json!({"name":"apply_sector_allocation","title":"승인한 섹터 목표 적용","description":"사용자가 승인한 미리보기와 동일한 sector, stocks, preview_id를 받아 한 트랜잭션으로 반영한다. 미리보기 전제가 바뀌면 새 승인이 필요하다.",
+            "inputSchema":{"type":"object","required":["sector","stocks","preview_id"],"additionalProperties":false,"properties":apply_properties},"annotations":write(false,false)}),
         json!({
             "name": "get_portfolio_summary",
             "title": "포트폴리오 현황 요약",
@@ -591,7 +630,7 @@ fn tool_definitions() -> Value {
 
 /// 표준 입력에서 줄 단위 JSON-RPC 메시지를 읽고 표준 출력으로 응답한다.
 /// stdout에는 MCP 메시지만 써야 하므로 로그는 stderr로 보낸다.
-pub async fn run_stdio(db: &DatabaseConnection) -> Result<()> {
+pub async fn run_stdio(db: &DatabaseConnection, kb: &Kb) -> Result<()> {
     eprintln!("[stock-portfolio] MCP stdio 서버 시작");
     let mut lines = BufReader::new(tokio::io::stdin()).lines();
     let mut stdout = tokio::io::stdout();
@@ -599,7 +638,7 @@ pub async fn run_stdio(db: &DatabaseConnection) -> Result<()> {
         if line.trim().is_empty() {
             continue;
         }
-        if let Some(response) = handle_raw(db, &line).await {
+        if let Some(response) = handle_raw(db, Some(kb), &line).await {
             stdout.write_all(response.as_bytes()).await?;
             stdout.write_all(b"\n").await?;
             stdout.flush().await?;
@@ -614,7 +653,7 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     async fn rpc(db: &DatabaseConnection, req: Value) -> Value {
-        let raw = handle_raw(db, &req.to_string()).await.expect("응답 필요");
+        let raw = handle_raw(db, None, &req.to_string()).await.expect("응답 필요");
         serde_json::from_str(&raw).unwrap()
     }
 
@@ -635,7 +674,7 @@ mod tests {
             .iter()
             .map(|t| t["name"].as_str().unwrap().to_string())
             .collect();
-        assert_eq!(names.len(), 14);
+        assert_eq!(names.len(), 19);
         for removed in ["upsert_accounts", "delete_accounts", "update_market_data", "upsert_holdings", "delete_holdings"] {
             assert!(!names.contains(&removed.to_string()), "제거되어야 할 도구가 남아 있음: {removed}");
             let res = rpc(
