@@ -1335,6 +1335,9 @@ pub async fn apply_import<C: ConnectionTrait>(
                 Some(sid) => sid,
                 None => {
                     let ac = h.asset_class.clone().unwrap_or_else(|| EQUITY.into());
+                    if ac == "gold" {
+                        db.execute_unprepared("INSERT OR IGNORE INTO asset_classes(code,name,sort_order) VALUES('gold','금',4)").await?;
+                    }
                     let sector_id = if ac == EQUITY {
                         h.sector_name.as_deref().and_then(|sec_name| {
                             db_sectors

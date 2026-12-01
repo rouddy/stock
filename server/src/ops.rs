@@ -383,18 +383,67 @@ pub struct StockAllocationInput {
 /// 종목의 자산군·주 섹터(·목표 비중) 배분만 일괄 변경한다.
 /// 보유 잔고(시세·수량·평가액)는 건드리지 않으며, 주 섹터 변경 시 사유 검증 및 변경 이력 기록 규칙을 지킨다.
 pub async fn update_stock_allocations(db: &DatabaseConnection, items: Vec<StockAllocationInput>) -> Result<WriteResult> {
+    let txn = db.begin().await?;
+    let result = allocations_in_txn(&txn, items).await?;
+    txn.commit().await?;
+    Ok(result)
+}
+
+/// 자녀 전용 종목의 통합 분류를 처음 저장할 때 부모 원장에 전략용 종목을 만든다.
+pub async fn update_combined_allocations(
+    db: &DatabaseConnection,
+    mut items: Vec<StockAllocationInput>,
+    combined: &model::Portfolio,
+) -> Result<WriteResult> {
+    let txn = db.begin().await?;
+    for item in &mut items {
+        if item.id >= 0 {
+            continue;
+        }
+        let source = combined.stock(item.id).context("통합 종목이 변경되었습니다. 새로고침하세요")?;
+        let existing = model::load_stocks(&txn).await?;
+        if let Some(stock) = existing.iter().find(|s| crate::family::same_stock(s, source)) {
+            item.id = stock.id;
+        } else {
+            // 최초 통합 편집도 기존 섹터에서 출발해 변경 사유와 이력을 같은 트랜잭션에서 처리한다.
+            let initial_class = if source.asset_class == crate::family::UNASSIGNED {
+                let code = item.asset_class.trim().to_ascii_lowercase();
+                if code == crate::family::UNASSIGNED || combined.asset_class(&code).is_none() {
+                    bail!("{}에 적용할 통합 자산군을 선택하세요", source.name);
+                }
+                code
+            } else {
+                source.asset_class.clone()
+            };
+            let row = stock::ActiveModel {
+                name: Set(source.name.clone()),
+                symbol: Set(source.symbol.clone()),
+                asset_class: Set(initial_class),
+                sector_id: Set(source.sector_id),
+                ..Default::default()
+            }
+            .insert(&txn)
+            .await?;
+            item.id = row.id;
+        }
+    }
+    let result = allocations_in_txn(&txn, items).await?;
+    txn.commit().await?;
+    Ok(result)
+}
+
+async fn allocations_in_txn(txn: &sea_orm::DatabaseTransaction, items: Vec<StockAllocationInput>) -> Result<WriteResult> {
     if items.is_empty() {
         bail!("stocks 배열이 비어 있습니다");
     }
-    let txn = db.begin().await?;
-    let classes = model::load_asset_classes(&txn).await?;
-    let sectors = model::load_sectors(&txn).await?;
+    let classes = model::load_asset_classes(txn).await?;
+    let sectors = model::load_sectors(txn).await?;
     let name_of_sector = |id: Option<i64>| id.and_then(|id| sectors.iter().find(|s| s.id == id)).map(|s| s.name.clone());
 
     let mut ids = Vec::new();
     let mut warnings = Vec::new();
     for (idx, item) in items.into_iter().enumerate() {
-        let old = model::load_stock(&txn, item.id)
+        let old = model::load_stock(txn, item.id)
             .await?
             .ok_or_else(|| anyhow!("stocks[{idx}]: id={} 종목이 없습니다", item.id))?;
         let ac = item.asset_class.trim().to_ascii_lowercase();
@@ -453,7 +502,7 @@ pub async fn update_stock_allocations(db: &DatabaseConnection, items: Vec<StockA
                 reason: Set(reason),
                 changed_at: Set(ts.clone()),
             }
-            .insert(&txn)
+            .insert(txn)
             .await?;
         }
 
@@ -466,13 +515,12 @@ pub async fn update_stock_allocations(db: &DatabaseConnection, items: Vec<StockA
                 updated_at: Set(ts),
                 ..Default::default()
             }
-            .update(&txn)
+            .update(txn)
             .await?;
         }
         ids.push(old.id);
     }
 
-    txn.commit().await?;
     Ok(WriteResult { ids, warnings })
 }
 
@@ -609,6 +657,7 @@ async fn upsert_holding_in_txn<C: ConnectionTrait>(db: &C, input: HoldingInput, 
     let stock_name = model::load_stock(db, stock_id).await?.map(|s| s.name).unwrap_or_else(|| format!("stock_id={stock_id}"));
 
     let mut h = existing.clone().unwrap_or(Holding {
+        member_fx: None,
         id: 0,
         stock_id,
         owner: "가족".into(),
@@ -2058,7 +2107,7 @@ mod tests {
             .unwrap()
             .try_get_by_index(0)
             .unwrap();
-        assert_eq!(ver, 5);
+        assert_eq!(ver, 6);
 
         let stocks = model::load_stocks(&db).await.unwrap();
         let holdings = model::load_holdings(&db).await.unwrap();

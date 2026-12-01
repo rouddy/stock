@@ -70,6 +70,7 @@ export interface SectorGroupView {
 }
 
 export interface AccountView {
+  portfolioOwner: string | null
   id: number
   company: string
   accountNumber: string
@@ -318,6 +319,7 @@ const DASHBOARD_QUERY = /* GraphQL */ `
         id
         company
         accountNumber
+        portfolioOwner
         accountType
         accountTypeName
         updatedAt
@@ -440,10 +442,25 @@ interface GraphQLResponse<T> {
   errors?: { message: string }[]
 }
 
-async function graphql<T>(query: string, variables?: Record<string, unknown>): Promise<T> {
-  const res = await fetch('/api/graphql', {
+export type PortfolioView = 'combined' | 'personal'
+interface User { id: number; email: string; parent_id: number | null }
+export interface FamilySession {
+  user: User
+  members: User[]
+  invitations: { id: number; from: string }[]
+}
+export type Session = FamilySession | { user: null; configured: boolean; login_url: string }
+
+export async function portfolioFetch(url: string, init?: RequestInit) {
+  const res = await fetch(url, init)
+  if (res.status === 401) window.dispatchEvent(new Event('session-expired'))
+  return res
+}
+
+async function graphql<T>(view: PortfolioView, query: string, variables?: Record<string, unknown>): Promise<T> {
+  const res = await portfolioFetch('/api/graphql', {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+    headers: { 'Content-Type': 'application/json', Accept: 'application/json', 'X-Portfolio-View': view },
     body: JSON.stringify({ query, variables }),
   })
   if (!res.ok) throw new Error(`${res.status} ${res.statusText}`)
@@ -511,7 +528,7 @@ export interface DeleteResult {
 }
 
 async function requestJson<T>(method: 'POST' | 'DELETE', url: string, body: unknown): Promise<T> {
-  const res = await fetch(url, {
+  const res = await portfolioFetch(url, {
     method,
     headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
     body: JSON.stringify(body),
@@ -524,7 +541,7 @@ async function requestJson<T>(method: 'POST' | 'DELETE', url: string, body: unkn
 }
 
 export const api = {
-  dashboard: () => graphql<Dashboard>(DASHBOARD_QUERY, { changeLimit: 20 }),
+  dashboard: (view: PortfolioView) => graphql<Dashboard>(view, DASHBOARD_QUERY, { changeLimit: 20 }),
   saveAssetClasses: (payload: { upsert: AssetClassSavePayload[]; delete: string[] }) =>
     requestJson<SaveAllocationResult>('POST', '/api/allocation/asset-classes', payload),
   saveSectors: (payload: { upsert: SectorSavePayload[]; delete_ids: number[] }) =>

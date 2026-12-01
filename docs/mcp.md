@@ -34,10 +34,7 @@
 ### 2.1 Claude Code
 
 ```bash
-# HTTP — 서버가 실행 중이어야 함 (server/ 에서 cargo run)
-claude mcp add --transport http portfolio http://127.0.0.1:8000/mcp
-
-# HTTP + 토큰 (Rocket.toml에 mcp_token을 설정한 경우)
+# HTTP — 서버에 설정한 MCP 토큰을 전달
 claude mcp add --transport http portfolio http://127.0.0.1:8000/mcp \
   --header "Authorization: Bearer <token>"
 
@@ -80,14 +77,14 @@ stdio로 테스트하려면 Command에 실행 파일 경로를, Arguments에 `mc
 
 ```bash
 # 초기화
-curl -s -X POST http://127.0.0.1:8000/mcp -H 'Content-Type: application/json' \
+curl -s -H "Authorization: Bearer <token>" -X POST http://127.0.0.1:8000/mcp -H 'Content-Type: application/json' \
   -d '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"curl","version":"1"}}}'
 
 # 도구 목록
-curl -s -X POST http://127.0.0.1:8000/mcp -d '{"jsonrpc":"2.0","id":2,"method":"tools/list"}'
+curl -s -H "Authorization: Bearer <token>" -X POST http://127.0.0.1:8000/mcp -d '{"jsonrpc":"2.0","id":2,"method":"tools/list"}'
 
 # 도구 호출
-curl -s -X POST http://127.0.0.1:8000/mcp \
+curl -s -H "Authorization: Bearer <token>" -X POST http://127.0.0.1:8000/mcp \
   -d '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"list_holdings","arguments":{"sector":"Energy"}}}'
 ```
 
@@ -119,9 +116,7 @@ curl -s -X POST http://127.0.0.1:8000/mcp \
 
 - **Origin 검사**(DNS rebinding 방지): `Origin` 헤더가 있는 요청은 호스트가 `localhost`, `127.0.0.1`, `[::1]`(포트 무관)이거나
   `mcp_allowed_origins`에 있을 때만 받고, 아니면 `403`을 응답합니다. CLI 클라이언트처럼 `Origin`을 보내지 않으면 검사하지 않습니다.
-- 토큰을 설정하지 않으면 서버 시작 시 경고 로그를 남기고 `/mcp`를 인증 없이 엽니다. 기본 바인드가 `127.0.0.1`이라 같은 컴퓨터에서만 접근할 수 있습니다.
-- **`address = "0.0.0.0"` 등으로 외부에 노출할 때는 반드시 `mcp_token`을 설정하세요.** 토큰이 없으면 네트워크의 누구나 데이터를 바꾸고 지울 수 있습니다.
-  GraphQL(`/api/graphql`)은 읽기 전용이지만 인증이 없으므로, 외부 노출 시에는 리버스 프록시에서 접근을 제한하세요.
+- HTTP MCP는 서버에 설정한 토큰으로 기본 DB 원장에 접근합니다. 토큰 미설정 시 401을 반환합니다. 웹 API는 Google 로그인 세션으로 계정별 접근 범위를 결정합니다.
 - 토큰 비교는 상수 시간 비교를 씁니다. 토큰은 TLS 없이 평문으로 전달되므로, 외부망에서는 HTTPS 리버스 프록시 뒤에 두세요.
 
 ### 3.3 stdio
@@ -223,7 +218,7 @@ curl -s -X POST http://127.0.0.1:8000/mcp \
 
 설정 → **KB증권 연결**에서 개인 Open API의 App Key와 App Secret을 입력하고 **연결 확인 및 저장**을 누릅니다. 서버는 토큰 발급에 성공한 키 쌍만 저장합니다. 교체에 실패하면 기존 연결로 계속 조회할 수 있습니다. 저장 후 **연결 테스트**는 환율 조회를 실행합니다. **연결 해제**는 이 포트폴리오에서 자격증명을 제거합니다. 증권사 측 키 폐기는 KB 포털에서 진행합니다. [KB 개발 가이드](https://openapi.kbsec.com/guide_b2c)
 
-HTTP에서 로컬 바인드·루프백 접속 외에는 설치 시 설정한 `mcp_token`으로 인증해야 KB 기능을 쓸 수 있습니다. 원격 브라우저는 HTTPS 및 허용 Origin을 설정하세요. 서버에서 국내 IP로 KB 운영 서버에 접속할 수 있어야 합니다. stdio는 웹과 같은 DB 경로와 같은 보호 키 파일을 사용합니다. [KB 접속 정책](https://openapi.kbsec.com/intro)
+HTTP MCP에서 설치 시 설정한 `mcp_token`으로 인증해야 KB 기능을 쓸 수 있습니다. 원격 브라우저는 HTTPS 및 허용 Origin을 설정하세요. 서버에서 국내 IP로 KB 운영 서버에 접속할 수 있어야 합니다. stdio는 웹과 같은 DB 경로와 같은 보호 키 파일을 사용합니다. [KB 접속 정책](https://openapi.kbsec.com/intro)
 
 | `kind` | 추가 인자 | KB 조회 |
 |---|---|---|

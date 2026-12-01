@@ -34,11 +34,10 @@ MCP(Model Context Protocol)로 조회/재설정하며, React 대시보드로 현
 # 1) 웹 대시보드 빌드 (web/dist 생성)
 cd web && npm install && npm run build && cd ..
 
-# 2) 예제 문서(2026-11-06 종가 기준) 데이터로 DB 초기화
+# 2) Google OAuth 설정 후 서버 실행 → http://localhost:8000
 cd server
-cargo run -- seed            # 이미 데이터가 있으면 거부, 덮어쓰려면 --force
-
-# 3) 서버 실행 → http://127.0.0.1:8000
+export ROCKET_GOOGLE_CLIENT_ID='웹 클라이언트 ID'
+export ROCKET_GOOGLE_CLIENT_SECRET='웹 클라이언트 보안 비밀번호'
 cargo run                    # = cargo run -- serve
 ```
 
@@ -47,6 +46,16 @@ cargo run                    # = cargo run -- serve
 
 CLI 명령·옵션, 설정 키(포트, DB 경로, MCP 토큰 등), 배포 방법은 **[server/README.md](server/README.md)** 를 보세요.
 
+## Google 로그인과 가족 포트폴리오
+
+Google Cloud에서 OAuth 클라이언트 유형으로 **웹 애플리케이션**을 선택합니다. 기본 승인 리디렉션 URI는 `http://localhost:8000/api/auth/google/callback`입니다. Vite로 개발할 때는 서버의 `ROCKET_PUBLIC_URL=http://localhost:5173`과 해당 포트의 콜백 URI를 함께 설정합니다. 배포 환경에서는 실제 HTTPS 주소를 사용합니다. [Google 웹 서버 OAuth 설정](https://developers.google.com/identity/protocols/oauth2/web-server)
+
+- 첫 로그인 때 개인 원장과 **현금, 채권, 주식 위험자산**이 생성됩니다. 설정에서 자산군과 섹터를 추가하고 목표 비중을 정할 수 있습니다.
+- **가족 관리**에서 상대방의 Google 이메일을 입력합니다. 상대방이 같은 이메일로 로그인하면 화면에 초대가 표시됩니다. 초대는 7일간 유효하며 수락 시 계좌와 잔고를 공유합니다.
+- 부모는 **통합 포트폴리오**에서 가족 전체의 보유분을 보고 분류와 목표를 편집합니다. 자녀는 **개인 포트폴리오**에서 자신의 잔고와 전략을 관리하고 **통합 포트폴리오**에서 부모의 전략을 조회합니다. 엑셀 가져오기는 로그인한 사용자의 계좌에 적용됩니다.
+- 통합 평가액은 각 사용자 원장의 환율로 계산합니다. 같은 티커(티커가 없는 종목은 같은 이름)의 보유분을 합산합니다. 자녀에게만 있는 종목은 일치하는 부모 분류를 사용하고, 대응 자산군이 없으면 **통합 미분류**로 표시합니다. 부모가 저장한 통합 분류와 목표는 자녀의 개인 전략과 독립적으로 유지됩니다.
+- 기존 `data/portfolio.db`를 이어받으려면 그 소유자의 첫 로그인 **전에** `ROCKET_LEGACY_OWNER_EMAIL`을 지정하세요. 기존 설정과 잔고를 보존하며, 다른 Google 계정은 빈 원장으로 시작합니다. CLI와 서버 토큰을 쓰는 HTTP MCP는 기존 원장에 연결됩니다. 개인 원장 경로와 백업 방법은 [서버 문서](server/README.md#91-백업)에 있습니다.
+
 ## MCP
 
 MCP 클라이언트에서 포트폴리오를 조회하고 종목(모니터링·목표)과 전략을 설정합니다. 읽기 도구 10개, 쓰기 도구 9개가 있고 매매 기능은 없습니다.
@@ -54,7 +63,7 @@ MCP 클라이언트에서 포트폴리오를 조회하고 종목(모니터링·�
 
 ```bash
 # Claude Code — 서버 실행 중일 때 (HTTP)
-claude mcp add --transport http portfolio http://127.0.0.1:8000/mcp
+claude mcp add --transport http portfolio http://127.0.0.1:8000/mcp --header "Authorization: Bearer <token>"
 ```
 
 | 도구 | 용도 |

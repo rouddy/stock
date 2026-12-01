@@ -11,8 +11,8 @@ async-graphql-rocket = "7"
 calamine = "0.39.0"
 # updated_at 등 타임스탬프 생성용 (SQLite datetime('now')와 같은 UTC 형식)
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
-# secrets feature는 켜지 않는다. private cookie를 쓰지 않는다.
-rocket = "0.5.2"
+base64 = "0.22"
+rocket = { version = "0.5.2", features = ["json"] }
 # SQLite만 사용한다. 기본 feature(with-* 타입 지원 등)는 쓰지 않는다.
 sea-orm = { version = "2.0.4", default-features = false, features = ["macros", "runtime-tokio-rustls", "sqlx-sqlite"] }
 serde = { version = "1.0", features = ["derive"] }

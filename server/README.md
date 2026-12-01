@@ -52,7 +52,7 @@ cargo build --release
 
 ```
 [db] data/portfolio.db
-[mcp] mcp_token 미설정 — /mcp 는 인증 없이 열려 있습니다 (로컬 전용으로 사용하세요)
+[mcp] mcp_token 미설정 — HTTP MCP 연결이 비활성화되었습니다
 ```
 
 DB 파일이 없으면 새로 만들고 스키마를 적용합니다. 종목이 하나도 없으면 `seed` 명령을 안내하는 줄이 추가로 나옵니다.
@@ -107,10 +107,14 @@ stock-portfolio [명령] [옵션]
 | `log_level` | debug `normal`, release `critical` | Rocket 로그 수준: `off` · `critical` · `normal` · `debug` |
 | `database_path` | `data/portfolio.db` | SQLite 파일. 디렉터리가 없으면 만듦 |
 | `static_dir` | `../web/dist` | 대시보드 빌드 결과물. `index.html`이 없으면 안내 페이지를 대신 보여 줌 |
-| `mcp_token` | 없음 | 설정하면 `/mcp`에 `Authorization: Bearer <token>` 필요 |
+| `mcp_token` | 없음 | HTTP MCP 활성화. `/mcp`에 `Authorization: Bearer <token>` 필요 |
 | `mcp_allowed_origins` | `[]` | localhost 외에 `/mcp` 호출을 허용할 브라우저 Origin (`ROCKET_MCP_ALLOWED_ORIGINS='["https://..."]'`) |
+| `google_client_id`, `google_client_secret` | 없음 | Google OAuth 웹 클라이언트 인증 정보 |
+| `public_url` | `http://localhost:8000` | 브라우저에서 접근하는 서비스의 Origin. 승인 리디렉션 URI는 여기에 `/api/auth/google/callback`을 붙인 주소 |
+| `legacy_owner_email` | 없음 | 기존 원장을 사용할 Google 계정 이메일. 이 사용자의 첫 로그인 전에 설정 |
 
-표의 마지막 네 키(`database_path` ~ `mcp_allowed_origins`)는 앱 전용 키로 `web.rs`의 `AppConfig`가 읽습니다. 나머지 Rocket 기본 키(`workers`, `limits`, `cli_colors` 등)도 그대로 쓸 수 있습니다.
+웹 API는 Google 로그인으로 발급된 `portfolio_session` 쿠키를 확인합니다. CLI에서 호출할 때는 로그인 세션 쿠키를 함께 전달합니다. `X-Portfolio-View`로 `combined` 또는 `personal`을 지정합니다. 생략하면 부모는 통합, 자녀는 개인 범위를 사용합니다. 부모의 개인 범위 조회와 자녀의 통합 범위 쓰기는 403을 반환합니다. 서버 파일 경로를 읽는 HTTP 임포트에는 추가로 운영자 MCP 토큰이 필요합니다.
+
 인증·Origin 검사의 자세한 동작은 [docs/mcp.md 3.2](../docs/mcp.md#32-인증과-origin-검사)를 보세요.
 
 ### 4.3 경로 해석 주의
@@ -232,6 +236,9 @@ flowchart LR
 
 ```mermaid
 erDiagram
+    users ||--o{ users : parent
+    users ||--o{ sessions : authenticates
+    users ||--o{ family_invitations : invites
     asset_classes ||--o{ stocks : "asset_class → code"
     sectors |o--o{ stocks : "sector_id → id (equity만)"
     stocks ||--o{ holdings : "stock_id → id (ON DELETE RESTRICT)"
@@ -339,6 +346,9 @@ erDiagram
 `settings`는 다른 테이블과 연결되지 않는 단일 행입니다.
 
 ### 6.2 테이블 상세
+
+`006_members.sql`은 기본 DB에 인증 및 가족 관계를 저장할 스키마를 추가합니다. `users.google_sub`는 Google의 고유 사용자 ID이고 `portfolio_key`는 개인 DB 파일의 고유 키입니다. `parent_id`는 수락한 초대의 부모를 가리킵니다. `sessions`에는 토큰의 SHA-256 해시와 만료 시각을, `family_invitations`에는 부모, 수신 이메일, 만료 시각을 저장합니다. 개인 DB는 기존 포트폴리오 스키마를 재사용합니다.
+
 
 표의 `NULL` 열은 NULL 허용 여부(✓ = 허용)입니다. 타임스탬프 기본값 `datetime('now')`는 UTC입니다.
 
@@ -597,6 +607,9 @@ ALTER TABLE holdings ADD COLUMN avg_cost REAL;
 
 ### 9.1 백업
 
+전체 가족 데이터를 복원하려면 기본 DB와 `<database_path>.members/`의 모든 `<portfolio_key>.db`, 각 원장에 대응하는 `.kb-key`를 함께 보관합니다. 일괄 파일 복사 시 서버 및 CLI 쓰기 작업을 먼저 종료합니다. 아래 명령은 원장 한 개를 온라인 백업하는 예입니다.
+
+
 서버가 실행 중이어도 SQLite 온라인 백업으로 일관된 사본을 만들 수 있습니다(macOS 기본 `sqlite3` 사용).
 
 ```bash
@@ -628,7 +641,7 @@ rm data/portfolio.db*            # 완전히 비우기 — 다음 실행 때 빈
 - release 빌드: `cargo build --release` → `target/release/stock-portfolio`. 실행에 필요한 것은 바이너리, `Rocket.toml`(또는 환경 변수),
   `web/dist`, DB 디렉터리입니다. Docker 이미지는 아직 없습니다.
 - 다른 컴퓨터에서 접속하게 하려면 `address = "0.0.0.0"`으로 바꾸고 **반드시 `mcp_token`을 설정**하세요.
-  `/api/graphql`과 대시보드는 인증이 없으므로 리버스 프록시(HTTPS, 접근 제한) 뒤에 두는 것을 권장합니다.
+  HTTPS 리버스 프록시 뒤에서 `ROCKET_PUBLIC_URL`을 실제 서비스 주소로 설정합니다.
 
 ```bash
 ROCKET_ADDRESS=0.0.0.0 \

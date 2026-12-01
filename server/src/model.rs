@@ -183,6 +183,9 @@ impl AccountType {
 #[derive(Debug, Clone, Serialize, SimpleObject)]
 pub struct Account {
     pub id: i64,
+    /// 가족 통합 조회 시 이 계좌를 보유한 Google 계정
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub portfolio_owner: Option<String>,
     /// 증권회사
     pub company: String,
     /// 계좌번호
@@ -196,7 +199,11 @@ pub struct Account {
 impl Account {
     /// "미래에셋증권 ISA 123-45-678901"
     pub fn label(&self) -> String {
-        format!("{} {} {}", self.company, self.account_type_name, self.account_number)
+        let label = format!("{} {} {}", self.company, self.account_type_name, self.account_number);
+        match &self.portfolio_owner {
+            Some(email) => format!("{email} · {label}"),
+            None => label,
+        }
     }
 }
 
@@ -212,6 +219,7 @@ impl TryFrom<account::Model> for Account {
             account_number: m.account_number,
             account_type,
             account_type_name: account_type.label().to_string(),
+            portfolio_owner: None,
             updated_at: m.updated_at,
         })
     }
@@ -253,6 +261,8 @@ impl From<stock::Model> for Stock {
 /// 내부 계산용 보유 잔고 원장 (계좌별 1행; 응답에는 summary::HoldingView를 쓴다)
 #[derive(Debug, Clone)]
 pub struct Holding {
+    /// 통합 조회에서 사용하는 원장별 환율
+    pub member_fx: Option<f64>,
     pub id: i64,
     pub stock_id: i64,
     pub owner: String,
@@ -272,6 +282,7 @@ pub struct Holding {
 impl From<holding::Model> for Holding {
     fn from(m: holding::Model) -> Self {
         Self {
+            member_fx: None,
             id: m.id,
             stock_id: m.stock_id,
             owner: m.owner,

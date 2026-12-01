@@ -9,6 +9,8 @@
 //!   --db <path>                    SQLite 파일 경로 (Rocket.toml의 database_path 대신 사용)
 
 mod allocation_plan;
+mod auth;
+mod family;
 mod kb;
 mod research;
 mod db;
@@ -119,7 +121,7 @@ async fn run(cli: Cli) -> Result<()> {
                 eprintln!("[db] 종목이 없습니다. `stock-portfolio seed` 로 예제 데이터를 넣을 수 있습니다.");
             }
             if config.mcp_token.as_deref().is_none_or(str::is_empty) {
-                eprintln!("[mcp] mcp_token 미설정 — /mcp 는 인증 없이 열려 있습니다 (로컬 전용으로 사용하세요)");
+                eprintln!("[mcp] mcp_token 미설정 — HTTP MCP 연결이 비활성화되었습니다");
             }
             web::build(figment, config, db)
                 .launch()

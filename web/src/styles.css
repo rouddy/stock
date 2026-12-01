@@ -1296,3 +1296,15 @@ tr.row-unclassified td:first-child {
   font: inherit; color: inherit; background: var(--surface-1); border: 1px solid var(--border); border-radius: .5rem;
 }
 .kb-actions { display: flex; gap: .5rem; flex-wrap: wrap; }
+
+.login-page { min-height: 100vh; align-items: center; justify-content: center; padding: 20px; }
+.login-card { width: min(100%, 420px); }
+.login-card p { color: var(--text-secondary); margin: 16px 0 24px; }
+.login-card a { display: inline-block; text-decoration: none; }
+.portfolio-bar { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; flex-wrap: wrap; margin-bottom: 20px; }
+.account-menu { max-width: min(100%, 460px); overflow-wrap: anywhere; }
+.account-menu summary { cursor: pointer; color: var(--text-secondary); }
+.account-panel { padding: 16px; margin-top: 8px; border: 1px solid var(--border); background: var(--surface-1); border-radius: var(--radius); }
+.account-panel ul { margin: 6px 0 16px; padding-left: 20px; }
+.invite-form { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 8px; margin: 12px 0; }
+.invite-form label { display: grid; gap: 4px; }

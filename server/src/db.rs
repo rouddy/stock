@@ -18,9 +18,14 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/003_holding_details.sql"), // user_version 3: 매입단가, 매입금액, 평가손익, 수익률
     include_str!("../migrations/004_stocks.sql"),          // user_version 4: stocks 마스터 테이블과 holdings 원장 분리
     include_str!("../migrations/005_kb_connection.sql"),
+    include_str!("../migrations/006_members.sql"),
 ];
 
 pub async fn connect(path: &Path) -> Result<DatabaseConnection> {
+    connect_portfolio(path, false).await
+}
+
+pub async fn connect_portfolio(path: &Path, personal: bool) -> Result<DatabaseConnection> {
     if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
         std::fs::create_dir_all(dir).with_context(|| format!("DB 디렉터리 생성 실패: {}", dir.display()))?;
     }
@@ -38,11 +43,11 @@ pub async fn connect(path: &Path) -> Result<DatabaseConnection> {
                 .busy_timeout(Duration::from_secs(5))
         });
     let db = Database::connect(options).await.with_context(|| format!("DB 열기 실패: {}", path.display()))?;
-    migrate(&db).await?;
+    migrate(&db, personal).await?;
     Ok(db)
 }
 
-async fn migrate(db: &DatabaseConnection) -> Result<()> {
+async fn migrate(db: &DatabaseConnection, personal: bool) -> Result<()> {
     let row = db
         .query_one_raw(Statement::from_string(DbBackend::Sqlite, "PRAGMA user_version"))
         .await?
@@ -52,6 +57,9 @@ async fn migrate(db: &DatabaseConnection) -> Result<()> {
         let version = idx + 1;
         let txn = db.begin().await?;
         txn.execute_unprepared(sql).await.with_context(|| format!("스키마 마이그레이션 v{version} 실패"))?;
+        if version == 1 && personal {
+            txn.execute_unprepared("DELETE FROM asset_classes WHERE code='gold'").await?;
+        }
         txn.execute_unprepared(&format!("PRAGMA user_version = {version}")).await?;
         txn.commit().await?;
     }

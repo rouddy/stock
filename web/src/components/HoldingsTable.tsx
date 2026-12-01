@@ -1,5 +1,5 @@
 import { useMemo, useRef, useState } from 'react'
-import type { HoldingView } from '../api'
+import { portfolioFetch, type HoldingView } from '../api'
 import { fmtKrw, fmtKrwSigned, fmtMoney, fmtNum, fmtPct, fmtPctSigned, fmtPp } from '../format'
 import { Card } from './Cards'
 
@@ -66,7 +66,7 @@ export function HoldingsTable({
     try {
       const formData = new FormData()
       formData.append('file', file)
-      const res = await fetch('/api/import-xlsx', { method: 'POST', body: formData })
+      const res = await portfolioFetch('/api/import-xlsx', { method: 'POST', body: formData })
       if (!res.ok) {
         const text = await res.text()
         throw new Error(text || `서버 오류 (${res.status})`)
@@ -137,7 +137,7 @@ export function HoldingsTable({
     setSort((s) => (s.key === key ? { key, desc: !s.desc } : { key, desc: !TEXT_KEYS.includes(key) }))
 
   return (
-    <Card title="보유 종목" sub="열 제목을 눌러 정렬 · 평가액은 MCP upsert_holdings / update_market_data로 갱신" className="span-all">
+    <Card title="보유 종목" sub="열 제목을 눌러 정렬" className="span-all">
       <div className="filters">
         <select value={assetClass} onChange={(e) => setAssetClass(e.target.value)} aria-label="자산군 필터">
           <option value={ALL}>전체 자산군</option>
@@ -171,10 +171,10 @@ export function HoldingsTable({
           </select>
         )}
         <input type="search" placeholder="종목·티커·태그·메모 검색" value={query} onChange={(e) => setQuery(e.target.value)} aria-label="검색" />
-        <input ref={fileInputRef} type="file" accept=".xlsx" style={{ display: 'none' }} onChange={handleFileChange} />
+        {onImportSuccess && <><input ref={fileInputRef} type="file" accept=".xlsx" style={{ display: 'none' }} onChange={handleFileChange} />
         <button type="button" className="button" onClick={() => fileInputRef.current?.click()} disabled={importing}>
-          {importing ? '엑셀 가져오는 중…' : '엑셀(.xlsx) 가져오기'}
-        </button>
+          {importing ? '엑셀 가져오는 중…' : '내 계좌 엑셀 가져오기'}
+        </button></>}
       </div>
       {importStatus && (
         <div className={importStatus.startsWith('오류') ? 'error-banner' : 'meta'} style={{ margin: '8px 0', fontSize: '13px' }}>

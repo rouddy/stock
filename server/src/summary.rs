@@ -323,7 +323,7 @@ pub struct Summary {
 }
 
 pub(crate) fn value_krw(p: &Portfolio, h: &Holding) -> f64 {
-    h.market_value * p.fx(&h.currency).unwrap_or(0.0)
+    h.market_value * h.member_fx.or_else(|| p.fx(&h.currency)).unwrap_or(0.0)
 }
 
 fn holding_is_nonzero(h: &Holding) -> bool {
@@ -476,7 +476,7 @@ pub fn holding_views(p: &Portfolio) -> Vec<HoldingView> {
         .iter()
         .filter_map(|h| {
             let stock = p.stock(h.stock_id)?;
-            let fx = p.fx(&h.currency).unwrap_or(0.0);
+            let fx = h.member_fx.or_else(|| p.fx(&h.currency)).unwrap_or(0.0);
             let value = h.market_value * fx;
             let weight = ratio(value, total);
             let stock_weight = ratio(*stock_value_map.get(&stock.id).unwrap_or(&0.0), total);
@@ -813,7 +813,7 @@ pub fn compute(p: &Portfolio) -> Summary {
                 AlertScope::Holding,
                 name,
                 format!(
-                    "{name} 가족 전체 비중 {weight:.2}%{merged} — 단일 종목 한도 {}% 초과, 신규 매수 제한 검토",
+                    "{name} 포트폴리오 전체 비중 {weight:.2}%{merged} — 단일 종목 한도 {}% 초과, 신규 매수 제한 검토",
                     s.single_holding_max_weight
                 ),
             ));

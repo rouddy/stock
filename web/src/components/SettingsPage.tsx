@@ -287,7 +287,7 @@ function AssetClassEditor({
   return (
     <Card
       title="1. 대분류 (자산군) 목표 비중"
-      sub={`현금·채권·현물(금)·주식 위험자산 등 대분류와 가족 전체 대비 목표 비중을 편집합니다 · 허용 범위 미입력 시 기본값(±${defaultBand}%p) 적용`}
+      sub={`현금·채권·현물(금)·주식 위험자산 등 대분류와 포트폴리오 전체 대비 목표 비중을 편집합니다 · 허용 범위 미입력 시 기본값(±${defaultBand}%p) 적용`}
       actions={
         <div className="editor-head-actions">
           <TargetSumIndicator sum={targetSum} />
@@ -719,7 +719,7 @@ function SectorEditor({
                 <th>섹터명</th>
                 <th>설명</th>
                 <th className="num">목표 비중</th>
-                <th className="num">가족 전체</th>
+                <th className="num">포트폴리오 전체</th>
                 <th className="num">점검 상한</th>
                 <th className="num">허용 범위</th>
                 <th className="num">현재 비중 · 종목</th>
@@ -1144,6 +1144,10 @@ function StockAllocationEditor({
 
     const parsedTargets = new Map<number, number | null>()
     for (const r of changedRows) {
+      if (!validAssetClassCodes.has(r.nextAssetClass)) {
+        setError(`${r.stock.name}에 적용할 통합 자산군을 선택하세요.`)
+        return
+      }
       if (r.targetChanged) {
         const parsed = parseOptionalWeight(r.nextTargetStr)
         if (parsed === 'invalid') {
@@ -1592,6 +1596,8 @@ function StockAllocationEditor({
                               }
                               aria-label={`${st.name} 대분류`}
                             >
+                              {!validAssetClassCodes.has(eff.assetClass) &&
+                                <option disabled value={eff.assetClass}>통합 미분류</option>}
                               {assetClasses.map((a) => (
                                 <option key={a.code} value={a.code}>
                                   {a.name}

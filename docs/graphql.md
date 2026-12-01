@@ -26,7 +26,7 @@
 
 - 계산 결과는 MCP의 `get_portfolio_summary` 등과 **같은 코드**에서 나옵니다. 필드 이름 표기만 다릅니다([7장](#7-mcp-응답과의-대응)).
 - 요청마다 DB에서 전체 포트폴리오를 읽어 계산합니다(수십 종목 규모라 캐시하지 않음). MCP로 바꾼 내용은 다음 요청부터 바로 반영됩니다.
-- 인증이 없으므로 서버를 외부에 노출할 때는 리버스 프록시에서 접근을 제한하세요([MCP 문서 3.2](mcp.md#32-인증과-origin-검사)).
+- Google 로그인 세션 쿠키가 필요합니다. 자녀는 `X-Portfolio-View: combined`로 가족 통합 화면을 조회합니다. 기본 범위는 부모에게는 통합, 자녀에게는 개인입니다.
 
 ## 2. 요청 방법
 
@@ -217,6 +217,7 @@ curl -s -G http://127.0.0.1:8000/api/graphql \
 | 필드 | 설명 |
 |---|---|
 | `id` | 계좌 id |
+| `portfolioOwner` | 가족 통합 조회에서 이 계좌를 보유한 사용자 이메일 |
 | `company` | 증권회사 |
 | `accountNumber` | 계좌번호 (입력한 형식 그대로) |
 | `accountType`, `accountTypeName` | `AccountType` enum과 표시 이름 (아래 [값 규칙](#5-값-규칙)) |
@@ -438,6 +439,10 @@ enum AccountType {
 """
 type AccountView {
   id: Int!
+  """
+  가족 통합 조회 시 이 계좌를 보유한 Google 계정
+  """
+  portfolioOwner: String
   """
   증권회사
   """
@@ -985,6 +990,14 @@ type TopHolding {
   weight: Float!
 }
 
+"""
+Directs the executor to include this field or fragment only when the `if` argument is true.
+"""
+directive @include(if: Boolean!) on FIELD | FRAGMENT_SPREAD | INLINE_FRAGMENT
+"""
+Directs the executor to skip this field or fragment when the `if` argument is true.
+"""
+directive @skip(if: Boolean!) on FIELD | FRAGMENT_SPREAD | INLINE_FRAGMENT
 schema {
   query: Query
 }
