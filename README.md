@@ -24,6 +24,7 @@ MCP(Model Context Protocol)로 조회/재설정하며, React 대시보드로 현
 |---|---|
 | [server/README.md](server/README.md) | 서버 빌드·실행, CLI, 설정, 코드 구조, **REST API**, **DB 스키마(ERD)**, 마이그레이션, 백업·운영 |
 | [web/README.md](web/README.md) | 대시보드 개발·빌드, 데이터 흐름, 화면·차트 구성, 색·숫자 표기 규칙 |
+| [k8s/README.md](k8s/README.md) | `https://stock.ster.pe.kr` 배포, Docker 이미지, Kubernetes와 데이터 백업 |
 | [docs/mcp.md](docs/mcp.md) | MCP 연결 방법(Claude Code·Desktop·Inspector), 전송·인증, 도구 19개 레퍼런스, 작업 흐름 |
 | [docs/graphql.md](docs/graphql.md) | GraphQL 요청 방법, Query·타입 레퍼런스, 예시 쿼리, 전체 스키마 |
 | [example/portfolio_allocation_strategy.md](example/portfolio_allocation_strategy.md) | 자산배분 전략 문서 (seed 데이터와 규칙의 출처) |
@@ -148,6 +149,7 @@ example/   자산배분 전략 문서 (seed 데이터의 출처)
 docs/      MCP·GraphQL API 문서
 server/    Rust 서버 — Rocket + SeaORM(SQLite) + async-graphql + MCP
 web/       React + Vite + TypeScript 대시보드 (GraphQL 쿼리 한 번으로 화면 전체를 읽음)
+k8s/       Docker 이미지, Kubernetes 배포 매니페스트, 운영 스크립트
 ```
 
 서버 모듈 구성과 DB 스키마는 [server/README.md](server/README.md#5-코드-구조), 대시보드 구조는 [web/README.md](web/README.md#3-디렉터리-구조)에 있습니다.

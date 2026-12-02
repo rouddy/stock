@@ -639,7 +639,8 @@ rm data/portfolio.db*            # 완전히 비우기 — 다음 실행 때 빈
 ### 9.4 외부 노출과 배포
 
 - release 빌드: `cargo build --release` → `target/release/stock-portfolio`. 실행에 필요한 것은 바이너리, `Rocket.toml`(또는 환경 변수),
-  `web/dist`, DB 디렉터리입니다. Docker 이미지는 아직 없습니다.
+  `web/dist`, DB 디렉터리입니다.
+- Docker 이미지와 `https://stock.ster.pe.kr` 배포 절차는 [Kubernetes 배포 문서](../k8s/README.md)에 있습니다.
 - 다른 컴퓨터에서 접속하게 하려면 `address = "0.0.0.0"`으로 바꾸고 **반드시 `mcp_token`을 설정**하세요.
   HTTPS 리버스 프록시 뒤에서 `ROCKET_PUBLIC_URL`을 실제 서비스 주소로 설정합니다.
 
