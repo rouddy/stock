@@ -41,6 +41,12 @@ kubectl -n stock get pods,pvc,ingress,certificate
 kubectl -n stock logs deployment/stock
 ```
 
+## CircleCI 빌드와 이미지 게시
+
+CircleCI에 `rouddy/stock` GitHub 저장소를 연결하고 GitHub 푸시 트리거를 설정합니다. 프로젝트 환경 변수 `DOCKERHUB_TOKEN`에는 `rouddy` 계정의 쓰기 권한이 있는 Docker Hub 액세스 토큰을 등록합니다. 빌드는 `master` 브랜치에서만 실행합니다. `web/package.json`의 `version`을 읽어 이미지에 포함하는 React 파일을 `stock-web_{version}.zip`으로 묶고 빌드 잡의 **Artifacts**에 저장합니다.
+
+Docker Hub에는 `linux/amd64`와 `linux/arm64` 이미지를 `rouddy/stock:<version>` 태그 하나로 게시합니다. 태그는 `server/Cargo.toml`의 `[package].version`을 사용하며, 같은 버전을 다시 게시하면 해당 태그가 갱신됩니다. CI에서 게시한 이미지를 배포하려면 `app/kustomization.yaml`의 `newTag`에 이 버전을 넣고 `k8s/scripts/deploy.sh`를 실행합니다.
+
 ## 데이터 보관과 백업
 
 `stock-data` PVC의 `/data`에 기본 SQLite 원장, 개인 원장이 있는 `portfolio.db.members/`, KB 연결 암호화 키를 함께 저장합니다. Deployment는 `replicas: 1`과 `Recreate`로 동작하므로 새 버전을 시작할 때 짧게 접속이 끊깁니다. PVC는 `app/`과 별도로 관리되어 앱을 삭제한 뒤에도 남습니다. 현재 클러스터의 `longhorn` StorageClass는 `Retain` 정책을 사용합니다.
