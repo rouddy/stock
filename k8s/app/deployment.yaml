@@ -48,11 +48,12 @@ spec:
                 secretKeyRef:
                   name: stock-secret
                   key: ROCKET_GOOGLE_CLIENT_SECRET
-            - name: ROCKET_MCP_TOKEN
+            - name: ROCKET_XLSX_PATH_IMPORT_TOKEN
               valueFrom:
                 secretKeyRef:
                   name: stock-secret
-                  key: ROCKET_MCP_TOKEN
+                  key: ROCKET_XLSX_PATH_IMPORT_TOKEN
+                  optional: true
             - name: ROCKET_LEGACY_OWNER_EMAIL
               valueFrom:
                 secretKeyRef:

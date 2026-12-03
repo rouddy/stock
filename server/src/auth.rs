@@ -10,7 +10,7 @@ use rocket::request::{self, FromRequest, Outcome};
 use rocket::response::Redirect;
 use rocket::serde::json::{Json, Value, json};
 use rocket::time::Duration;
-use rocket::{Request, Route, State, get, post, routes};
+use rocket::{Request, Route, State, delete, get, post, routes};
 use sea_orm::{ConnectionTrait, DatabaseConnection, DbBackend, QueryResult, Statement, TransactionTrait};
 use serde::{Deserialize, Serialize};
 
@@ -91,6 +91,46 @@ fn random() -> Result<String> {
 
 fn hash(value: &str) -> String {
     URL_SAFE_NO_PAD.encode(digest::digest(&digest::SHA256, value.as_bytes()))
+}
+
+pub async fn mcp_user(db: &DatabaseConnection, token: &str) -> Result<Option<User>> {
+    db.query_one_raw(sql(
+        "SELECT u.* FROM mcp_tokens t JOIN users u ON u.id=t.user_id WHERE t.token_hash=?",
+        [hash(token).into()],
+    ))
+    .await?
+    .map(User::from_row)
+    .transpose()
+}
+
+#[get("/auth/mcp-token")]
+async fn mcp_token_status(user: User, db: &State<DatabaseConnection>) -> Result<Json<Value>, HttpError> {
+    let row = db.query_one_raw(sql(
+        "SELECT created_at FROM mcp_tokens WHERE user_id=?",
+        [user.id.into()],
+    )).await.map_err(internal)?;
+    let created_at = row.map(|row| row.try_get_by_index::<String>(0)).transpose().map_err(internal)?;
+    Ok(Json(json!({ "created_at": created_at })))
+}
+
+#[post("/auth/mcp-token")]
+async fn issue_mcp_token(user: User, db: &State<DatabaseConnection>) -> Result<Json<Value>, HttpError> {
+    let token = format!("stock_{}", random().map_err(internal)?);
+    let row = db.query_one_raw(sql(
+        "INSERT INTO mcp_tokens (user_id, token_hash) VALUES (?, ?)
+         ON CONFLICT(user_id) DO UPDATE SET token_hash=excluded.token_hash, created_at=excluded.created_at
+         RETURNING created_at",
+        [user.id.into(), hash(&token).into()],
+    )).await.map_err(internal)?.context("MCP 토큰 생성 실패").map_err(internal)?;
+    let created_at: String = row.try_get_by_index(0).map_err(internal)?;
+    Ok(Json(json!({ "token": token, "created_at": created_at })))
+}
+
+#[delete("/auth/mcp-token")]
+async fn revoke_mcp_token(user: User, db: &State<DatabaseConnection>) -> Result<Status, HttpError> {
+    db.execute_raw(sql("DELETE FROM mcp_tokens WHERE user_id=?", [user.id.into()]))
+        .await.map_err(internal)?;
+    Ok(Status::NoContent)
 }
 
 fn cookie(name: &'static str, value: String, cfg: &AppConfig, seconds: i64) -> Cookie<'static> {
@@ -372,7 +412,7 @@ async fn accept(user: User, db: &State<DatabaseConnection>, id: i64) -> Result<S
 }
 
 pub fn routes() -> Vec<Route> {
-    routes![google, google_callback, session, logout, invite, accept]
+    routes![google, google_callback, session, logout, invite, accept, mcp_token_status, issue_mcp_token, revoke_mcp_token]
 }
 
 #[cfg(test)]

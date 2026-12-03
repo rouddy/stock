@@ -33,7 +33,7 @@ pub struct AppConfig {
     #[serde(default = "default_static_dir")]
     pub static_dir: PathBuf,
     #[serde(default)]
-    pub mcp_token: Option<String>,
+    pub xlsx_path_import_token: Option<String>,
     #[serde(default)]
     pub google_client_id: String,
     #[serde(default)]
@@ -159,7 +159,7 @@ struct ImportJsonRequest {
 }
 
 #[post("/import-xlsx-path", data = "<data>", format = "application/json")]
-async fn import_xlsx_json(_server: McpAccess, db: Editable<'_>, data: Data<'_>) -> JsonApiResult {
+async fn import_xlsx_json(_server: ServerFileAccess, db: Editable<'_>, data: Data<'_>) -> JsonApiResult {
     let req: ImportJsonRequest = read_json_body(data).await?;
     let opts = crate::xlsx_import::ImportOptions {
         account_number: req.account_number.as_deref(),
@@ -360,8 +360,9 @@ async fn save_stocks_allocation(db: Editable<'_>, data: Data<'_>) -> JsonApiResu
 
 // ───────────────────────── MCP (Streamable HTTP) ─────────────────────────
 
-/// 서버 운영용 HTTP MCP와 파일 경로 임포트를 보호한다.
-pub struct McpAccess;
+struct McpAccess(auth::User);
+
+struct ServerFileAccess;
 
 fn origin_allowed(origin: &str, extra: &[String]) -> bool {
     if extra
@@ -388,31 +389,47 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
+fn bearer<'r>(req: &'r Request<'_>) -> Option<&'r str> {
+    req.headers().get_one("Authorization")?.strip_prefix("Bearer ").filter(|token| !token.is_empty())
+}
+
+#[rocket::async_trait]
+impl<'r> FromRequest<'r> for ServerFileAccess {
+    type Error = String;
+
+    async fn from_request(req: &'r Request<'_>) -> request::Outcome<Self, Self::Error> {
+        let cfg = req.rocket().state::<AppConfig>().unwrap();
+        if let (Some(provided), Some(token)) = (bearer(req), cfg.xlsx_path_import_token.as_deref())
+            && constant_time_eq(provided.as_bytes(), token.as_bytes())
+        {
+            return Outcome::Success(Self);
+        }
+        Outcome::Error((Status::Unauthorized, "서버 파일 임포트 인증이 필요합니다".into()))
+    }
+}
+
 #[rocket::async_trait]
 impl<'r> FromRequest<'r> for McpAccess {
-    type Error = &'static str;
+    type Error = String;
 
     async fn from_request(req: &'r Request<'_>) -> request::Outcome<Self, Self::Error> {
         let Some(cfg) = req.rocket().state::<AppConfig>() else {
-            return Outcome::Error((Status::InternalServerError, "config missing"));
+            return Outcome::Error((Status::InternalServerError, "config missing".into()));
         };
         if let Some(origin) = req.headers().get_one("Origin")
             && !origin_allowed(origin, &cfg.mcp_allowed_origins)
         {
-            return Outcome::Error((Status::Forbidden, "origin not allowed"));
+            return Outcome::Error((Status::Forbidden, "origin not allowed".into()));
         }
-        let Some(token) = cfg.mcp_token.as_deref().filter(|t| !t.is_empty()) else {
-            return Outcome::Error((Status::Unauthorized, "HTTP MCP 토큰이 필요합니다"));
+        let Some(token) = bearer(req) else {
+            return Outcome::Error((Status::Unauthorized, "HTTP MCP 토큰이 필요합니다".into()));
         };
-        let provided = req
-            .headers()
-            .get_one("Authorization")
-            .and_then(|h| h.strip_prefix("Bearer "))
-            .unwrap_or_default();
-        if !constant_time_eq(provided.as_bytes(), token.as_bytes()) {
-            return Outcome::Error((Status::Unauthorized, "토큰을 확인하세요"));
+        let db = req.rocket().state::<DatabaseConnection>().unwrap();
+        match auth::mcp_user(db, token).await {
+            Ok(Some(user)) => Outcome::Success(Self(user)),
+            Ok(None) => Outcome::Error((Status::Unauthorized, "토큰을 확인하세요".into())),
+            Err(error) => Outcome::Error(auth::internal(error)),
         }
-        Outcome::Success(McpAccess)
     }
 }
 
@@ -493,9 +510,8 @@ impl<'r> Responder<'r, 'static> for McpResponse {
 
 #[post("/mcp", data = "<data>")]
 async fn mcp_post(
-    _access: McpAccess,
-    kb: &State<crate::kb::Kb>,
-    db: &State<DatabaseConnection>,
+    access: McpAccess,
+    stores: &State<Portfolios>,
     data: Data<'_>,
 ) -> McpResponse {
     let body = match data.open(4.mebibytes()).into_string().await {
@@ -503,7 +519,14 @@ async fn mcp_post(
         Ok(_) => return McpResponse::Error(Status::PayloadTooLarge, "request body too large".into()),
         Err(e) => return McpResponse::Error(Status::BadRequest, e.to_string()),
     };
-    match mcp::handle_raw(db.inner(), Some(kb.inner()), &body).await {
+    let store = match stores.open(&access.0).await {
+        Ok(store) => store,
+        Err(error) => {
+            let (status, message) = auth::internal(error);
+            return McpResponse::Error(status, message);
+        }
+    };
+    match mcp::handle_raw(&store.db, Some(&store.kb), &body, mcp::Transport::Http).await {
         Some(json) => McpResponse::Json(json),
         None => McpResponse::Accepted,
     }
@@ -540,7 +563,6 @@ pub fn build(figment: Figment, config: AppConfig, db: DatabaseConnection) -> Roc
         .manage(graphql::build_schema())
         .manage(Portfolios::new(db.clone(), &config.database_path))
         .manage(db)
-        .manage(crate::kb::Kb::new(&config.database_path))
         .manage(config)
         .attach(rocket::fairing::AdHoc::on_response(
             "개인 데이터 캐시 제한",
@@ -625,7 +647,7 @@ mod tests {
         let cfg = AppConfig {
             database_path: path.clone(),
             static_dir: PathBuf::from("../web/dist"),
-            mcp_token: None,
+            xlsx_path_import_token: None,
             mcp_allowed_origins: Vec::new(),
             legacy_owner_email: Some("owner@example.com".into()),
             google_client_id: "test-client".into(),
@@ -638,6 +660,63 @@ mod tests {
         (client, dir, session)
     }
 
+    async fn issue_token(client: &Client, session: &rocket::http::Cookie<'static>) -> String {
+        let res = client.post("/api/auth/mcp-token").cookie(session.clone()).dispatch().await;
+        assert_eq!(res.status(), Status::Ok);
+        assert_eq!(res.headers().get_one("Cache-Control"), Some("no-store"));
+        res.into_json::<Value>().await.unwrap()["token"].as_str().unwrap().to_owned()
+    }
+
+    #[tokio::test]
+    async fn mcp_tokens_are_account_scoped_rotatable_and_revocable() {
+        use rocket::http::Header;
+        let (client, _dir, owner) = test_client(false).await;
+        let member = login(&client, "member", "member@example.com").await;
+        let management = "/api/auth/mcp-token";
+        assert_eq!(client.post(management).dispatch().await.status(), Status::Unauthorized);
+        assert_eq!(client.post(management).cookie(owner.clone())
+            .header(Header::new("Origin", "https://other.example")).dispatch().await.status(), Status::Forbidden);
+
+        let owner_token = issue_token(&client, &owner).await;
+        let member_token = issue_token(&client, &member).await;
+        let status = client.get(management).cookie(owner.clone()).dispatch().await.into_json::<Value>().await.unwrap();
+        assert!(status["created_at"].is_string());
+        assert!(status.get("token").is_none());
+
+        let mcp_request = |token: &str, body: Value| client.post("/mcp")
+            .header(Header::new("Authorization", format!("Bearer {token}")))
+            .body(body.to_string());
+        let call = |name: &str, arguments: Value| json!({
+            "jsonrpc":"2.0", "id":1, "method":"tools/call", "params":{"name":name,"arguments":arguments}
+        });
+        let update = call("update_settings", json!({"title":"Member private portfolio"}));
+        let response = mcp_request(&member_token, update).cookie(owner.clone())
+            .dispatch().await.into_json::<Value>().await.unwrap();
+        assert_eq!(response["result"]["isError"], false);
+        let strategy = call("get_strategy", json!({}));
+        let member_strategy = mcp_request(&member_token, strategy.clone()).dispatch().await.into_string().await.unwrap();
+        let owner_strategy = mcp_request(&owner_token, strategy).dispatch().await.into_string().await.unwrap();
+        assert!(member_strategy.contains("Member private portfolio"));
+        assert!(!owner_strategy.contains("Member private portfolio"));
+
+        let tools = json!({"jsonrpc":"2.0", "id":2, "method":"tools/list"});
+        let batch = json!([tools.clone(), call("import_holdings_xlsx", json!({"file_path":"server.xlsx"}))]);
+        let response = mcp_request(&member_token, batch).dispatch().await.into_json::<Value>().await.unwrap();
+        let listed = response[0]["result"]["tools"].as_array().unwrap();
+        assert!(listed.iter().all(|tool| tool["name"] != "import_holdings_xlsx"));
+        assert_eq!(response[1]["error"]["code"], -32602);
+        assert_eq!(client.post("/api/import-xlsx-path").cookie(member.clone())
+            .header(Header::new("Authorization", format!("Bearer {member_token}")))
+            .header(ContentType::JSON).body("{}").dispatch().await.status(), Status::Unauthorized);
+
+        let new_token = issue_token(&client, &member).await;
+        assert_eq!(mcp_request(&member_token, tools.clone()).dispatch().await.status(), Status::Unauthorized);
+        assert_eq!(mcp_request(&new_token, tools.clone()).dispatch().await.status(), Status::Ok);
+        assert_eq!(client.delete(management).cookie(member).dispatch().await.status(), Status::NoContent);
+        assert_eq!(mcp_request(&new_token, tools.clone()).dispatch().await.status(), Status::Unauthorized);
+        assert_eq!(mcp_request(&owner_token, tools).dispatch().await.status(), Status::Ok);
+    }
+
     #[tokio::test]
     async fn kb_settings_auth_and_secret_free_status() {
         use rocket::http::Header;
@@ -645,18 +724,9 @@ mod tests {
         let path = dir.path().join("kb.db");
         let (figment, cfg) = crate::load_config(Some(path.clone())).unwrap();
         let db = crate::db::connect(&path).await.unwrap();
-        let client = Client::tracked(build(
-            figment,
-            AppConfig {
-                mcp_token: Some("test-admin".into()),
-                ..cfg
-            },
-            db,
-        ))
-        .await
-        .unwrap();
+        let client = Client::tracked(build(figment, cfg, db)).await.unwrap();
         let session = login(&client, "member", "test@example.com").await;
-        let auth = || Header::new("Authorization", "Bearer test-admin");
+        let token = issue_token(&client, &session).await;
         assert_eq!(
             client.get("/api/integrations/kb").dispatch().await.status(),
             Status::Unauthorized
@@ -700,7 +770,7 @@ mod tests {
         let req = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"query_kb","arguments":{"kind":"fx"}}});
         let res = client
             .post("/mcp")
-            .header(auth())
+            .header(Header::new("Authorization", format!("Bearer {token}")))
             .body(req.to_string())
             .dispatch()
             .await

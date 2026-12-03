@@ -8,9 +8,9 @@ database_path = "data/portfolio.db"
 ## React 빌드 결과물 경로 (../web 에서 npm run build)
 static_dir = "../web/dist"
 
-## /mcp 엔드포인트 보호용 Bearer 토큰. 설정하면 Authorization: Bearer <token> 이 필요하다.
-## 외부(0.0.0.0)에 노출할 때는 반드시 설정할 것. 환경 변수 ROCKET_MCP_TOKEN 으로도 지정 가능.
-# mcp_token = "change-me"
+## /mcp Bearer 토큰은 Google 로그인 후 설정 화면에서 계정별로 발급한다.
+## 서버 로컬 파일 임포트(/api/import-xlsx-path)를 사용할 때만 별도 운영자 토큰을 설정한다.
+# xlsx_path_import_token = "change-me"
 
 ## /mcp 에 Origin 헤더를 보내는 브라우저 클라이언트 중 localhost 외에 허용할 Origin 목록
 # mcp_allowed_origins = ["https://my-dashboard.example.com"]

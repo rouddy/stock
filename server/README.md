@@ -52,7 +52,6 @@ cargo build --release
 
 ```
 [db] data/portfolio.db
-[mcp] mcp_token 미설정 — HTTP MCP 연결이 비활성화되었습니다
 ```
 
 DB 파일이 없으면 새로 만들고 스키마를 적용합니다. 종목이 하나도 없으면 `seed` 명령을 안내하는 줄이 추가로 나옵니다.
@@ -92,7 +91,7 @@ stock-portfolio [명령] [옵션]
 
 1. 코드 기본값 (아래 표의 '기본값')
 2. [`Rocket.toml`](Rocket.toml)의 `[default]` → 현재 프로필 섹션(`[debug]` 또는 `[release]`)
-3. 환경 변수 `ROCKET_<키 대문자>` (예: `ROCKET_PORT=9000`, `ROCKET_MCP_TOKEN=...`)
+3. 환경 변수 `ROCKET_<키 대문자>` (예: `ROCKET_PORT=9000`)
 4. CLI `--db` (`database_path`만)
 
 - **프로필**: debug 빌드(`cargo run`)는 `debug`, release 빌드는 `release`. `ROCKET_PROFILE`로 바꿀 수 있습니다.
@@ -107,13 +106,13 @@ stock-portfolio [명령] [옵션]
 | `log_level` | debug `normal`, release `critical` | Rocket 로그 수준: `off` · `critical` · `normal` · `debug` |
 | `database_path` | `data/portfolio.db` | SQLite 파일. 디렉터리가 없으면 만듦 |
 | `static_dir` | `../web/dist` | 대시보드 빌드 결과물. `index.html`이 없으면 안내 페이지를 대신 보여 줌 |
-| `mcp_token` | 없음 | HTTP MCP 활성화. `/mcp`에 `Authorization: Bearer <token>` 필요 |
+| `xlsx_path_import_token` | 없음 | 서버 로컬 파일 임포트에만 쓰는 운영자 토큰 (`ROCKET_XLSX_PATH_IMPORT_TOKEN`) |
 | `mcp_allowed_origins` | `[]` | localhost 외에 `/mcp` 호출을 허용할 브라우저 Origin (`ROCKET_MCP_ALLOWED_ORIGINS='["https://..."]'`) |
 | `google_client_id`, `google_client_secret` | 없음 | Google OAuth 웹 클라이언트 인증 정보 |
 | `public_url` | `http://localhost:8000` | 브라우저에서 접근하는 서비스의 Origin. 승인 리디렉션 URI는 여기에 `/api/auth/google/callback`을 붙인 주소 |
 | `legacy_owner_email` | 없음 | 기존 원장을 사용할 Google 계정 이메일. 이 사용자의 첫 로그인 전에 설정 |
 
-웹 API는 Google 로그인으로 발급된 `portfolio_session` 쿠키를 확인합니다. CLI에서 호출할 때는 로그인 세션 쿠키를 함께 전달합니다. `X-Portfolio-View`로 `combined` 또는 `personal`을 지정합니다. 생략하면 부모는 통합, 자녀는 개인 범위를 사용합니다. 부모의 개인 범위 조회와 자녀의 통합 범위 쓰기는 403을 반환합니다. 서버 파일 경로를 읽는 HTTP 임포트에는 추가로 운영자 MCP 토큰이 필요합니다.
+웹 API는 Google 로그인으로 발급된 `portfolio_session` 쿠키를 확인합니다. CLI에서 호출할 때는 로그인 세션 쿠키를 함께 전달합니다. `X-Portfolio-View`로 `combined` 또는 `personal`을 지정합니다. 생략하면 부모는 통합, 자녀는 개인 범위를 사용합니다. 부모의 개인 범위 조회와 자녀의 통합 범위 쓰기는 403을 반환합니다. 서버 파일 경로를 읽는 HTTP 임포트에는 추가로 `xlsx_path_import_token`을 Bearer 토큰으로 전달해야 합니다.
 
 인증·Origin 검사의 자세한 동작은 [docs/mcp.md 3.2](../docs/mcp.md#32-인증과-origin-검사)를 보세요.
 
@@ -198,6 +197,7 @@ flowchart LR
 | `POST` | `/api/stocks` | `api_upsert_stocks` | 모니터링·목표 종목 추가/수정 (`{"stocks":[...]}`) |
 | `DELETE` | `/api/stocks`, `/api/stocks/<id>` | `api_delete_stocks`, `api_delete_stock_one` | 모니터링 종목 삭제 (보유 주식 0일 때만 성공) |
 | `POST` | `/api/import-xlsx` | `import_xlsx_upload` | 증권사 엑셀(`.xlsx`) multipart 업로드 동기화 (`dry_run`, `allow_new_account`, `valuation_date` 지원) |
+| `GET`, `POST`, `DELETE` | `/api/auth/mcp-token` | 상태 조회, 발급·교체, 폐기 | Google 로그인 세션의 계정별 HTTP MCP 토큰 관리 |
 | `POST` | `/api/import-xlsx-path` | `import_xlsx_json` | 로컬 경로 기반 엑셀 동기화 (JSON) |
 | `POST` | `/api/allocation/asset-classes` | `save_asset_classes` | 대분류(자산군) 추가·수정·삭제 일괄 저장 |
 | `POST` | `/api/allocation/sectors` | `save_sectors` | 주 섹터 추가·수정·삭제 일괄 저장 |
@@ -641,12 +641,11 @@ rm data/portfolio.db*            # 완전히 비우기 — 다음 실행 때 빈
 - release 빌드: `cargo build --release` → `target/release/stock-portfolio`. 실행에 필요한 것은 바이너리, `Rocket.toml`(또는 환경 변수),
   `web/dist`, DB 디렉터리입니다.
 - Docker 이미지와 `https://stock.ster.pe.kr` 배포 절차는 [Kubernetes 배포 문서](../k8s/README.md)에 있습니다.
-- 다른 컴퓨터에서 접속하게 하려면 `address = "0.0.0.0"`으로 바꾸고 **반드시 `mcp_token`을 설정**하세요.
+- 다른 컴퓨터에서 접속하게 하려면 `address = "0.0.0.0"`으로 바꿉니다. HTTP MCP 토큰은 Google 로그인 후 설정 화면에서 발급합니다.
   HTTPS 리버스 프록시 뒤에서 `ROCKET_PUBLIC_URL`을 실제 서비스 주소로 설정합니다.
 
 ```bash
 ROCKET_ADDRESS=0.0.0.0 \
-ROCKET_MCP_TOKEN='긴-무작위-문자열' \
 ROCKET_STATIC_DIR=/opt/stock/web/dist \
 ./target/release/stock-portfolio --db /var/lib/stock/portfolio.db
 ```
@@ -656,7 +655,7 @@ ROCKET_STATIC_DIR=/opt/stock/web/dist \
 | 출처 | 출력 | 예 |
 |---|---|---|
 | Rocket (요청·라우트·시작 정보) | stdout | `POST /api/graphql application/json:` `>> Matched: (graphql_post) ...` |
-| 앱 | stderr | `[db] 경로`, `[mcp] mcp_token 미설정 ...`, `[web] ... 안내 페이지`, `[graphql] 오류: ...` |
+| 앱 | stderr | `[db] 경로`, `[web] ... 안내 페이지`, `[graphql] 오류: ...` |
 | stdio MCP | stderr만 | `[stock-portfolio] MCP stdio 서버 시작` |
 
 Rocket 로그 양은 `log_level`(또는 `ROCKET_LOG_LEVEL`)로 조절합니다. release 빌드 기본값은 `critical`이라 요청 로그가 나오지 않습니다.

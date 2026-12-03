@@ -9,6 +9,7 @@ import {
 } from '../api'
 import { fmtKrw, fmtPct, fmtPp } from '../format'
 import { KbConnection } from './KbConnection'
+import { McpToken } from './McpToken'
 import { Card } from './Cards'
 import { SegmentedBar } from './Charts'
 import { LevelBadge, StatusBadge } from './StatusBadge'
@@ -18,9 +19,13 @@ const EQUITY = 'equity'
 const CODE_RE = /^[a-z0-9_]+$/
 const UNCLASSIFIED_FILTER = '__unclassified__'
 
-type SettingsTabId = 'allocation' | 'kb'
+type SettingsTabId = 'allocation' | 'kb' | 'mcp'
 
-const SETTINGS_TABS: { id: SettingsTabId; label: string }[] = [{ id: 'allocation', label: '자산배분' }, { id: 'kb', label: 'KB증권 연결' }]
+const SETTINGS_TABS: { id: SettingsTabId; label: string }[] = [
+  { id: 'allocation', label: '자산배분' },
+  { id: 'kb', label: 'KB증권 연결' },
+  { id: 'mcp', label: 'MCP 토큰' },
+]
 
 function slotOf(index: number): number {
   return index < 8 ? index + 1 : 8
@@ -1871,6 +1876,9 @@ export function SettingsPage({
       </div>
       {visitedKb && <div hidden={activeTab !== 'kb'} role="tabpanel" id="panel-kb" aria-labelledby="tab-kb">
         <KbConnection onDirtyChange={setDirtyKb} />
+      </div>}
+      {activeTab === 'mcp' && <div role="tabpanel" id="panel-mcp" aria-labelledby="tab-mcp">
+        <McpToken />
       </div>}
     </div>
   )

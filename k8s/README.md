@@ -14,7 +14,7 @@
 
 1. `stock.ster.pe.kr`의 DNS 레코드를 공개 Traefik 주소로 지정합니다. 현재 클러스터에서는 `cashbook.ster.pe.kr`과 동일한 Ingress 주소를 사용합니다. 외부에서 80번 포트는 Let's Encrypt HTTP-01 검증에, 443번 포트는 HTTPS 접속에 연결되어야 합니다.
 2. Google Cloud의 웹 애플리케이션 OAuth 클라이언트에 승인된 리디렉션 URI `https://stock.ster.pe.kr/api/auth/google/callback`을 추가합니다.
-3. 저장소 루트에서 Secret 입력 파일을 만들고 OAuth 클라이언트 ID와 보안 비밀을 채웁니다. `ROCKET_MCP_TOKEN`에는 `openssl rand -hex 32`로 만든 값을 넣습니다. 값을 따옴표 없이 입력합니다. 기존 원장을 가져오는 경우, 그 원장을 이어받을 계정의 이메일을 첫 로그인 전에 `ROCKET_LEGACY_OWNER_EMAIL`에 지정합니다.
+3. 저장소 루트에서 Secret 입력 파일을 만들고 OAuth 클라이언트 ID와 보안 비밀을 채웁니다. 값을 따옴표 없이 입력합니다. 기존 원장을 가져오는 경우, 그 원장을 이어받을 계정의 이메일을 첫 로그인 전에 `ROCKET_LEGACY_OWNER_EMAIL`에 지정합니다.
 
    ```bash
    (umask 077; cp -n k8s/setup/secret.env.example k8s/setup/secret.env)
@@ -40,6 +40,8 @@ curl -sSI http://stock.ster.pe.kr/
 kubectl -n stock get pods,pvc,ingress,certificate
 kubectl -n stock logs deployment/stock
 ```
+
+배포 후 Google로 로그인하고 **설정 → MCP 토큰**에서 계정별 HTTP MCP 토큰을 발급합니다. 토큰 해시는 원장과 함께 PVC에 저장됩니다. 기존 공용 MCP 토큰을 사용하던 클라이언트에는 새 계정 토큰을 등록합니다.
 
 ## CircleCI 빌드와 이미지 게시
 
