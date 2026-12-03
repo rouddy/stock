@@ -50,8 +50,6 @@ workflows:
       - build-image:
           filters: &build-filters
             branches:
-              only:
-                - master
-                - feature/k8s
+              only: master
       - build-web:
           filters: *build-filters
