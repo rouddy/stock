@@ -9,7 +9,7 @@ use std::collections::{BTreeMap, HashMap};
 use async_graphql::{Enum, SimpleObject};
 use serde::Serialize;
 
-use crate::model::{Account, AccountType, EQUITY, FxRate, Holding, Portfolio, Settings};
+use crate::model::{Account, AccountType, EQUITY, FxRate, Holding, Portfolio, Settings, Stock};
 
 // `+ 0.0`: 빈 합계(-0.0)가 "-0"으로 표시되지 않도록 정규화
 fn krw(x: f64) -> f64 {
@@ -83,10 +83,69 @@ fn status(current: f64, target: Option<f64>, tolerance: f64, max: Option<f64>) -
     }
 }
 
-/// 보유 종목(계좌별 한 행) + 환산 금액·비중
+fn stock_status(s: &Settings, raw_weight: f64, held: bool, target: Option<f64>) -> Status {
+    if pct(raw_weight) > s.single_holding_max_weight + EPS {
+        return Status::OverMax;
+    }
+    let Some(target) = target else {
+        return Status::Ok;
+    };
+    let diff = pct(raw_weight - pct(target));
+    if diff >= s.holding_rebalance_pp {
+        Status::OverMax
+    } else if diff >= s.holding_buy_stop_pp {
+        Status::Over
+    } else if target > EPS && (!held || pct(pct(target) - raw_weight) >= s.holding_buy_stop_pp) {
+        Status::Under
+    } else {
+        Status::Ok
+    }
+}
+
+/// 종목(모니터링 · 분류 · 목표 관리, 1종목 1행). 모든 계좌의 보유분을 합산하며 미보유 종목도 포함한다.
+#[derive(Debug, Clone, Serialize, SimpleObject)]
+pub struct StockView {
+    pub id: i64,
+    pub name: String,
+    pub symbol: Option<String>,
+    pub asset_class: String,
+    pub asset_class_name: String,
+    pub sector: Option<String>,
+    /// 보유 여부 (연결된 보유 행이 1건 이상이고 평가액/수량이 0보다 큼)
+    pub held: bool,
+    /// 연결된 계좌별 보유 행 수 (0이면 미보유 모니터링 종목)
+    pub holding_count: i64,
+    /// 연결된 보유 행 id 목록 (평가액 내림차순)
+    pub holding_ids: Vec<i64>,
+    /// 보유 계좌 표시 이름 목록 (중복 제거)
+    pub accounts: Vec<String>,
+    /// 합산 원화 평가액 (미보유면 0)
+    pub value_krw: f64,
+    /// 가족 전체 대비 현재 비중(%)
+    pub weight: f64,
+    /// 주식 위험자산 내 비중(%) — equity 자산군만
+    pub weight_in_equity: Option<f64>,
+    /// Level 3 종목 목표 비중 (가족 전체 대비 %)
+    pub target_weight: Option<f64>,
+    /// 종목 목표 금액 (= 가족 전체 × 종목 목표 비중)
+    pub target_value: Option<f64>,
+    /// 목표 금액 − 현재 평가액 (양수면 부족/매수 여력, 음수면 초과)
+    pub gap_value: Option<f64>,
+    /// 현재 비중 − 종목 목표 비중 (%p)
+    pub diff_pp: Option<f64>,
+    pub status: Status,
+    pub exposures: Vec<String>,
+    pub strategy_tags: Vec<String>,
+    pub note: Option<String>,
+    pub updated_at: String,
+}
+
+/// 보유 잔고(계좌별 한 행) + 환산 금액·비중
 #[derive(Debug, Clone, Serialize, SimpleObject)]
 pub struct HoldingView {
     pub id: i64,
+    /// 소속 종목 id (stocks.id)
+    pub stock_id: i64,
     pub name: String,
     pub symbol: Option<String>,
     pub owner: String,
@@ -109,11 +168,23 @@ pub struct HoldingView {
     pub weight: f64,
     /// 주식 위험자산 내 비중(%) — equity 자산군만
     pub weight_in_equity: Option<f64>,
+    /// 소속 종목의 목표 비중 (가족 전체 대비 %)
     pub target_weight: Option<f64>,
+    /// 소속 종목 합산 비중 − 종목 목표 비중 (%p)
     pub diff_pp: Option<f64>,
     pub exposures: Vec<String>,
     pub strategy_tags: Vec<String>,
     pub note: Option<String>,
+    /// 매입단가 (보유 통화 기준)
+    pub cost_basis: Option<f64>,
+    /// 매입금액 (보유 통화 기준)
+    pub purchase_amount: Option<f64>,
+    /// 평가손익 (보유 통화 기준)
+    pub unrealized_gain: Option<f64>,
+    /// 평가손익 (원화 환산)
+    pub unrealized_gain_krw: Option<f64>,
+    /// 수익률 (%)
+    pub return_rate: Option<f64>,
     pub updated_at: String,
 }
 
@@ -152,6 +223,7 @@ pub struct SectorView {
     pub max_weight: Option<f64>,
     pub tolerance_pp: f64,
     pub status: Status,
+    /// 이 섹터에서 현재 보유 중인 종목 이름
     pub holdings: Vec<String>,
 }
 
@@ -189,7 +261,7 @@ pub struct OwnerView {
 }
 
 /// 보조 노출/전략 태그 집계. 같은 종목이 여러 태그에 중복 포함되므로 합계는 100%가 아니다.
-/// holdings는 종목명 목록이며, 여러 계좌에 나눠 보유한 종목도 한 번만 나온다.
+/// holdings는 현재 보유 중인 종목명 목록이며, 여러 계좌에 나눠 보유한 종목도 한 번만 나온다.
 #[derive(Debug, Clone, Serialize, SimpleObject)]
 pub struct TagView {
     pub tag: String,
@@ -209,9 +281,9 @@ pub struct Alert {
 /// 종목별 합산 (여러 계좌에 나눠 보유한 같은 종목을 합친 값)
 #[derive(Debug, Clone, Serialize, SimpleObject)]
 pub struct TopHolding {
-    /// 평가액이 가장 큰 행의 id
+    /// 종목 id (stocks.id)
     pub id: i64,
-    /// 합산한 행 id 전체 (평가액 내림차순)
+    /// 합산한 보유 행 id 전체 (평가액 내림차순)
     pub holding_ids: Vec<i64>,
     pub name: String,
     pub sector: Option<String>,
@@ -226,7 +298,12 @@ pub struct Summary {
     pub fx_rates: Vec<FxRate>,
     pub total_value: f64,
     pub equity_value: f64,
+    /// 계좌별 보유 행 수
     pub holding_count: i64,
+    /// 전체 관리·모니터링 종목 수 (보유 + 미보유)
+    pub stock_count: i64,
+    /// 미보유 모니터링 종목 수
+    pub unheld_stock_count: i64,
     pub asset_classes: Vec<AssetClassView>,
     pub asset_class_target_sum: f64,
     pub sectors: Vec<SectorView>,
@@ -245,38 +322,177 @@ pub struct Summary {
     pub alerts: Vec<Alert>,
 }
 
-fn value_krw(p: &Portfolio, h: &Holding) -> f64 {
-    h.market_value * p.fx(&h.currency).unwrap_or(0.0)
+pub(crate) fn value_krw(p: &Portfolio, h: &Holding) -> f64 {
+    h.market_value * h.member_fx.or_else(|| p.fx(&h.currency)).unwrap_or(0.0)
+}
+
+fn holding_is_nonzero(h: &Holding) -> bool {
+    h.market_value.abs() > EPS || h.quantity.is_some_and(|q| q.abs() > EPS)
 }
 
 fn totals(p: &Portfolio) -> (f64, f64) {
     let total: f64 = p.holdings.iter().map(|h| value_krw(p, h)).sum();
-    let equity: f64 = p.holdings.iter().filter(|h| h.asset_class == EQUITY).map(|h| value_krw(p, h)).sum();
+    let equity: f64 = p
+        .holdings
+        .iter()
+        .filter(|h| p.stock(h.stock_id).is_some_and(|s| s.asset_class == EQUITY))
+        .map(|h| value_krw(p, h))
+        .sum();
     (total, equity)
 }
 
-/// 평가액 내림차순으로 정렬된 종목 목록
+/// 종목별 합산 정보 (stocks 전체 — 미보유 종목 포함)
+struct StockAggregate<'a> {
+    stock: &'a Stock,
+    /// 보유 행 목록 (원화 평가액 내림차순)
+    rows: Vec<(&'a Holding, f64)>,
+    value: f64,
+    held: bool,
+}
+
+fn stock_aggregates(p: &Portfolio) -> Vec<StockAggregate<'_>> {
+    let mut by_stock: HashMap<i64, Vec<(&Holding, f64)>> = HashMap::new();
+    for h in &p.holdings {
+        by_stock.entry(h.stock_id).or_default().push((h, value_krw(p, h)));
+    }
+    for rows in by_stock.values_mut() {
+        rows.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.id.cmp(&b.0.id)));
+    }
+
+    let mut out: Vec<StockAggregate<'_>> = p
+        .stocks
+        .iter()
+        .map(|stock| {
+            let rows = by_stock.remove(&stock.id).unwrap_or_default();
+            let value: f64 = rows.iter().map(|(_, v)| *v).sum();
+            let held = rows.iter().any(|(h, _)| holding_is_nonzero(h));
+            StockAggregate { stock, rows, value, held }
+        })
+        .collect();
+    out.sort_by(|a, b| {
+        b.value
+            .total_cmp(&a.value)
+            .then_with(|| b.stock.target_weight.unwrap_or(-1.0).total_cmp(&a.stock.target_weight.unwrap_or(-1.0)))
+            .then(a.stock.id.cmp(&b.stock.id))
+    });
+    out
+}
+
+/// 모니터링·목표 종목 전체 (합산 평가액 내림차순, 미보유는 목표 비중 내림차순)
+pub fn stock_views(p: &Portfolio) -> Vec<StockView> {
+    let (total, equity) = totals(p);
+    let aggs = stock_aggregates(p);
+    aggs.into_iter()
+        .map(|agg| {
+            let s = agg.stock;
+            let raw_weight = ratio(agg.value, total);
+            let target_value = s.target_weight.map(|t| krw(total * t / 100.0));
+            let gap_value = target_value.map(|tv| krw(tv - agg.value));
+            let diff_pp = s.target_weight.map(|t| pct(raw_weight - t));
+            let mut accounts: Vec<String> = Vec::new();
+            for (h, _) in &agg.rows {
+                if let Some(acc) = h.account_id.and_then(|id| p.account(id)) {
+                    let label = acc.label();
+                    if !accounts.contains(&label) {
+                        accounts.push(label);
+                    }
+                }
+            }
+            StockView {
+                id: s.id,
+                name: s.name.clone(),
+                symbol: s.symbol.clone(),
+                asset_class: s.asset_class.clone(),
+                asset_class_name: p.asset_class(&s.asset_class).map(|a| a.name.clone()).unwrap_or_default(),
+                sector: s.sector_id.and_then(|id| p.sector(id)).map(|sec| sec.name.clone()),
+                held: agg.held,
+                holding_count: agg.rows.len() as i64,
+                holding_ids: agg.rows.iter().map(|(h, _)| h.id).collect(),
+                accounts,
+                value_krw: krw(agg.value),
+                weight: pct(raw_weight),
+                weight_in_equity: (s.asset_class == EQUITY).then(|| pct(ratio(agg.value, equity))),
+                target_weight: s.target_weight,
+                target_value,
+                gap_value,
+                diff_pp,
+                status: stock_status(&p.settings, raw_weight, agg.held, s.target_weight),
+                exposures: s.exposures.clone(),
+                strategy_tags: s.strategy_tags.clone(),
+                note: s.note.clone(),
+                updated_at: s.updated_at.clone(),
+            }
+        })
+        .collect()
+}
+
+/// 종목 목록 필터 (모두 선택, 대소문자 무시)
+#[derive(Debug, Default, serde::Deserialize)]
+pub struct StockFilter {
+    pub asset_class: Option<String>,
+    pub sector: Option<String>,
+    /// true = 보유 중만, false = 미보유 모니터링만
+    pub held: Option<bool>,
+    /// true = 목표 비중이 설정된 종목만, false = 목표 비중 없는 종목만
+    pub has_target: Option<bool>,
+    /// 종목명·티커·메모·태그 부분 일치
+    pub query: Option<String>,
+}
+
+pub fn filter_stocks(views: Vec<StockView>, f: &StockFilter) -> Vec<StockView> {
+    let matches = |field: &Option<String>, value: Option<&str>| match field.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(want) => value.is_some_and(|v| v.eq_ignore_ascii_case(want)),
+        None => true,
+    };
+    let query = f.query.as_deref().map(|q| q.trim().to_lowercase()).filter(|q| !q.is_empty());
+    views
+        .into_iter()
+        .filter(|s| matches(&f.asset_class, Some(&s.asset_class)))
+        .filter(|s| matches(&f.sector, s.sector.as_deref()))
+        .filter(|s| f.held.is_none_or(|want| s.held == want))
+        .filter(|s| f.has_target.is_none_or(|want| s.target_weight.is_some() == want))
+        .filter(|s| match &query {
+            Some(q) => [Some(&s.name), s.symbol.as_ref(), s.note.as_ref()]
+                .into_iter()
+                .flatten()
+                .chain(s.exposures.iter())
+                .chain(s.strategy_tags.iter())
+                .any(|t| t.to_lowercase().contains(q)),
+            None => true,
+        })
+        .collect()
+}
+
+/// 평가액 내림차순으로 정렬된 보유 잔고 목록 (계좌별 한 행)
 pub fn holding_views(p: &Portfolio) -> Vec<HoldingView> {
     let (total, equity) = totals(p);
+    let mut stock_value_map: HashMap<i64, f64> = HashMap::new();
+    for h in &p.holdings {
+        *stock_value_map.entry(h.stock_id).or_default() += value_krw(p, h);
+    }
+
     let mut views: Vec<HoldingView> = p
         .holdings
         .iter()
-        .map(|h| {
-            let fx = p.fx(&h.currency).unwrap_or(0.0);
+        .filter_map(|h| {
+            let stock = p.stock(h.stock_id)?;
+            let fx = h.member_fx.or_else(|| p.fx(&h.currency)).unwrap_or(0.0);
             let value = h.market_value * fx;
             let weight = ratio(value, total);
+            let stock_weight = ratio(*stock_value_map.get(&stock.id).unwrap_or(&0.0), total);
             let account = h.account_id.and_then(|id| p.account(id));
-            HoldingView {
+            Some(HoldingView {
                 id: h.id,
-                name: h.name.clone(),
-                symbol: h.symbol.clone(),
+                stock_id: stock.id,
+                name: stock.name.clone(),
+                symbol: stock.symbol.clone(),
                 owner: h.owner.clone(),
                 account_id: h.account_id,
                 account: account.map(Account::label),
                 account_type: account.map(|a| a.account_type),
-                asset_class: h.asset_class.clone(),
-                asset_class_name: p.asset_class(&h.asset_class).map(|a| a.name.clone()).unwrap_or_default(),
-                sector: h.sector_id.and_then(|id| p.sector(id)).map(|s| s.name.clone()),
+                asset_class: stock.asset_class.clone(),
+                asset_class_name: p.asset_class(&stock.asset_class).map(|a| a.name.clone()).unwrap_or_default(),
+                sector: stock.sector_id.and_then(|id| p.sector(id)).map(|s| s.name.clone()),
                 currency: h.currency.clone(),
                 quantity: h.quantity,
                 price: h.price,
@@ -284,23 +500,29 @@ pub fn holding_views(p: &Portfolio) -> Vec<HoldingView> {
                 fx_rate: fx,
                 value_krw: krw(value),
                 weight: pct(weight),
-                weight_in_equity: (h.asset_class == EQUITY).then(|| pct(ratio(value, equity))),
-                target_weight: h.target_weight,
-                diff_pp: h.target_weight.map(|t| pct(weight - t)),
-                exposures: h.exposures.clone(),
-                strategy_tags: h.strategy_tags.clone(),
-                note: h.note.clone(),
+                weight_in_equity: (stock.asset_class == EQUITY).then(|| pct(ratio(value, equity))),
+                target_weight: stock.target_weight,
+                diff_pp: stock.target_weight.map(|t| pct(stock_weight - t)),
+                exposures: stock.exposures.clone(),
+                strategy_tags: stock.strategy_tags.clone(),
+                note: stock.note.clone(),
+                cost_basis: h.cost_basis,
+                purchase_amount: h.purchase_amount,
+                unrealized_gain: h.unrealized_gain,
+                unrealized_gain_krw: h.unrealized_gain.map(|g| krw(g * fx)),
+                return_rate: h.return_rate,
                 updated_at: h.updated_at.clone(),
-            }
+            })
         })
         .collect();
     views.sort_by(|a, b| b.value_krw.total_cmp(&a.value_krw).then(a.id.cmp(&b.id)));
     views
 }
 
-/// 종목 목록 필터 (모두 선택, 대소문자 무시)
+/// 보유 잔고 목록 필터 (모두 선택, 대소문자 무시)
 #[derive(Debug, Default, serde::Deserialize)]
 pub struct HoldingFilter {
+    pub stock_id: Option<i64>,
     pub asset_class: Option<String>,
     pub sector: Option<String>,
     pub owner: Option<String>,
@@ -321,6 +543,7 @@ pub fn filter_holdings(views: Vec<HoldingView>, f: &HoldingFilter) -> Vec<Holdin
     let account_type = f.account_type.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(AccountType::parse);
     views
         .into_iter()
+        .filter(|h| f.stock_id.is_none_or(|id| h.stock_id == id))
         .filter(|h| matches(&f.asset_class, Some(&h.asset_class)))
         .filter(|h| matches(&f.sector, h.sector.as_deref()))
         .filter(|h| matches(&f.owner, Some(&h.owner)))
@@ -336,24 +559,15 @@ pub fn filter_holdings(views: Vec<HoldingView>, f: &HoldingFilter) -> Vec<Holdin
         .collect()
 }
 
-/// 종목명 목록 (같은 종목을 여러 계좌에 보유해도 한 번만)
-fn unique_names<'a>(holdings: impl IntoIterator<Item = &'a Holding>) -> Vec<String> {
-    let mut names: Vec<String> = Vec::new();
-    for h in holdings {
-        if !names.contains(&h.name) {
-            names.push(h.name.clone());
-        }
-    }
-    names
-}
-
-fn tag_views(p: &Portfolio, total: f64, tags_of: impl Fn(&Holding) -> &Vec<String>) -> Vec<TagView> {
-    let mut map: BTreeMap<String, (f64, Vec<&Holding>)> = BTreeMap::new();
-    for h in &p.holdings {
-        for tag in tags_of(h) {
+fn tag_views(aggs: &[StockAggregate<'_>], total: f64, tags_of: impl Fn(&Stock) -> &Vec<String>) -> Vec<TagView> {
+    let mut map: BTreeMap<String, (f64, Vec<String>)> = BTreeMap::new();
+    for agg in aggs.iter().filter(|a| a.held) {
+        for tag in tags_of(agg.stock) {
             let entry = map.entry(tag.clone()).or_default();
-            entry.0 += value_krw(p, h);
-            entry.1.push(h);
+            entry.0 += agg.value;
+            if !entry.1.contains(&agg.stock.name) {
+                entry.1.push(agg.stock.name.clone());
+            }
         }
     }
     let mut views: Vec<TagView> = map
@@ -362,42 +576,11 @@ fn tag_views(p: &Portfolio, total: f64, tags_of: impl Fn(&Holding) -> &Vec<Strin
             tag,
             value: krw(value),
             weight: pct(ratio(value, total)),
-            holdings: unique_names(holdings),
+            holdings,
         })
         .collect();
     views.sort_by(|a, b| b.value.total_cmp(&a.value));
     views
-}
-
-/// 같은 종목(Holding::stock_key)의 계좌별 행을 합친 값
-struct StockTotal<'a> {
-    /// 평가액 내림차순. 첫 행이 대표(이름·섹터 표시용)
-    rows: Vec<&'a Holding>,
-    value: f64,
-    /// 행별 종목 목표의 합. 목표가 있는 행이 하나도 없으면 None
-    target_weight: Option<f64>,
-}
-
-/// 종목별 합산 (평가액 내림차순)
-fn stock_totals(p: &Portfolio) -> Vec<StockTotal<'_>> {
-    let mut rows: Vec<(&Holding, f64)> = p.holdings.iter().map(|h| (h, value_krw(p, h))).collect();
-    rows.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.id.cmp(&b.0.id)));
-    let mut stocks: Vec<StockTotal> = Vec::new();
-    let mut index: HashMap<String, usize> = HashMap::new();
-    for (h, value) in rows {
-        let i = *index.entry(h.stock_key()).or_insert_with(|| {
-            stocks.push(StockTotal { rows: Vec::new(), value: 0.0, target_weight: None });
-            stocks.len() - 1
-        });
-        let st = &mut stocks[i];
-        st.rows.push(h);
-        st.value += value;
-        if let Some(t) = h.target_weight {
-            st.target_weight = Some(st.target_weight.unwrap_or(0.0) + t);
-        }
-    }
-    stocks.sort_by(|a, b| b.value.total_cmp(&a.value)); // 안정 정렬: 같은 금액이면 대표 행 순서 유지
-    stocks
 }
 
 /// 계좌별 평가액 (평가액 내림차순)과 계좌 미지정 금액
@@ -424,6 +607,7 @@ fn alert(level: AlertLevel, scope: AlertScope, subject: impl Into<String>, messa
 pub fn compute(p: &Portfolio) -> Summary {
     let s = &p.settings;
     let (total, equity) = totals(p);
+    let aggs = stock_aggregates(p);
     let mut alerts: Vec<Alert> = Vec::new();
 
     // Level 1: 자산군
@@ -431,8 +615,11 @@ pub fn compute(p: &Portfolio) -> Summary {
         .asset_classes
         .iter()
         .map(|a| {
-            let current: f64 =
-                p.holdings.iter().filter(|h| h.asset_class == a.code).map(|h| value_krw(p, h)).sum();
+            let current: f64 = aggs
+                .iter()
+                .filter(|agg| agg.stock.asset_class == a.code)
+                .map(|agg| agg.value)
+                .sum();
             let weight = ratio(current, total);
             let target_value = total * a.target_weight / 100.0;
             let tolerance = a.tolerance_pp.unwrap_or(s.rebalance_band_pp);
@@ -483,12 +670,11 @@ pub fn compute(p: &Portfolio) -> Summary {
         .sectors
         .iter()
         .map(|sec| {
-            let members: Vec<&Holding> = p
-                .holdings
+            let members: Vec<&StockAggregate<'_>> = aggs
                 .iter()
-                .filter(|h| h.asset_class == EQUITY && h.sector_id == Some(sec.id))
+                .filter(|agg| agg.stock.asset_class == EQUITY && agg.stock.sector_id == Some(sec.id) && agg.held)
                 .collect();
-            let current: f64 = members.iter().map(|h| value_krw(p, h)).sum();
+            let current: f64 = members.iter().map(|agg| agg.value).sum();
             let w_eq = ratio(current, equity);
             sector_weights.insert(sec.id, (current, w_eq));
             let target_value = total * equity_target / 100.0 * sec.target_weight / 100.0;
@@ -549,7 +735,7 @@ pub fn compute(p: &Portfolio) -> Summary {
                 max_weight: sec.max_weight,
                 tolerance_pp: tolerance,
                 status: st,
-                holdings: unique_names(members.iter().copied()),
+                holdings: members.iter().map(|agg| agg.stock.name.clone()).collect(),
             }
         })
         .collect();
@@ -563,11 +749,11 @@ pub fn compute(p: &Portfolio) -> Summary {
         ));
     }
 
-    let unclassified: Vec<&Holding> =
-        p.holdings.iter().filter(|h| h.asset_class == EQUITY && h.sector_id.is_none()).collect();
-    let unclassified_equity_value: f64 = unclassified.iter().map(|h| value_krw(p, h)).sum();
+    let unclassified: Vec<&StockAggregate<'_>> =
+        aggs.iter().filter(|agg| agg.stock.asset_class == EQUITY && agg.stock.sector_id.is_none()).collect();
+    let unclassified_equity_value: f64 = unclassified.iter().map(|agg| agg.value).sum();
     if !unclassified.is_empty() {
-        let names = unique_names(unclassified.iter().copied());
+        let names: Vec<String> = unclassified.iter().map(|agg| agg.stock.name.clone()).collect();
         alerts.push(alert(
             AlertLevel::Warning,
             AlertScope::Holding,
@@ -615,27 +801,27 @@ pub fn compute(p: &Portfolio) -> Summary {
         })
         .collect();
 
-    // Level 3: 개별 종목 한도 — 같은 종목은 모든 계좌 보유분을 합산해 점검한다
-    let stocks = stock_totals(p);
-    for st in &stocks {
-        let name = &st.rows[0].name;
-        let raw_weight = ratio(st.value, total);
+    // Level 3: 개별 종목 한도 및 목표 점검 (계좌별 보유분 합산 + 미보유 목표 종목 포함)
+    for agg in &aggs {
+        let name = &agg.stock.name;
+        let raw_weight = ratio(agg.value, total);
         let weight = pct(raw_weight);
-        let merged = if st.rows.len() > 1 { format!(" (보유 {}건 합산)", st.rows.len()) } else { String::new() };
+        let merged = if agg.rows.len() > 1 { format!(" (보유 {}건 합산)", agg.rows.len()) } else { String::new() };
         if weight > s.single_holding_max_weight + EPS {
             alerts.push(alert(
                 AlertLevel::Critical,
                 AlertScope::Holding,
                 name,
                 format!(
-                    "{name} 가족 전체 비중 {weight:.2}%{merged} — 단일 종목 한도 {}% 초과, 신규 매수 제한 검토",
+                    "{name} 포트폴리오 전체 비중 {weight:.2}%{merged} — 단일 종목 한도 {}% 초과, 신규 매수 제한 검토",
                     s.single_holding_max_weight
                 ),
             ));
         }
-        if let Some(target) = st.target_weight {
+        if let Some(target) = agg.stock.target_weight {
             let target = pct(target);
             let diff = pct(raw_weight - target);
+            let target_value = total * target / 100.0;
             if diff >= s.holding_rebalance_pp {
                 alerts.push(alert(
                     AlertLevel::Critical,
@@ -649,6 +835,24 @@ pub fn compute(p: &Portfolio) -> Summary {
                     AlertScope::Holding,
                     name,
                     format!("{name} {weight:.2}%{merged} — 종목 목표 {target}% 대비 {diff:+.2}%p, 신규 매수 중단 검토"),
+                ));
+            } else if target > EPS && !agg.held {
+                alerts.push(alert(
+                    AlertLevel::Info,
+                    AlertScope::Holding,
+                    name,
+                    format!("{name} 미보유 — 종목 목표 {target}% (목표 금액 {}원)", won(target_value)),
+                ));
+            } else if target > EPS && pct(target - raw_weight) >= s.holding_buy_stop_pp {
+                alerts.push(alert(
+                    AlertLevel::Info,
+                    AlertScope::Holding,
+                    name,
+                    format!(
+                        "{name} {weight:.2}%{merged} — 종목 목표 {target}% 대비 {:.2}%p 부족 (부족액 {}원)",
+                        pct(target - raw_weight),
+                        won(target_value - agg.value)
+                    ),
                 ));
             }
         }
@@ -669,12 +873,16 @@ pub fn compute(p: &Portfolio) -> Summary {
 
     alerts.sort_by_key(|a| a.level); // Critical → Warning → Info (안정 정렬)
 
+    let unheld_stock_count = aggs.iter().filter(|a| !a.held).count() as i64;
+
     Summary {
         settings: s.clone(),
         fx_rates: p.fx_rates.clone(),
         total_value: krw(total),
         equity_value: krw(equity),
         holding_count: p.holdings.len() as i64,
+        stock_count: p.stocks.len() as i64,
+        unheld_stock_count,
         asset_classes,
         asset_class_target_sum,
         sectors,
@@ -684,21 +892,19 @@ pub fn compute(p: &Portfolio) -> Summary {
         owners,
         accounts,
         unassigned_account_value,
-        exposures: tag_views(p, total, |h| &h.exposures),
-        strategy_tags: tag_views(p, total, |h| &h.strategy_tags),
-        top_holdings: stocks
+        exposures: tag_views(&aggs, total, |st| &st.exposures),
+        strategy_tags: tag_views(&aggs, total, |st| &st.strategy_tags),
+        top_holdings: aggs
             .iter()
+            .filter(|agg| agg.held)
             .take(10)
-            .map(|st| {
-                let first = st.rows[0];
-                TopHolding {
-                    id: first.id,
-                    holding_ids: st.rows.iter().map(|h| h.id).collect(),
-                    name: first.name.clone(),
-                    sector: first.sector_id.and_then(|id| p.sector(id)).map(|s| s.name.clone()),
-                    value_krw: krw(st.value),
-                    weight: pct(ratio(st.value, total)),
-                }
+            .map(|agg| TopHolding {
+                id: agg.stock.id,
+                holding_ids: agg.rows.iter().map(|(h, _)| h.id).collect(),
+                name: agg.stock.name.clone(),
+                sector: agg.stock.sector_id.and_then(|id| p.sector(id)).map(|sec| sec.name.clone()),
+                value_krw: krw(agg.value),
+                weight: pct(ratio(agg.value, total)),
             })
             .collect(),
         alerts,

@@ -23,6 +23,11 @@ export function fmtPct(n: number, digits = 2): string {
   return `${n.toFixed(digits)}%`
 }
 
+export function fmtPctSigned(n: number, digits = 2): string {
+  const r = Number(n.toFixed(digits))
+  return `${r > 0 ? '+' : r < 0 ? '−' : ''}${Math.abs(r).toFixed(digits)}%`
+}
+
 export function fmtPp(n: number, digits = 2): string {
   const s = n.toFixed(digits)
   const zero = Number(s) === 0

@@ -1,4 +1,5 @@
-//! 보유 종목 (계좌별 한 행). market_value는 보유 통화 기준이며, exposures/strategy_tags는 JSON 배열 문자열이다.
+//! 보유 잔고 원장 (계좌별 한 행). market_value는 보유 통화 기준이며,
+//! 종목의 분류·목표·태그·메모는 stocks(stock_id)에 보관한다.
 
 use sea_orm::entity::prelude::*;
 
@@ -7,21 +8,19 @@ use sea_orm::entity::prelude::*;
 pub struct Model {
     #[sea_orm(primary_key)]
     pub id: i64,
-    pub name: String,
-    pub symbol: Option<String>,
+    /// stocks.id (ON DELETE RESTRICT)
+    pub stock_id: i64,
     pub owner: String,
     /// accounts.id. NULL = 계좌 미지정
     pub account_id: Option<i64>,
-    pub asset_class: String,
-    pub sector_id: Option<i64>,
     pub currency: String,
     pub quantity: Option<f64>,
     pub price: Option<f64>,
     pub market_value: f64,
-    pub target_weight: Option<f64>,
-    pub exposures: String,
-    pub strategy_tags: String,
-    pub note: Option<String>,
+    pub cost_basis: Option<f64>,
+    pub purchase_amount: Option<f64>,
+    pub unrealized_gain: Option<f64>,
+    pub return_rate: Option<f64>,
     pub created_at: String,
     pub updated_at: String,
 }

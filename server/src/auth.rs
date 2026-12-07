@@ -1,0 +1,543 @@
+//! Google 로그인, 서버 세션, 수락 기반 가족 초대.
+use anyhow::{Context, Result, ensure};
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+use ring::{
+    digest,
+    rand::{SecureRandom, SystemRandom},
+};
+use rocket::http::{Cookie, CookieJar, Method, SameSite, Status};
+use rocket::request::{self, FromRequest, Outcome};
+use rocket::response::Redirect;
+use rocket::serde::json::{Json, Value, json};
+use rocket::time::Duration;
+use rocket::{Request, Route, State, delete, get, post, routes};
+use sea_orm::{ConnectionTrait, DatabaseConnection, DbBackend, QueryResult, Statement, TransactionTrait};
+use serde::{Deserialize, Serialize};
+
+use crate::{family::Portfolios, web::AppConfig};
+
+pub type HttpError = (Status, String);
+const SESSION: &str = "portfolio_session";
+const FLOW: &str = "portfolio_google_flow";
+const WEEK: i64 = 7 * 86400;
+
+pub fn internal(error: impl std::fmt::Display) -> HttpError {
+    eprintln!("[포트폴리오] {error}");
+    (Status::InternalServerError, "요청을 처리할 수 없습니다".into())
+}
+
+pub fn sql<const N: usize>(db: &DatabaseConnection, query: &str, args: [sea_orm::Value; N]) -> Statement {
+    Statement::from_sql_and_values(db.get_database_backend(), query, args)
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct User {
+    pub id: i64,
+    pub email: String,
+    pub parent_id: Option<i64>,
+    #[serde(skip)]
+    pub legacy: bool,
+    #[serde(skip)]
+    pub portfolio_key: String,
+}
+
+impl User {
+    pub fn from_row(row: QueryResult) -> Result<Self> {
+        Ok(Self {
+            id: row.try_get("", "id")?,
+            email: row.try_get("", "email")?,
+            parent_id: row.try_get("", "parent_id")?,
+            legacy: row.try_get("", "legacy")?,
+            portfolio_key: row.try_get("", "portfolio_key")?,
+        })
+    }
+}
+
+#[rocket::async_trait]
+impl<'r> FromRequest<'r> for User {
+    type Error = String;
+    async fn from_request(req: &'r Request<'_>) -> request::Outcome<Self, Self::Error> {
+        let cfg = req.rocket().state::<AppConfig>().unwrap();
+        if req.method() != Method::Get
+            && req
+                .headers()
+                .get_one("Origin")
+                .is_some_and(|origin| origin != cfg.public_url.trim_end_matches('/'))
+        {
+            return Outcome::Error((Status::Forbidden, "요청 출처가 일치하지 않습니다".into()));
+        }
+        let Some(cookie) = req.cookies().get(SESSION) else {
+            return Outcome::Error((Status::Unauthorized, "로그인이 필요합니다".into()));
+        };
+        let db = req.rocket().state::<DatabaseConnection>().unwrap();
+        match db.query_one_raw(sql(db,
+            "SELECT u.* FROM sessions s JOIN users u ON u.id=s.user_id WHERE s.token_hash=? AND s.expires>?",
+            [hash(cookie.value()).into(), chrono::Utc::now().timestamp().into()],
+        )).await.map_err(anyhow::Error::from).and_then(|row| row.map(User::from_row).transpose()) {
+            Ok(Some(user)) => Outcome::Success(user),
+            Ok(None) => Outcome::Error((Status::Unauthorized, "다시 로그인하세요".into())),
+            Err(e) => Outcome::Error(internal(e)),
+        }
+    }
+}
+
+fn random() -> Result<String> {
+    let mut bytes = [0u8; 32];
+    SystemRandom::new()
+        .fill(&mut bytes)
+        .map_err(|_| anyhow::anyhow!("난수 생성 실패"))?;
+    Ok(URL_SAFE_NO_PAD.encode(bytes))
+}
+
+fn hash(value: &str) -> String {
+    URL_SAFE_NO_PAD.encode(digest::digest(&digest::SHA256, value.as_bytes()))
+}
+
+pub async fn mcp_user(db: &DatabaseConnection, token: &str) -> Result<Option<User>> {
+    db.query_one_raw(sql(db,
+        "SELECT u.* FROM mcp_tokens t JOIN users u ON u.id=t.user_id WHERE t.token_hash=?",
+        [hash(token).into()],
+    ))
+    .await?
+    .map(User::from_row)
+    .transpose()
+}
+
+#[get("/auth/mcp-token")]
+async fn mcp_token_status(user: User, db: &State<DatabaseConnection>) -> Result<Json<Value>, HttpError> {
+    let row = db.query_one_raw(sql(db,
+        "SELECT created_at FROM mcp_tokens WHERE user_id=?",
+        [user.id.into()],
+    )).await.map_err(internal)?;
+    let created_at = row.map(|row| row.try_get_by_index::<String>(0)).transpose().map_err(internal)?;
+    Ok(Json(json!({ "created_at": created_at })))
+}
+
+#[post("/auth/mcp-token")]
+async fn issue_mcp_token(user: User, db: &State<DatabaseConnection>) -> Result<Json<Value>, HttpError> {
+    let token = format!("stock_{}", random().map_err(internal)?);
+    let created_at = crate::ops::now();
+    let txn = db.begin().await.map_err(internal)?;
+    txn.execute_raw(sql(db, "DELETE FROM mcp_tokens WHERE user_id=?", [user.id.into()])).await.map_err(internal)?;
+    txn.execute_raw(sql(db, "INSERT INTO mcp_tokens (user_id,token_hash,created_at) VALUES (?,?,?)",
+        [user.id.into(), hash(&token).into(), created_at.clone().into()])).await.map_err(internal)?;
+    txn.commit().await.map_err(internal)?;
+    Ok(Json(json!({ "token": token, "created_at": created_at })))
+}
+
+#[delete("/auth/mcp-token")]
+async fn revoke_mcp_token(user: User, db: &State<DatabaseConnection>) -> Result<Status, HttpError> {
+    db.execute_raw(sql(db, "DELETE FROM mcp_tokens WHERE user_id=?", [user.id.into()]))
+        .await.map_err(internal)?;
+    Ok(Status::NoContent)
+}
+
+fn cookie(name: &'static str, value: String, cfg: &AppConfig, seconds: i64) -> Cookie<'static> {
+    Cookie::build((name, value))
+        .path("/")
+        .http_only(true)
+        .same_site(SameSite::Lax)
+        .secure(cfg.public_url.starts_with("https://"))
+        .max_age(Duration::seconds(seconds))
+        .build()
+}
+
+fn callback(cfg: &AppConfig) -> String {
+    format!("{}/api/auth/google/callback", cfg.public_url.trim_end_matches('/'))
+}
+
+fn configured(cfg: &AppConfig) -> bool {
+    !cfg.google_client_id.trim().is_empty() && !cfg.google_client_secret.trim().is_empty()
+}
+
+#[get("/auth/google")]
+fn google(cfg: &State<AppConfig>, jar: &CookieJar<'_>) -> Result<Redirect, HttpError> {
+    if !configured(cfg) {
+        return Err((
+            Status::ServiceUnavailable,
+            "서버에 Google 로그인 정보를 설정하세요".into(),
+        ));
+    }
+    let state = random().map_err(internal)?;
+    let verifier = random().map_err(internal)?;
+    let mut url = reqwest::Url::parse("https://accounts.google.com/o/oauth2/v2/auth").unwrap();
+    url.query_pairs_mut().extend_pairs([
+        ("client_id", cfg.google_client_id.as_str()),
+        ("redirect_uri", &callback(cfg)),
+        ("scope", "openid email"),
+        ("response_type", "code"),
+        ("state", &state),
+        ("code_challenge", &hash(&verifier)),
+        ("code_challenge_method", "S256"),
+        ("prompt", "select_account"),
+    ]);
+    jar.add(cookie(FLOW, format!("{state}.{verifier}"), cfg, 600));
+    Ok(Redirect::to(url.to_string()))
+}
+
+#[derive(Deserialize)]
+struct GoogleIdentity {
+    sub: String,
+    email: String,
+    email_verified: bool,
+}
+
+pub struct Google {
+    http: reqwest::Client,
+    token_url: String,
+    userinfo_url: String,
+}
+
+impl Default for Google {
+    fn default() -> Self {
+        Self {
+            http: reqwest::Client::builder()
+                .timeout(std::time::Duration::from_secs(12))
+                .redirect(reqwest::redirect::Policy::none())
+                .build()
+                .expect("Google HTTPS 클라이언트 생성"),
+            token_url: "https://oauth2.googleapis.com/token".into(),
+            userinfo_url: "https://openidconnect.googleapis.com/v1/userinfo".into(),
+        }
+    }
+}
+
+impl Google {
+    async fn identity(&self, cfg: &AppConfig, code: &str, verifier: &str) -> Result<GoogleIdentity> {
+        #[derive(Deserialize)]
+        struct Token {
+            access_token: String,
+        }
+        let token: Token = self
+            .http
+            .post(&self.token_url)
+            .form(&[
+                ("code", code),
+                ("client_id", cfg.google_client_id.as_str()),
+                ("client_secret", &cfg.google_client_secret),
+                ("redirect_uri", &callback(cfg)),
+                ("grant_type", "authorization_code"),
+                ("code_verifier", verifier),
+            ])
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        let identity: GoogleIdentity = self
+            .http
+            .get(&self.userinfo_url)
+            .bearer_auth(token.access_token)
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        ensure!(
+            identity.email_verified && !identity.sub.is_empty() && !identity.email.is_empty(),
+            "인증된 이메일이 필요합니다"
+        );
+        Ok(identity)
+    }
+}
+
+pub(crate) async fn sign_in(
+    db: &DatabaseConnection,
+    stores: &Portfolios,
+    cfg: &AppConfig,
+    sub: &str,
+    email: &str,
+) -> Result<String> {
+    let email = email.trim().to_ascii_lowercase();
+    let legacy = cfg
+        .legacy_owner_email
+        .as_deref()
+        .is_some_and(|owner| email.eq_ignore_ascii_case(owner.trim()));
+    let session = random()?;
+    let txn = db.begin().await?;
+    // Match identity by Google subject only. A collision on email or legacy ownership
+    // must never log the caller into the conflicting account.
+    let insert = if db.get_database_backend() == DbBackend::MySql {
+        "INSERT INTO users(google_sub,email,legacy) VALUES(?,?,?) ON DUPLICATE KEY UPDATE id=id"
+    } else {
+        "INSERT INTO users(google_sub,email,legacy) VALUES(?,?,?) ON CONFLICT(google_sub) DO NOTHING"
+    };
+    txn.execute_raw(sql(db, insert, [sub.into(), email.clone().into(), legacy.into()])).await?;
+    txn.execute_raw(sql(db, "UPDATE users SET email=? WHERE google_sub=?", [email.into(), sub.into()])).await?;
+    let row = txn.query_one_raw(sql(db, "SELECT * FROM users WHERE google_sub=?", [sub.into()]))
+        .await?.context("사용자 생성 실패")?;
+    let user = User::from_row(row)?;
+    // 사용자와 세션을 공개하기 전에 원장과 기본 분류를 준비한다.
+    stores.open(&user).await?;
+    txn.execute_raw(sql(db, "DELETE FROM sessions WHERE expires<=?", [chrono::Utc::now().timestamp().into()]))
+        .await?;
+    txn.execute_raw(sql(db,
+        "INSERT INTO sessions(token_hash,user_id,expires) VALUES(?,?,?)",
+        [hash(&session).into(), user.id.into(), (chrono::Utc::now().timestamp() + WEEK).into()],
+    ))
+    .await?;
+    txn.commit().await?;
+    Ok(session)
+}
+
+#[derive(rocket::form::FromForm)]
+struct Callback<'r> {
+    state: Option<&'r str>,
+    code: Option<&'r str>,
+    error: Option<&'r str>,
+}
+
+#[get("/auth/google/callback?<params..>")]
+async fn google_callback(
+    cfg: &State<AppConfig>,
+    db: &State<DatabaseConnection>,
+    stores: &State<Portfolios>,
+    jar: &CookieJar<'_>,
+    google: &State<Google>,
+    params: Callback<'_>,
+) -> Result<Redirect, HttpError> {
+    let flow = jar.get(FLOW).and_then(|c| c.value().split_once('.'));
+    let (expected, verifier) = flow.ok_or((Status::BadRequest, "로그인을 다시 시작하세요".into()))?;
+    if Some(expected) != params.state || !configured(cfg) {
+        return Err((Status::BadRequest, "로그인 요청이 일치하지 않습니다".into()));
+    }
+    jar.remove(Cookie::build(FLOW).path("/"));
+    if params.error.is_some() {
+        return Ok(Redirect::to("/?signin=cancelled"));
+    }
+    let code = params.code.ok_or((Status::BadRequest, "인증 코드가 없습니다".into()))?;
+    let identity = google.identity(cfg, code, verifier).await.map_err(|_| {
+        (
+            Status::Unauthorized,
+            "Google 계정을 확인할 수 없습니다. 다시 로그인하세요.".into(),
+        )
+    })?;
+    let token = sign_in(db, stores, cfg, &identity.sub, &identity.email)
+        .await
+        .map_err(internal)?;
+    jar.add(cookie(SESSION, token, cfg, WEEK));
+    Ok(Redirect::to("/"))
+}
+
+#[post("/auth/logout")]
+async fn logout(_user: User, jar: &CookieJar<'_>, db: &State<DatabaseConnection>) -> Result<Status, HttpError> {
+    if let Some(cookie) = jar.get(SESSION) {
+        db.execute_raw(sql(db,
+            "DELETE FROM sessions WHERE token_hash=?",
+            [hash(cookie.value()).into()],
+        ))
+        .await
+        .map_err(internal)?;
+    }
+    jar.remove(Cookie::build(SESSION).path("/"));
+    Ok(Status::NoContent)
+}
+
+#[get("/auth/session")]
+async fn session(
+    user: Option<User>,
+    cfg: &State<AppConfig>,
+    db: &State<DatabaseConnection>,
+) -> Result<Value, HttpError> {
+    let Some(user) = user else {
+        return Ok(
+            json!({"user":null,"configured":configured(cfg),"login_url":format!("{}/api/auth/google",cfg.public_url.trim_end_matches('/'))}),
+        );
+    };
+    let pending = db.query_all_raw(sql(db,
+        "SELECT i.id,u.email FROM family_invitations i JOIN users u ON i.parent_id=u.id WHERE i.email=? AND i.expires>? AND u.parent_id IS NULL ORDER BY i.id",
+        [user.email.clone().into(), chrono::Utc::now().timestamp().into()],
+    )).await.map_err(internal)?;
+    let mut invitations = Vec::new();
+    for row in pending {
+        invitations.push(json!({"id": row.try_get::<i64>("","id").map_err(internal)?,
+            "from": row.try_get::<String>("","email").map_err(internal)?}));
+    }
+    let members = crate::family::members(db, user.parent_id.unwrap_or(user.id))
+        .await
+        .map_err(internal)?;
+    Ok(json!({"user":user, "members":members, "invitations":invitations}))
+}
+
+#[derive(Deserialize)]
+struct Invite {
+    email: String,
+}
+
+#[post("/family/invitations", format = "json", data = "<input>")]
+async fn invite(user: User, db: &State<DatabaseConnection>, input: Json<Invite>) -> Result<Status, HttpError> {
+    let email = input.email.trim().to_ascii_lowercase();
+    if email.len() > 254
+        || !email
+            .split_once('@')
+            .is_some_and(|(a, b)| !a.is_empty() && !b.is_empty() && !b.contains('@'))
+        || email.chars().any(char::is_whitespace)
+        || email == user.email
+    {
+        return Err((Status::BadRequest, "초대할 사용자의 이메일을 확인하세요".into()));
+    }
+    let conflict = if db.get_database_backend() == DbBackend::MySql {
+        "ON DUPLICATE KEY UPDATE expires=?"
+    } else {
+        "ON CONFLICT(parent_id,email) DO UPDATE SET expires=?"
+    };
+    let expires = chrono::Utc::now().timestamp() + WEEK;
+    let query = format!("INSERT INTO family_invitations(parent_id,email,expires)
+         SELECT id,?,? FROM users WHERE id=? AND parent_id IS NULL
+         AND NOT EXISTS(SELECT 1 FROM users WHERE email=? AND (parent_id IS NOT NULL OR id IN (SELECT parent_id FROM users WHERE parent_id IS NOT NULL)))
+         {conflict}");
+    let result = db.execute_raw(sql(db, &query,
+        [email.clone().into(), expires.into(), user.id.into(), email.into(), expires.into()],
+    )).await.map_err(internal)?;
+    if result.rows_affected() == 0 {
+        return Err((Status::Conflict, "이미 가족에 속한 계정은 초대할 수 없습니다".into()));
+    }
+    Ok(Status::Created)
+}
+
+#[post("/family/invitations/<id>/accept")]
+async fn accept(user: User, db: &State<DatabaseConnection>, id: i64) -> Result<Status, HttpError> {
+    let txn = db.begin().await.map_err(internal)?;
+    let update = if db.get_database_backend() == DbBackend::MySql {
+        "UPDATE users child JOIN family_invitations i ON i.email=child.email
+         JOIN users p ON p.id=i.parent_id LEFT JOIN users dependent ON dependent.parent_id=child.id
+         SET child.parent_id=p.id WHERE child.id=? AND i.id=? AND i.expires>?
+         AND child.parent_id IS NULL AND p.parent_id IS NULL AND child.id<>p.id AND dependent.id IS NULL"
+    } else {
+        "UPDATE users AS child SET parent_id=i.parent_id FROM family_invitations i JOIN users p ON p.id=i.parent_id
+         WHERE child.id=? AND i.id=? AND i.email=child.email AND i.expires>?
+         AND child.parent_id IS NULL AND p.parent_id IS NULL AND child.id<>p.id
+         AND NOT EXISTS(SELECT 1 FROM users WHERE parent_id=child.id)"
+    };
+    let result = txn.execute_raw(sql(db, update,
+            [user.id.into(), id.into(), chrono::Utc::now().timestamp().into()]))
+        .await
+        .map_err(internal)?;
+    if result.rows_affected() != 1 {
+        return Err((Status::Conflict, "수락할 수 없는 초대입니다".into()));
+    }
+    txn.execute_raw(sql(db,
+        "DELETE FROM family_invitations WHERE parent_id=? OR email IN (
+            ?, (SELECT p.email FROM users p JOIN users child ON child.parent_id=p.id WHERE child.id=?)
+        )",
+        [user.id.into(), user.email.into(), user.id.into()],
+    ))
+    .await
+    .map_err(internal)?;
+    txn.commit().await.map_err(internal)?;
+    Ok(Status::NoContent)
+}
+
+pub fn routes() -> Vec<Route> {
+    routes![google, google_callback, session, logout, invite, accept, mcp_token_status, issue_mcp_token, revoke_mcp_token]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rocket::local::asynchronous::Client;
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+
+    #[tokio::test]
+    async fn oauth_exchanges_code_and_requires_verified_google_email() {
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let google = Google {
+            token_url: format!("{base}/token"),
+            userinfo_url: format!("{base}/userinfo"),
+            ..Google::default()
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("auth.db");
+        let db = crate::db::connect(&path).await.unwrap();
+        let (figment, mut cfg) = crate::load_config(Some(path.clone())).unwrap();
+        cfg.google_client_id = "fixture-id".into();
+        cfg.google_client_secret = "fixture-secret".into();
+        cfg.public_url = "http://localhost:8000".into();
+        let app = rocket::custom(figment)
+            .manage(Portfolios::new(db.clone(), &cfg))
+            .manage(cfg)
+            .manage(google)
+            .manage(db)
+            .mount("/api", routes());
+        let client = Client::tracked(app).await.unwrap();
+        for verified in [false, true] {
+            let start = client.get("/api/auth/google").dispatch().await;
+            let url = reqwest::Url::parse(start.headers().get_one("Location").unwrap()).unwrap();
+            let params: std::collections::HashMap<_, _> = url.query_pairs().collect();
+            let callback = format!("/api/auth/google/callback?state={}&code=fixture-code", params["state"]);
+            let exchange = async {
+                for endpoint in ["token", "userinfo"] {
+                    let (mut stream, _) = listener.accept().await.unwrap();
+                    let mut request = BufReader::new(&mut stream);
+                    let mut headers = String::new();
+                    loop {
+                        let mut line = String::new();
+                        assert!(request.read_line(&mut line).await.unwrap() > 0);
+                        if line == "\r\n" {
+                            break;
+                        }
+                        headers.push_str(&line);
+                    }
+                    let body = if endpoint == "token" {
+                        assert!(headers.starts_with("POST /token "));
+                        let length = headers
+                            .lines()
+                            .find_map(|line| {
+                                line.to_lowercase()
+                                    .strip_prefix("content-length: ")?
+                                    .parse::<usize>()
+                                    .ok()
+                            })
+                            .unwrap();
+                        let mut bytes = vec![0; length];
+                        request.read_exact(&mut bytes).await.unwrap();
+                        let fields: std::collections::HashMap<_, _> = String::from_utf8(bytes)
+                            .unwrap()
+                            .split('&')
+                            .map(|s| {
+                                let (k, v) = s.split_once('=').unwrap();
+                                (k.to_owned(), v.to_owned())
+                            })
+                            .collect();
+                        assert_eq!(fields["code"], "fixture-code");
+                        assert_eq!(fields["client_secret"], "fixture-secret");
+                        assert_eq!(hash(&fields["code_verifier"]), params["code_challenge"]);
+                        json!({"access_token":"fixture-access"})
+                    } else {
+                        assert!(headers.starts_with("GET /userinfo "));
+                        assert!(headers.to_lowercase().contains("authorization: bearer fixture-access"));
+                        json!({"sub":"google-123","email":"me@example.com","email_verified":verified})
+                    }
+                    .to_string();
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    stream.write_all(response.as_bytes()).await.unwrap();
+                }
+            };
+            let (res, ()) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                tokio::join!(client.get(callback.clone()).dispatch(), exchange)
+            })
+            .await
+            .unwrap();
+            if verified {
+                assert_eq!(res.status(), Status::SeeOther);
+                assert_eq!(res.cookies().get(SESSION).unwrap().http_only(), Some(true));
+                let session: Value = client
+                    .get("/api/auth/session")
+                    .dispatch()
+                    .await
+                    .into_json()
+                    .await
+                    .unwrap();
+                assert_eq!(session["user"]["email"], "me@example.com");
+            } else {
+                assert_eq!(res.status(), Status::Unauthorized);
+                assert!(res.cookies().get(SESSION).is_none());
+            }
+            assert_eq!(client.get(callback).dispatch().await.status(), Status::BadRequest);
+        }
+    }
+}

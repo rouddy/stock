@@ -1,0 +1,46 @@
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: stock
+  annotations:
+    cert-manager.io/cluster-issuer: letsencrypt-prod
+    traefik.ingress.kubernetes.io/router.entrypoints: websecure
+spec:
+  ingressClassName: traefik
+  tls:
+    - hosts:
+        - stock.ster.pe.kr
+      secretName: stock-tls
+  rules:
+    - host: stock.ster.pe.kr
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: stock
+                port:
+                  name: http
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: stock-http
+  annotations:
+    traefik.ingress.kubernetes.io/router.entrypoints: web
+    traefik.ingress.kubernetes.io/router.middlewares: stock-stock-redirect-https@kubernetescrd
+spec:
+  ingressClassName: traefik
+  rules:
+    - host: stock.ster.pe.kr
+      http:
+        paths:
+          # cert-manager의 HTTP-01 Ingress는 더 긴 검증 경로를 사용한다.
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: stock
+                port:
+                  name: http

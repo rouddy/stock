@@ -1,0 +1,32 @@
+apiVersion: v1
+kind: Pod
+metadata:
+  generateName: stock-web-release-
+  namespace: stock
+spec:
+  restartPolicy: Never
+  automountServiceAccountToken: false
+  securityContext:
+    runAsNonRoot: true
+    runAsUser: 10001
+    runAsGroup: 10001
+    fsGroup: 10001
+    fsGroupChangePolicy: OnRootMismatch
+    seccompProfile:
+      type: RuntimeDefault
+  containers:
+    - name: shell
+      image: python:3.13-alpine
+      command: ["sleep", "3600"]
+      securityContext:
+        allowPrivilegeEscalation: false
+        readOnlyRootFilesystem: true
+        capabilities:
+          drop: [ALL]
+      volumeMounts:
+        - name: web
+          mountPath: /web
+  volumes:
+    - name: web
+      persistentVolumeClaim:
+        claimName: stock-web

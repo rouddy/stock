@@ -1,0 +1,62 @@
+version: 2.1
+
+jobs:
+  build-image:
+    machine:
+      image: ubuntu-2404:current
+    resource_class: medium
+    environment:
+      DOCKER_IMAGE: rouddy/stock
+    steps:
+      - checkout
+      - run:
+          name: Set up Docker Buildx for amd64 and arm64
+          command: |
+            docker run --privileged --rm tonistiigi/binfmt --install arm64
+            docker buildx create --name stock-ci --driver docker-container --bootstrap
+      - run:
+          name: Build and push the multi-platform image to Docker Hub
+          command: |
+            image_tag="$(python3 -c 'import tomllib; print(tomllib.load(open("server/Cargo.toml", "rb"))["package"]["version"])')"
+            : "${DOCKERHUB_TOKEN:?Set DOCKERHUB_TOKEN in CircleCI project settings}"
+            printf '%s' "$DOCKERHUB_TOKEN" | docker login --username rouddy --password-stdin
+            if manifest=$(docker buildx imagetools inspect "$DOCKER_IMAGE:$image_tag" 2>&1); then
+              echo "Server image $DOCKER_IMAGE:$image_tag is already published."
+              exit 0
+            elif [[ "$manifest" != *"not found"* && "$manifest" != *"manifest unknown"* ]]; then
+              echo "$manifest" >&2
+              exit 1
+            fi
+            docker buildx build --builder stock-ci --platform linux/amd64,linux/arm64 \
+              --build-arg RUST_BUILD_PLATFORM=linux/amd64 \
+              --file k8s/docker/Dockerfile --tag "$DOCKER_IMAGE:$image_tag" --push .
+
+  build-web:
+    machine:
+      image: ubuntu-2404:current
+    resource_class: medium
+    steps:
+      - checkout
+      - run:
+          name: Build and archive web assets
+          command: |
+            docker buildx build --file k8s/docker/Dockerfile \
+              --target web-dist --output type=local,dest=artifacts/web .
+            test -s artifacts/web/index.html
+            web_version="$(python3 -c 'import json; print(json.load(open("web/package.json"))["version"])')"
+            mkdir -p artifacts/web-archive
+            python3 -c 'from shutil import make_archive; from sys import argv; make_archive(argv[1], "zip", "artifacts/web")' \
+              "artifacts/web-archive/stock-web_$web_version"
+      - store_artifacts:
+          path: artifacts/web-archive
+          destination: web
+
+workflows:
+  build-and-publish:
+    jobs:
+      - build-image:
+          filters: &build-filters
+            branches:
+              only: master
+      - build-web:
+          filters: *build-filters

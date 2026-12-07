@@ -1,0 +1,20 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: stock
+
+resources:
+  - deployment.yaml
+  - service.yaml
+  - ingress.yaml
+  - middleware.yaml
+
+configMapGenerator:
+  - name: stock-config
+    literals:
+      - ROCKET_PUBLIC_URL=https://stock.ster.pe.kr
+      - ROCKET_MCP_ALLOWED_ORIGINS=["https://stock.ster.pe.kr"]
+
+images:
+  - name: stock-server
+    newName: rouddy/stock
+    newTag: "0.2.0"

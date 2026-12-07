@@ -1,6 +1,6 @@
 # stock-portfolio
 
-가족 포트폴리오의 **보유 종목·평가액·현재 비중·목표 비중**을 SQLite에 저장하고,
+가족 포트폴리오의 **보유 종목·평가액·현재 비중·목표 비중**을 SQLite 또는 MySQL에 저장하고,
 MCP(Model Context Protocol)로 조회/재설정하며, React 대시보드로 현재 상태를 보여주는 Rust 서버입니다.
 (Rocket · SeaORM · async-graphql)
 
@@ -11,10 +11,10 @@ MCP(Model Context Protocol)로 조회/재설정하며, React 대시보드로 현
 ```
 ┌──────────────┐  POST /mcp (Streamable HTTP)  ┌──────────────────────────┐
 │ MCP 클라이언트 │ ─────────────────────────────▶│  Rocket 서버 (Rust)       │
-│ (Claude 등)   │  또는 stdio (`... mcp`)        │  ├─ /mcp    MCP JSON-RPC  │──▶ SQLite
+│ (Claude 등)   │  또는 stdio (`... mcp`)        │  ├─ /mcp    MCP JSON-RPC  │──▶ SQLite / MySQL
 └──────────────┘                                │  ├─ /api/graphql (Query)  │   server/data/portfolio.db
-┌──────────────┐  POST /api/graphql             │  └─ /       React 빌드     │
-│ 브라우저       │ ─────────────────────────────▶│                          │
+┌──────────────┐  POST /api/graphql · /api/*    │  ├─ /api/*  REST 쓰기 API │
+│ 브라우저 / API │ ─────────────────────────────▶│  └─ /       React 빌드     │
 └──────────────┘                                └──────────────────────────┘
 ```
 
@@ -22,9 +22,10 @@ MCP(Model Context Protocol)로 조회/재설정하며, React 대시보드로 현
 
 | 문서 | 내용 |
 |---|---|
-| [server/README.md](server/README.md) | 서버 빌드·실행, CLI, 설정, 코드 구조, **DB 스키마(ERD)**, 마이그레이션, 백업·운영 |
+| [server/README.md](server/README.md) | 서버 빌드·실행, CLI, 설정, 코드 구조, **REST API**, **DB 스키마(ERD)**, 마이그레이션, 백업·운영 |
 | [web/README.md](web/README.md) | 대시보드 개발·빌드, 데이터 흐름, 화면·차트 구성, 색·숫자 표기 규칙 |
-| [docs/mcp.md](docs/mcp.md) | MCP 연결 방법(Claude Code·Desktop·Inspector), 전송·인증, 도구 15개 레퍼런스, 작업 흐름 |
+| [k8s/README.md](k8s/README.md) | `https://stock.ster.pe.kr` 배포, Docker 이미지, Kubernetes와 데이터 백업 |
+| [docs/mcp.md](docs/mcp.md) | MCP 연결 방법(Claude Code·Desktop·Inspector), 전송·인증, 도구 19개 레퍼런스, 작업 흐름 |
 | [docs/graphql.md](docs/graphql.md) | GraphQL 요청 방법, Query·타입 레퍼런스, 예시 쿼리, 전체 스키마 |
 | [example/portfolio_allocation_strategy.md](example/portfolio_allocation_strategy.md) | 자산배분 전략 문서 (seed 데이터와 규칙의 출처) |
 
@@ -34,60 +35,75 @@ MCP(Model Context Protocol)로 조회/재설정하며, React 대시보드로 현
 # 1) 웹 대시보드 빌드 (web/dist 생성)
 cd web && npm install && npm run build && cd ..
 
-# 2) 예제 문서(2026-11-06 종가 기준) 데이터로 DB 초기화
+# 2) Google OAuth 설정 후 서버 실행 → http://localhost:8000
 cd server
-cargo run -- seed            # 이미 데이터가 있으면 거부, 덮어쓰려면 --force
-
-# 3) 서버 실행 → http://127.0.0.1:8000
+export ROCKET_GOOGLE_CLIENT_ID='웹 클라이언트 ID'
+export ROCKET_GOOGLE_CLIENT_SECRET='웹 클라이언트 보안 비밀번호'
 cargo run                    # = cargo run -- serve
 ```
 
 서버 명령은 **`server/` 디렉터리에서 실행**합니다(설정의 상대 경로가 실행 위치 기준).
 웹 개발 중에는 `cd web && npm run dev`(5173)로 띄우면 `/api`가 8000번 서버로 프록시됩니다.
 
-CLI 명령·옵션, 설정 키(포트, DB 경로, MCP 토큰 등), 배포 방법은 **[server/README.md](server/README.md)** 를 보세요.
+CLI 명령·옵션, 설정 키(포트, DB 경로 등), 배포 방법은 **[server/README.md](server/README.md)** 를 보세요.
+
+## Google 로그인과 가족 포트폴리오
+
+Google Cloud에서 OAuth 클라이언트 유형으로 **웹 애플리케이션**을 선택합니다. 기본 승인 리디렉션 URI는 `http://localhost:8000/api/auth/google/callback`입니다. Vite로 개발할 때는 서버의 `ROCKET_PUBLIC_URL=http://localhost:5173`과 해당 포트의 콜백 URI를 함께 설정합니다. 배포 환경에서는 실제 HTTPS 주소를 사용합니다. [Google 웹 서버 OAuth 설정](https://developers.google.com/identity/protocols/oauth2/web-server)
+
+- 첫 로그인 때 개인 원장과 **현금, 채권, 주식 위험자산**이 생성됩니다. 설정에서 자산군과 섹터를 추가하고 목표 비중을 정할 수 있습니다.
+- **가족 관리**에서 상대방의 Google 이메일을 입력합니다. 상대방이 같은 이메일로 로그인하면 화면에 초대가 표시됩니다. 초대는 7일간 유효하며 수락 시 계좌와 잔고를 공유합니다.
+- 부모는 **통합 포트폴리오**에서 가족 전체의 보유분을 보고 분류와 목표를 편집합니다. 자녀는 **개인 포트폴리오**에서 자신의 잔고와 전략을 관리하고 **통합 포트폴리오**에서 부모의 전략을 조회합니다. 엑셀 가져오기는 로그인한 사용자의 계좌에 적용됩니다.
+- 통합 평가액은 각 사용자 원장의 환율로 계산합니다. 같은 티커(티커가 없는 종목은 같은 이름)의 보유분을 합산합니다. 자녀에게만 있는 종목은 일치하는 부모 분류를 사용하고, 대응 자산군이 없으면 **통합 미분류**로 표시합니다. 부모가 저장한 통합 분류와 목표는 자녀의 개인 전략과 독립적으로 유지됩니다.
+- 기존 `data/portfolio.db`를 이어받으려면 그 소유자의 첫 로그인 **전에** `ROCKET_LEGACY_OWNER_EMAIL`을 지정하세요. 기존 설정과 잔고를 보존하며, 다른 Google 계정은 빈 원장으로 시작합니다. CLI는 지정한 DB를 열고, HTTP MCP는 설정에서 토큰을 발급한 계정의 원장에 연결됩니다. 개인 원장 경로와 백업 방법은 [서버 문서](server/README.md#91-백업)에 있습니다.
 
 ## MCP
 
-MCP 클라이언트에서 포트폴리오를 조회하고 재설정합니다. 읽기 도구 5개, 쓰기 도구 10개가 있고 매매 기능은 없습니다.
+MCP 클라이언트에서 포트폴리오를 조회하고 종목(모니터링·목표)과 전략을 설정합니다. 읽기 도구 10개, 쓰기 도구 9개가 있고 매매 기능은 없습니다.
+계좌 생성/삭제, 시세·환율·평가 기준일 직접 갱신, 보유 잔고 수량/평가액 직접 수정·삭제 같은 **사실(원장) 데이터 변경은 MCP에서 제공하지 않으며 REST API(`/api/accounts`, `/api/market-data`, `/api/holdings`)로 처리**합니다.
 
 ```bash
 # Claude Code — 서버 실행 중일 때 (HTTP)
-claude mcp add --transport http portfolio http://127.0.0.1:8000/mcp
+claude mcp add --transport http portfolio http://127.0.0.1:8000/mcp --header "Authorization: Bearer <token>"
 ```
 
 | 도구 | 용도 |
 |---|---|
-| `get_portfolio_summary`, `list_holdings`, `get_strategy`, `get_sector_change_history`, `list_accounts` | 조회 |
-| `upsert_holdings`, `delete_holdings`, `update_market_data` | 종목·시세·환율 변경 |
-| `upsert_accounts`, `delete_accounts` | 증권 계좌 변경 |
-| `upsert_asset_classes`, `upsert_sectors`, `upsert_sector_groups`, `delete_strategy_items`, `update_settings` | 목표·규칙 변경 |
+| `get_portfolio_summary`, `list_stocks`, `list_holdings`, `get_strategy`, `get_sector_change_history`, `list_accounts` | 조회 |
+| `query_kb`, `list_etf_benchmarks`, `compare_sector_etf` | 설정 → KB증권 연결에서 등록한 키로 국내·해외 시세와 잔고 조회, 운용사 보유내역과 섹터 비교 |
+| `preview_sector_allocation`, `apply_sector_allocation` | 섹터 내부 비중을 전체 목표로 환산하고 승인 후 반영 |
+| `upsert_stocks`, `delete_stocks` | 모니터링·목표 종목 추가/분류/목표 수정, 미보유(보유 0) 종목 삭제 |
+| `import_holdings_xlsx` | stdio에서 증권사 엑셀(`.xlsx`)로 등록 계좌 잔고 자동 동기화 (`dry_run` 지원) |
+| `upsert_asset_classes`, `upsert_sectors`, `upsert_sector_groups`, `delete_strategy_items`, `update_settings` | 목표·규칙 변경 (`valuation_date` 제외) |
 
 stdio 연결, Claude Desktop 설정, 인자·응답 형식, 작업 흐름은 **[docs/mcp.md](docs/mcp.md)** 를 보세요.
 
-## GraphQL API
+## GraphQL & REST API
 
-대시보드용 읽기 전용 API입니다. `POST /api/graphql`, IDE는 <http://127.0.0.1:8000/api/graphiql>.
-Query는 `summary`, `holdings`, `accounts`, `strategy`, `sectorChanges` 5개이고, 데이터 변경은 MCP로만 합니다.
+- **GraphQL (읽기 전용)**: `POST /api/graphql`, IDE는 <http://127.0.0.1:8000/api/graphiql>.
+  Query는 `summary`, `stocks`, `holdings`, `accounts`, `strategy`, `sectorChanges` 6개입니다.
+- **REST 쓰기 API**: 사실 데이터와 설정 변경은 `/api/accounts`, `/api/market-data`, `/api/holdings`, `/api/stocks`, `/api/import-xlsx`, `/api/allocation/*`로 제공합니다 ([server/README.md 5.2](server/README.md#52-라우트)).
 
 ```bash
 curl -s -X POST http://127.0.0.1:8000/api/graphql -H 'Content-Type: application/json' \
-  -d '{"query":"{ summary { totalValue alerts { level message } } }"}'
+  -d '{"query":"{ summary { totalValue stockCount unheldStockCount alerts { level message } } }"}'
 ```
 
 요청 방법, 타입, 예시 쿼리, 전체 스키마는 **[docs/graphql.md](docs/graphql.md)** 를 보세요.
 
 ## 데이터 규칙
 
-- **금액**: 종목은 보유 통화 기준 `market_value`를 저장하고, KRW 환산은 `fx_rates`(1 단위당 원)로 계산합니다.
+- **종목(`stocks`)과 보유 잔고(`holdings`) 분리**:
+  - `stocks`는 모니터링·분류·목표 비중 관리 단위(1종목 1행)입니다. 보유 중인 종목은 자동으로 `stocks`에 포함되며, 아직 매수하지 않은 관심·목표 종목도 등록할 수 있습니다.
+  - `delete_stocks`는 연결된 보유 주식이 0일 때만 성공합니다(보유 잔고가 남아 있으면 삭제 불가).
+  - `holdings`는 증권 계좌별 실제 보유 잔고 원장(수량·가격·평가액·매입가·손익)입니다. 같은 종목을 여러 계좌에 보유하면 `holdings`에 계좌마다 행이 생기며, 같은 `stock_id`로 묶여 단일 종목 한도와 종목 목표 점검 시 자동 합산됩니다.
+- **금액**: 보유 행은 보유 통화 기준 `market_value`를 저장하고, KRW 환산은 `fx_rates`(1 단위당 원)로 계산합니다.
   환율만 바꿔도 외화 자산의 원화 평가액이 따라 바뀝니다.
 - **수량·가격**: `quantity`와 `price`가 모두 있으면 `market_value = quantity × price`로 자동 계산합니다.
   둘 중 하나라도 없으면 `market_value`를 직접 지정합니다(금, 펀드 등).
-- **주 섹터**: `equity` 자산군만 가지며 종목당 하나입니다. 다른 사업 노출은 `exposures` 태그로만 기록하고
+- **주 섹터**: `equity` 자산군 종목(`stocks`)만 가지며 종목당 하나입니다. 다른 사업 노출은 `exposures` 태그로만 기록하고
   섹터 합계에 중복 합산하지 않습니다. 기존 종목의 섹터를 바꾸면 `sector_change_reason`이 필수이며 이력에 남습니다.
-- **계좌**: 종목은 증권 계좌(증권회사·계좌번호·종류: 종합/ISA/연금저축/CMA/금거래)별로 한 행입니다.
-  같은 종목을 여러 계좌에 보유하면 계좌마다 행을 만들고 티커를 같게 넣습니다. 계좌 밖 자산(은행 예금 등)은 계좌 미지정으로 둡니다.
-  **단일 종목 한도·종목 목표 경고와 상위 종목은 티커(없으면 종목명)가 같은 행을 합산**해 계산합니다.
+- **계좌**: 보유 잔고는 증권 계좌(증권회사·계좌번호·종류: 종합/ISA/연금저축/CMA/금거래)별로 한 행입니다. 계좌 밖 자산(은행 예금 등)은 계좌 미지정으로 둡니다.
 - **목표 금액**: 섹터 목표 금액 = 가족 전체 평가액 × 위험자산 목표 비중 × 섹터 목표 비중 (문서 5.2의 공식).
 - **상태값**: `ok`(허용 범위 내) · `over`/`under`(목표 ± 허용 범위 이탈) · `over_max`(점검 상한 초과).
   허용 범위는 항목별 `tolerance_pp`, 없으면 `settings.rebalance_band_pp`(기본 5%p).
@@ -107,12 +123,13 @@ curl -s -X POST http://127.0.0.1:8000/api/graphql -H 'Content-Type: application/
 | 종목 | 가족 전체 비중이 `single_holding_max_weight`(기본 30%) 초과 (같은 종목의 계좌별 행 합산) | 위험 (critical) |
 | 종목 | 종목 목표 대비 `holding_rebalance_pp`(기본 5%p) 이상 초과 → 리밸런싱 검토 | 위험 (critical) |
 | 종목 | 종목 목표 대비 `holding_buy_stop_pp`(기본 3%p) 이상 초과 → 신규 매수 중단 검토 | 주의 (warning) |
+| 종목 | 종목 목표가 설정된 미보유 종목 또는 목표 대비 `holding_buy_stop_pp` 이상 부족 (목표 금액/부족액 표시) | 참고 (info) |
 | 종목 | 주 섹터가 없는 주식 위험자산(미분류) | 주의 (warning) |
 | 설정 | 자산군 또는 주 섹터 목표 합계가 100%가 아님 | 주의 (warning) |
 
 - 상태 판정 순서: 점검 상한 초과(`over_max`) → 목표 + 허용 범위 초과(`over`) → 목표 − 허용 범위 미달(`under`) → 그 외 `ok`.
 - 섹터 그룹은 상한 초과일 때만 경고를 만듭니다(목표 이탈은 상태값으로만 표시).
-- 종목 목표 비중(`target_weight`)은 설정한 종목에만 적용됩니다. 같은 종목의 여러 행에 넣으면 목표도 합산되므로 종목 전체 목표는 한 행에만 넣으세요.
+- 종목 목표 비중(`target_weight`)은 `stocks` 단위로 설정하며, 모든 계좌의 합산 비중과 비교해 점검합니다.
 
 ### 예제 데이터(seed)에 관한 주의
 
@@ -130,8 +147,9 @@ curl -s -X POST http://127.0.0.1:8000/api/graphql -H 'Content-Type: application/
 ```
 example/   자산배분 전략 문서 (seed 데이터의 출처)
 docs/      MCP·GraphQL API 문서
-server/    Rust 서버 — Rocket + SeaORM(SQLite) + async-graphql + MCP
+server/    Rust 서버 — Rocket + SeaORM(SQLite / MySQL) + async-graphql + MCP
 web/       React + Vite + TypeScript 대시보드 (GraphQL 쿼리 한 번으로 화면 전체를 읽음)
+k8s/       Docker 이미지, Kubernetes 배포 매니페스트, 운영 스크립트
 ```
 
 서버 모듈 구성과 DB 스키마는 [server/README.md](server/README.md#5-코드-구조), 대시보드 구조는 [web/README.md](web/README.md#3-디렉터리-구조)에 있습니다.

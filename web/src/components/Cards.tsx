@@ -1,5 +1,5 @@
 import { useState, type ReactNode } from 'react'
-import type { SectorChange, Summary } from '../api'
+import type { SectorChange, StockView, Summary } from '../api'
 import { fmtKrw, fmtKrwSigned, fmtNum, fmtPct, fmtPp } from '../format'
 import { MeterLegend, RankedBars, SegmentLegend, SegmentedBar, TargetMeterList, type MeterRow } from './Charts'
 import { LevelBadge, StatusBadge } from './StatusBadge'
@@ -43,10 +43,11 @@ export function KpiRow({ s }: { s: Summary }) {
   return (
     <div className="kpi-row">
       <div className="kpi hero">
-        <span className="kpi-label">가족 전체 평가액</span>
+        <span className="kpi-label">전체 평가액</span>
         <span className="hero-value">{fmtKrw(s.totalValue)}</span>
         <span className="kpi-note">
-          {s.holdingCount}개 보유 · 소유자 {s.owners.length}명
+          {s.holdingCount}개 보유 · {s.stockCount}개 종목
+          {s.unheldStockCount > 0 ? ` (미보유 ${s.unheldStockCount})` : ''} · 소유자 {s.owners.length}명
         </span>
       </div>
       {equity && (
@@ -107,7 +108,7 @@ export function AssetClassCard({ s }: { s: Summary }) {
       title="자산군 배분"
       sub={
         <>
-          가족 전체 대비 · 허용 범위 ±{s.settings.rebalanceBandPp}%p
+          포트폴리오 전체 대비 · 허용 범위 ±{s.settings.rebalanceBandPp}%p
           {Math.abs(s.assetClassTargetSum - 100) > 0.01 && <> · 목표 합계 {fmtPct(s.assetClassTargetSum)}</>}
         </>
       }
@@ -204,7 +205,7 @@ export function SectorCard({ s }: { s: Summary }) {
           { label: '현재 금액', value: fmtKrw(x.currentValue) },
           { label: '목표 금액', value: fmtKrw(x.targetValue) },
           { label: '목표까지', value: fmtKrwSigned(x.gapValue) },
-          { label: '가족 전체 대비', value: fmtPct(x.weightInTotal) },
+          { label: '포트폴리오 전체 대비', value: fmtPct(x.weightInTotal) },
         ]}
       />
     ),
@@ -225,7 +226,7 @@ export function SectorCard({ s }: { s: Summary }) {
       title="주 섹터 배분"
       sub={
         <>
-          주식 위험자산 {fmtKrw(s.equityValue)} 내 비중 · 목표 금액 = 가족 전체 × 위험자산 목표 × 섹터 목표
+          주식 위험자산 {fmtKrw(s.equityValue)} 내 비중 · 목표 금액 = 포트폴리오 전체 × 위험자산 목표 × 섹터 목표
           {Math.abs(s.sectorTargetSum - 100) > 0.01 && <> · 목표 합계 {fmtPct(s.sectorTargetSum)}</>}
         </>
       }
@@ -241,7 +242,7 @@ export function SectorCard({ s }: { s: Summary }) {
                 <th className="num">위험자산 내</th>
                 <th className="num">목표</th>
                 <th className="num">상한</th>
-                <th className="num">가족 전체</th>
+                <th className="num">포트폴리오 전체</th>
                 <th className="num">가족 목표</th>
                 <th className="num">목표 금액</th>
                 <th className="num">목표까지</th>
@@ -368,7 +369,7 @@ export function GroupsCard({ s }: { s: Summary }) {
 export function TopHoldingsCard({ s }: { s: Summary }) {
   const limit = s.settings.singleHoldingMaxWeight
   return (
-    <Card title="상위 10개 종목" sub="가족 전체 대비 비중 · 여러 계좌의 같은 종목은 합산">
+    <Card title="상위 10개 종목" sub="포트폴리오 전체 대비 비중 · 여러 계좌의 같은 종목은 합산">
       <RankedBars
         threshold={{ value: limit, label: `단일 종목 한도 ${fmtPct(limit, 0)}` }}
         rows={s.topHoldings.map((h) => ({
@@ -381,7 +382,7 @@ export function TopHoldingsCard({ s }: { s: Summary }) {
             <TipRows
               title={h.name}
               rows={[
-                { label: '가족 전체 대비', value: fmtPct(h.weight) },
+                { label: '포트폴리오 전체 대비', value: fmtPct(h.weight) },
                 { label: '원화 평가액', value: fmtKrw(h.valueKrw) },
                 { label: '주 섹터', value: h.sector ?? '—' },
                 ...(h.holdingIds.length > 1 ? [{ label: '합산', value: `보유 ${h.holdingIds.length}건` }] : []),
@@ -416,7 +417,7 @@ export function ExposuresCard({ s }: { s: Summary }) {
                 <th>태그</th>
                 <th>구분</th>
                 <th className="num">금액</th>
-                <th className="num">가족 전체 대비</th>
+                <th className="num">포트폴리오 전체 대비</th>
                 <th>종목</th>
               </tr>
             </thead>
@@ -445,7 +446,7 @@ export function ExposuresCard({ s }: { s: Summary }) {
               <TipRows
                 title={t.tag}
                 rows={[
-                  { label: '가족 전체 대비', value: fmtPct(t.weight) },
+                  { label: '포트폴리오 전체 대비', value: fmtPct(t.weight) },
                   { label: '금액', value: fmtKrw(t.value) },
                   { label: '종목 수', value: `${t.holdings.length}개` },
                 ]}
@@ -545,7 +546,7 @@ export function SectorChangesCard({ changes }: { changes: SectorChange[] }) {
               {changes.map((c) => (
                 <tr key={c.id}>
                   <td className="nowrap">{c.changedAt}</td>
-                  <td>{c.holdingName}</td>
+                  <td>{c.stockName}</td>
                   <td>
                     {c.fromSector ?? '미분류'} → {c.toSector ?? '미분류'}
                   </td>
@@ -556,6 +557,76 @@ export function SectorChangesCard({ changes }: { changes: SectorChange[] }) {
           </table>
         </div>
       )}
+    </Card>
+  )
+}
+
+/* ───────────── 모니터링 · 목표 종목 ───────────── */
+
+export function MonitoredStocksCard({ stocks }: { stocks: StockView[] }) {
+  const tracked = stocks.filter((st) => !st.held || st.targetWeight != null)
+  if (tracked.length === 0) return null
+  const unheldCount = tracked.filter((st) => !st.held).length
+  const targetCount = tracked.filter((st) => st.targetWeight != null).length
+
+  return (
+    <Card
+      title="모니터링 · 목표 종목"
+      sub={`미보유 관심 종목 ${unheldCount}개 · 목표 비중 설정 ${targetCount}개 — 목표까지 = 목표 금액 − 현재 평가액 (+는 부족)`}
+    >
+      <div className="table-wrap">
+        <table className="data">
+          <thead>
+            <tr>
+              <th>종목</th>
+              <th>보유 상태</th>
+              <th>분류</th>
+              <th className="num">현재 평가액</th>
+              <th className="num">현재 비중</th>
+              <th className="num">목표 비중</th>
+              <th className="num">목표 금액</th>
+              <th className="num">목표까지</th>
+              <th>상태</th>
+            </tr>
+          </thead>
+          <tbody>
+            {tracked.map((st) => (
+              <tr key={st.id}>
+                <td className="name-cell">
+                  <span className="name">{st.name}</span>
+                  <small>
+                    {st.symbol ?? '티커 없음'} · stock #{st.id}
+                  </small>
+                  {st.note && (
+                    <small className="note" title={st.note}>
+                      {st.note}
+                    </small>
+                  )}
+                </td>
+                <td className="nowrap">
+                  {st.held ? (
+                    <span className="chip">보유 {st.holdingCount}건</span>
+                  ) : (
+                    <span className="chip strategy">미보유 모니터링</span>
+                  )}
+                </td>
+                <td className="nowrap">
+                  {st.assetClassName}
+                  {st.sector && <span className="muted"> · {st.sector}</span>}
+                </td>
+                <td className="num">{fmtKrw(st.valueKrw)}</td>
+                <td className="num">{fmtPct(st.weight)}</td>
+                <td className="num">{st.targetWeight != null ? fmtPct(st.targetWeight) : '—'}</td>
+                <td className="num">{st.targetValue != null ? fmtKrw(st.targetValue) : '—'}</td>
+                <td className="num strong">{st.gapValue != null ? fmtKrwSigned(st.gapValue) : '—'}</td>
+                <td>
+                  <StatusBadge status={st.status} />
+                </td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
     </Card>
   )
 }

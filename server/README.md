@@ -25,7 +25,7 @@
 |---|---|---|
 | 언어 | Rust, edition 2024 | **Rust 1.88 이상** (let-chain 사용). 개발 환경 1.95 |
 | 웹 서버 | Rocket 0.5.2 | 라우팅, 설정(figment), 정적 파일 |
-| ORM | SeaORM 2.0.4 | `sqlx-sqlite` 0.9 백엔드. SQLite 3.54는 번들되어 시스템 SQLite와 무관 |
+| ORM | SeaORM 2.0.4 | `sqlx-sqlite` 및 `sqlx-mysql` 백엔드. SQLite 3.54는 번들되어 시스템 SQLite와 무관 |
 | GraphQL | async-graphql 7.2 + async-graphql-rocket | Query만 사용 |
 | MCP | 직접 구현 | JSON-RPC 2.0, 도구만 제공 ([이유](../docs/mcp.md#8-구현-메모)) |
 | 비동기 | tokio (Rocket 런타임) | stdio 입출력도 tokio 사용 |
@@ -52,7 +52,6 @@ cargo build --release
 
 ```
 [db] data/portfolio.db
-[mcp] mcp_token 미설정 — /mcp 는 인증 없이 열려 있습니다 (로컬 전용으로 사용하세요)
 ```
 
 DB 파일이 없으면 새로 만들고 스키마를 적용합니다. 종목이 하나도 없으면 `seed` 명령을 안내하는 줄이 추가로 나옵니다.
@@ -69,17 +68,20 @@ stock-portfolio [명령] [옵션]
 | `mcp` | MCP stdio 서버 실행. stdin이 닫히면 종료 | stdout에는 MCP 메시지만, 로그는 stderr |
 | `seed` | 예제 문서(2026-11-06 기준) 데이터 입력. **데이터가 있으면 거부** | 완료 메시지(종목 수) |
 | `seed --force` | 종목·계좌·섹터·그룹·변경 이력·추가 자산군·추가 환율을 지우고 다시 입력 | 같음 |
+| `import <path..>` | 증권사 엑셀(.xlsx) 파일/디렉터리에서 보유종목 가져오기 (동일 계좌 완전 덮어쓰기) | 계좌별 가져오기 결과 요약 |
 | `schema` | GraphQL 스키마(SDL) 출력. DB에 접근하지 않음 | SDL |
 | `help`, `-h`, `--help` | 사용법 출력 | 사용법 |
 
 | 옵션 | 설명 |
 |---|---|
-| `--db <path>` | SQLite 파일 경로. `database_path` 설정보다 우선 |
+| `--db <path>` | SQLite 파일 경로 또는 MySQL URL. `database_path` 설정보다 우선 |
 | `--force` | `seed`에서 기존 데이터를 덮어씀 |
+| `--account <num>` | `import` 시 파일 내 계좌번호가 없거나 강제 지정할 계좌번호 |
+| `--company <name>` | `import` 시 파일 내 증권사명이 없거나 강제 지정할 증권사명 |
 
 - 성공하면 종료 코드 `0`, 실패하면 `오류: ...`를 stderr에 쓰고 `1`로 끝납니다.
 - 알 수 없는 명령·옵션, 인자 개수 초과도 오류(`1`)입니다.
-- `seed --force`는 설정(`settings`)의 제목·날짜·한도 규칙·전략 메모도 예제 값으로 되돌리고, id 번호(`sqlite_sequence`)도 1부터 다시 시작합니다.
+- `seed --force`는 설정(`settings`)의 제목·날짜·한도 규칙·전략 메모도 예제 값으로 되돌리고, SQLite에서는 id 번호(`sqlite_sequence`)도 1부터 다시 시작합니다.
 
 ## 4. 설정
 
@@ -89,7 +91,7 @@ stock-portfolio [명령] [옵션]
 
 1. 코드 기본값 (아래 표의 '기본값')
 2. [`Rocket.toml`](Rocket.toml)의 `[default]` → 현재 프로필 섹션(`[debug]` 또는 `[release]`)
-3. 환경 변수 `ROCKET_<키 대문자>` (예: `ROCKET_PORT=9000`, `ROCKET_MCP_TOKEN=...`)
+3. 환경 변수 `ROCKET_<키 대문자>` (예: `ROCKET_PORT=9000`)
 4. CLI `--db` (`database_path`만)
 
 - **프로필**: debug 빌드(`cargo run`)는 `debug`, release 빌드는 `release`. `ROCKET_PROFILE`로 바꿀 수 있습니다.
@@ -102,13 +104,20 @@ stock-portfolio [명령] [옵션]
 | `address` | `127.0.0.1` | 바인드 주소. 외부에 열려면 `0.0.0.0` ([9.4](#94-외부-노출과-배포)) |
 | `port` | `8000` | 포트 |
 | `log_level` | debug `normal`, release `critical` | Rocket 로그 수준: `off` · `critical` · `normal` · `debug` |
-| `database_path` | `data/portfolio.db` | SQLite 파일. 디렉터리가 없으면 만듦 |
+| `database_path` | `data/portfolio.db` | SQLite 파일 경로 또는 `mysql://USER:PASSWORD@HOST:3306/stock` |
+| `mysql_key_dir` | `data` | MySQL 사용 시 KB 연결 암호화 키를 보관하는 로컬 디렉터리 |
 | `static_dir` | `../web/dist` | 대시보드 빌드 결과물. `index.html`이 없으면 안내 페이지를 대신 보여 줌 |
-| `mcp_token` | 없음 | 설정하면 `/mcp`에 `Authorization: Bearer <token>` 필요 |
+| `xlsx_path_import_token` | 없음 | 서버 로컬 파일 임포트에만 쓰는 운영자 토큰 (`ROCKET_XLSX_PATH_IMPORT_TOKEN`) |
 | `mcp_allowed_origins` | `[]` | localhost 외에 `/mcp` 호출을 허용할 브라우저 Origin (`ROCKET_MCP_ALLOWED_ORIGINS='["https://..."]'`) |
+| `google_client_id`, `google_client_secret` | 없음 | Google OAuth 웹 클라이언트 인증 정보 |
+| `public_url` | `http://localhost:8000` | 브라우저에서 접근하는 서비스의 Origin. 승인 리디렉션 URI는 여기에 `/api/auth/google/callback`을 붙인 주소 |
+| `legacy_owner_email` | 없음 | 기존 원장을 사용할 Google 계정 이메일. 이 사용자의 첫 로그인 전에 설정 |
 
-표의 마지막 네 키(`database_path` ~ `mcp_allowed_origins`)는 앱 전용 키로 `web.rs`의 `AppConfig`가 읽습니다. 나머지 Rocket 기본 키(`workers`, `limits`, `cli_colors` 등)도 그대로 쓸 수 있습니다.
+웹 API는 Google 로그인으로 발급된 `portfolio_session` 쿠키를 확인합니다. CLI에서 호출할 때는 로그인 세션 쿠키를 함께 전달합니다. `X-Portfolio-View`로 `combined` 또는 `personal`을 지정합니다. 생략하면 부모는 통합, 자녀는 개인 범위를 사용합니다. 부모의 개인 범위 조회와 자녀의 통합 범위 쓰기는 403을 반환합니다. 서버 파일 경로를 읽는 HTTP 임포트에는 추가로 `xlsx_path_import_token`을 Bearer 토큰으로 전달해야 합니다.
+
 인증·Origin 검사의 자세한 동작은 [docs/mcp.md 3.2](../docs/mcp.md#32-인증과-origin-검사)를 보세요.
+
+MySQL은 8.0.16 이상을 지원합니다. 기본 DB 준비, 개인 원장별 DB 권한, 백업 범위는 [Kubernetes DB 설정](../k8s/README.md#db-선택-및-기존-배포-업데이트)을 참조하세요. MySQL 스키마는 `migrations/mysql/`에서 관리합니다. 통합 테스트는 빈 테스트 전용 DB의 URL을 `STOCK_TEST_MYSQL_URL`에 지정하고 `cargo test mysql_family_and_tokens -- --ignored`로 실행합니다.
 
 ### 4.3 경로 해석 주의
 
@@ -132,7 +141,7 @@ flowchart LR
     subgraph proc["stock-portfolio 프로세스"]
         web["web.rs<br/>Rocket 라우트·MCP 인증"]
         gql["graphql.rs<br/>Query (읽기 전용)"]
-        mcp["mcp.rs<br/>JSON-RPC·도구 15개"]
+        mcp["mcp.rs<br/>JSON-RPC·도구 19개"]
         summary["summary.rs<br/>비중·상태·경고 계산"]
         ops["ops.rs<br/>쓰기 작업·검증·트랜잭션"]
         model["model.rs<br/>도메인 타입·전체 로딩"]
@@ -183,6 +192,21 @@ flowchart LR
 | `GET` | `/api/graphql?query=...` | `graphql_get` | GraphQL (쿼리 파라미터) |
 | `GET` | `/api/graphiql` | `graphiql` | GraphQL IDE |
 | `GET` | `/api/health` | `health` | `ok` — 생존 확인용 |
+| `POST` | `/api/accounts` | `api_upsert_accounts` | 증권 계좌 추가/수정 (사실 데이터 REST 전용, `{"accounts":[...]}`) |
+| `DELETE` | `/api/accounts`, `/api/accounts/<id>` | `api_delete_accounts`, `api_delete_account_one` | 증권 계좌 삭제 (보유 잔고가 없는 계좌만 가능) |
+| `POST` | `/api/market-data` | `api_update_market_data` | 환율·시세·평가 기준일 갱신 (사실 데이터 REST 전용) |
+| `POST` | `/api/holdings` | `api_upsert_holdings` | 계좌별 보유 잔고 추가/수정 (사실 데이터 REST 전용, `{"holdings":[...]}`) |
+| `DELETE` | `/api/holdings`, `/api/holdings/<id>` | `api_delete_holdings`, `api_delete_holding_one` | 보유 잔고 행 삭제 (`stocks` 마스터 행은 유지) |
+| `POST` | `/api/stocks` | `api_upsert_stocks` | 모니터링·목표 종목 추가/수정 (`{"stocks":[...]}`) |
+| `DELETE` | `/api/stocks`, `/api/stocks/<id>` | `api_delete_stocks`, `api_delete_stock_one` | 모니터링 종목 삭제 (보유 주식 0일 때만 성공) |
+| `POST` | `/api/import-xlsx` | `import_xlsx_upload` | 증권사 엑셀(`.xlsx`) multipart 업로드 동기화 (`dry_run`, `allow_new_account`, `valuation_date` 지원) |
+| `GET`, `POST`, `DELETE` | `/api/auth/mcp-token` | 상태 조회, 발급·교체, 폐기 | Google 로그인 세션의 계정별 HTTP MCP 토큰 관리 |
+| `POST` | `/api/import-xlsx-path` | `import_xlsx_json` | 로컬 경로 기반 엑셀 동기화 (JSON) |
+| `POST` | `/api/allocation/asset-classes` | `save_asset_classes` | 대분류(자산군) 추가·수정·삭제 일괄 저장 |
+| `POST` | `/api/allocation/sectors` | `save_sectors` | 주 섹터 추가·수정·삭제 일괄 저장 |
+| `POST` | `/api/allocation/stocks` | `save_stocks_allocation` | 종목별 대분류·주 섹터·목표 비중 일괄 저장 |
+| `GET/POST/DELETE` | `/api/integrations/kb` | KB 연결 설정 | 상태 조회 / 토큰 발급 확인 후 키 쌍 저장 / 연결 해제 |
+| `POST` | `/api/integrations/kb/test` | KB 연결 확인 | 저장된 키로 환율 조회, 성공 시 확인 시각 갱신 |
 | `POST` | `/mcp` | `mcp_post` | MCP JSON-RPC. `McpAccess` 가드(Origin → 토큰), 본문 최대 4 MiB |
 | `GET`, `DELETE` | `/mcp` | `mcp_get`, `mcp_delete` | `405` |
 | `GET` | `/<path..>` | `FileServer` (rank 10) | `static_dir`의 정적 파일. 빌드 결과가 없으면 `/`에 안내 페이지(`web_missing`) |
@@ -209,19 +233,23 @@ flowchart LR
 
 ## 6. 데이터베이스 스키마
 
-스키마의 원본은 [migrations/](migrations/)의 SQL([001_init.sql](migrations/001_init.sql), [002_accounts.sql](migrations/002_accounts.sql))이고, [src/entity/](src/entity/)는 이를 SeaORM에 옮겨 적은 것입니다.
+스키마의 원본은 [migrations/](migrations/)의 SQL([001_init.sql](migrations/001_init.sql), [002_accounts.sql](migrations/002_accounts.sql), [003_holding_details.sql](migrations/003_holding_details.sql), [004_stocks.sql](migrations/004_stocks.sql), [005_kb_connection.sql](migrations/005_kb_connection.sql))이고, [src/entity/](src/entity/)는 이를 SeaORM에 옮겨 적은 것입니다.
 
 ### 6.1 ERD
 
 ```mermaid
 erDiagram
-    asset_classes ||--o{ holdings : "asset_class → code"
+    users ||--o{ users : parent
+    users ||--o{ sessions : authenticates
+    users ||--o{ family_invitations : invites
+    asset_classes ||--o{ stocks : "asset_class → code"
+    sectors |o--o{ stocks : "sector_id → id (equity만)"
+    stocks ||--o{ holdings : "stock_id → id (ON DELETE RESTRICT)"
     accounts |o--o{ holdings : "account_id → id (NULL = 계좌 미지정)"
     fx_rates ||--o{ holdings : "currency → currency"
-    sectors |o--o{ holdings : "sector_id → id (equity만)"
     sector_groups ||--o{ sector_group_members : "group_id → id"
     sectors ||--o{ sector_group_members : "sector_id → id"
-    holdings |o..o{ sector_changes : "holding_id (논리 참조, FK 없음)"
+    stocks |o..o{ sector_changes : "stock_id (논리 참조, FK 없음)"
 
     settings {
         INTEGER id PK "CHECK (id = 1), 단일 행"
@@ -276,18 +304,12 @@ erDiagram
         TEXT created_at "UTC"
         TEXT updated_at "UTC"
     }
-    holdings {
+    stocks {
         INTEGER id PK "AUTOINCREMENT"
         TEXT name
-        TEXT symbol "대문자, NULL 가능"
-        TEXT owner "기본 '가족'"
-        INTEGER account_id FK "NULL 가능"
+        TEXT symbol "대문자, NULL 가능 (부분 UNIQUE)"
         TEXT asset_class FK "ON UPDATE CASCADE"
-        INTEGER sector_id FK "NULL 가능"
-        TEXT currency FK
-        REAL quantity "NULL 가능"
-        REAL price "보유 통화, NULL 가능"
-        REAL market_value "보유 통화 기준 평가액"
+        INTEGER sector_id FK "NULL 가능 (equity만)"
         REAL target_weight "가족 전체 대비 (%), NULL 가능"
         TEXT exposures "JSON 문자열 배열"
         TEXT strategy_tags "JSON 문자열 배열"
@@ -295,10 +317,26 @@ erDiagram
         TEXT created_at "UTC"
         TEXT updated_at "UTC"
     }
+    holdings {
+        INTEGER id PK "AUTOINCREMENT"
+        INTEGER stock_id FK "NOT NULL, ON DELETE RESTRICT"
+        TEXT owner "기본 '가족'"
+        INTEGER account_id FK "NULL 가능"
+        TEXT currency FK
+        REAL quantity "NULL 가능"
+        REAL price "보유 통화, NULL 가능"
+        REAL market_value "보유 통화 기준 평가액"
+        REAL cost_basis "매입단가, NULL 가능"
+        REAL purchase_amount "매입금액, NULL 가능"
+        REAL unrealized_gain "평가손익, NULL 가능"
+        REAL return_rate "수익률(%), NULL 가능"
+        TEXT created_at "UTC"
+        TEXT updated_at "UTC"
+    }
     sector_changes {
         INTEGER id PK "AUTOINCREMENT"
-        INTEGER holding_id "holdings.id (FK 없음)"
-        TEXT holding_name "변경 시점 이름"
+        INTEGER stock_id "stocks.id (FK 없음)"
+        TEXT stock_name "변경 시점 종목명"
         TEXT from_sector "섹터 이름, NULL = 미분류"
         TEXT to_sector "섹터 이름, NULL = 미분류"
         TEXT reason
@@ -306,11 +344,14 @@ erDiagram
     }
 ```
 
-계층으로 보면 **자산군(Level 1) → 주 섹터(Level 2, `equity`만) → 종목(Level 3)** 이고, 섹터 그룹은 섹터 위에 겹쳐 놓은 점검선입니다.
-계좌는 이 계층과 별개로 종목 행이 **어느 증권 계좌에 있는지**를 나타냅니다. 같은 종목을 여러 계좌에 보유하면 `holdings`에 계좌마다 한 행이 생깁니다.
+계층으로 보면 **자산군(Level 1) → 주 섹터(Level 2, `equity`만) → 종목 `stocks`(Level 3, 1종목 1행)** 이고, 섹터 그룹은 섹터 위에 겹쳐 놓은 점검선입니다.
+`holdings`는 각 `stocks` 항목을 **어느 증권 계좌에 얼마만큼 보유 중인지** 나타내는 계좌별 보유 잔고 원장(0..N행)입니다. 보유 행이 0건인 `stocks`는 미보유 모니터링 종목이며, 보유 주식이 0일 때만 삭제할 수 있습니다.
 `settings`는 다른 테이블과 연결되지 않는 단일 행입니다.
 
 ### 6.2 테이블 상세
+
+`006_members.sql`은 기본 DB에 인증 및 가족 관계를 저장할 스키마를 추가합니다. `users.google_sub`는 Google의 고유 사용자 ID이고 `portfolio_key`는 개인 DB 파일의 고유 키입니다. `parent_id`는 수락한 초대의 부모를 가리킵니다. `sessions`에는 토큰의 SHA-256 해시와 만료 시각을, `family_invitations`에는 부모, 수신 이메일, 만료 시각을 저장합니다. 개인 DB는 기존 포트폴리오 스키마를 재사용합니다.
+
 
 표의 `NULL` 열은 NULL 허용 여부(✓ = 허용)입니다. 타임스탬프 기본값 `datetime('now')`는 UTC입니다.
 
@@ -329,6 +370,10 @@ erDiagram
 | `rebalance_band_pp` | REAL | | `5` | 자산군·섹터·그룹 기본 허용 범위(%p) |
 | `notes` | TEXT | | `''` | 전략 원칙·점검 규칙 (markdown) |
 | `updated_at` | TEXT | | `datetime('now')` | 마지막 수정 시각 |
+
+#### kb_connection — KB증권 연결
+
+`id=1` 단일 행의 `sealed` 열에 App Key와 App Secret을 AES-256-GCM으로 봉인해 저장합니다. `verified_at`은 마지막 연결 확인 시각(UTC)입니다. 상태 조회 응답에는 `configured`와 `verified_at`만 포함됩니다. 최초 저장 때 생성되는 `<DB 파일>.kb-key`를 DB와 함께 복구할 수 있도록 접근 권한을 제한해 따로 백업하세요. 파일을 잃어버리면 설정에서 새 키 쌍을 등록할 수 있습니다. 액세스 토큰은 프로세스 메모리에만 캐시하며, HTTP와 stdio는 요청 시 DB의 현재 연결을 확인합니다.
 
 #### fx_rates — 환율
 
@@ -396,36 +441,50 @@ erDiagram
 
 계좌번호는 표시용 형식(하이픈 등)을 그대로 두고, 같은 계좌인지는 앱이 하이픈·공백을 빼고 비교합니다([6.4](#64-무결성-db와-애플리케이션의-역할)).
 
-#### holdings — 보유 종목 (계좌별 한 행)
+#### stocks — 종목 마스터 (모니터링 · 분류 · 목표, 1종목 1행)
 
 | 컬럼 | 타입 | NULL | 기본값 | 설명 |
 |---|---|---|---|---|
 | `id` | INTEGER PK | | AUTOINCREMENT | |
 | `name` | TEXT | | — | 종목명 |
-| `symbol` | TEXT | ✓ | | 티커. 앱이 대문자로 저장. 가격 일괄 갱신 시 매칭 키이자, 여러 계좌의 같은 종목을 묶는 키 |
-| `owner` | TEXT | | `'가족'` | 소유자 |
-| `account_id` | INTEGER | ✓ | | FK → `accounts.id`. NULL = 계좌 미지정(은행 예금·실물 금 등). 2번 마이그레이션에서 추가되어 테이블 맨 끝 컬럼 |
+| `symbol` | TEXT | ✓ | | 티커. 대문자 저장, 부분 UNIQUE(`WHERE symbol IS NOT NULL`) |
 | `asset_class` | TEXT | | — | FK → `asset_classes.code` `ON UPDATE CASCADE` |
 | `sector_id` | INTEGER | ✓ | | FK → `sectors.id`. `equity` 종목만 값을 가짐 |
+| `target_weight` | REAL | ✓ | | Level 3 종목 목표(가족 전체 대비 %) |
+| `exposures` | TEXT | | `'[]'` | 보조 노출 태그, JSON 문자열 배열 |
+| `strategy_tags` | TEXT | | `'[]'` | 전략 태그, JSON 문자열 배열 |
+| `note` | TEXT | ✓ | | 분류 이유·투자 논리·모니터링 메모 |
+| `created_at`, `updated_at` | TEXT | | `datetime('now')` | 앱이 쓰기마다 `updated_at`을 갱신 |
+
+인덱스: `idx_stocks_symbol` (부분 UNIQUE), `idx_stocks_name_nosym` (부분 UNIQUE), `idx_stocks_sector`, `idx_stocks_asset_class`.
+
+#### holdings — 보유 잔고 원장 (계좌별 한 행)
+
+| 컬럼 | 타입 | NULL | 기본값 | 설명 |
+|---|---|---|---|---|
+| `id` | INTEGER PK | | AUTOINCREMENT | |
+| `stock_id` | INTEGER | | — | FK → `stocks.id` `ON DELETE RESTRICT` |
+| `owner` | TEXT | | `'가족'` | 소유자 |
+| `account_id` | INTEGER | ✓ | | FK → `accounts.id`. NULL = 계좌 미지정(은행 예금·실물 금 등) |
 | `currency` | TEXT | | — | FK → `fx_rates.currency` |
 | `quantity` | REAL | ✓ | | 보유 수량 |
 | `price` | REAL | ✓ | | 보유 통화 기준 가격 |
 | `market_value` | REAL | | — | 보유 통화 기준 평가액. 수량·가격이 모두 있으면 앱이 곱으로 맞춤 |
-| `target_weight` | REAL | ✓ | | Level 3 종목 목표(가족 전체 대비 %) |
-| `exposures` | TEXT | | `'[]'` | 보조 노출 태그, JSON 문자열 배열 |
-| `strategy_tags` | TEXT | | `'[]'` | 전략 태그, JSON 문자열 배열 |
-| `note` | TEXT | ✓ | | 분류 이유·메모 |
+| `cost_basis` | REAL | ✓ | | 매입단가 (보유 통화 기준) |
+| `purchase_amount` | REAL | ✓ | | 매입금액 (보유 통화 기준) |
+| `unrealized_gain` | REAL | ✓ | | 평가손익 (보유 통화 기준) |
+| `return_rate` | REAL | ✓ | | 수익률 (%) |
 | `created_at`, `updated_at` | TEXT | | `datetime('now')` | 앱이 쓰기마다 `updated_at`을 갱신 |
 
-인덱스: `idx_holdings_sector (sector_id)`, `idx_holdings_symbol (symbol)`, `idx_holdings_account (account_id)`.
+인덱스: `idx_holdings_stock (stock_id)`, `idx_holdings_account (account_id)`.
 
 #### sector_changes — 주 섹터 변경 이력
 
 | 컬럼 | 타입 | NULL | 기본값 | 설명 |
 |---|---|---|---|---|
 | `id` | INTEGER PK | | AUTOINCREMENT | |
-| `holding_id` | INTEGER | | — | 종목 id. **FK 없음** — 종목을 지워도 이력을 남기기 위해 |
-| `holding_name` | TEXT | | — | 변경 시점의 종목명 |
+| `stock_id` | INTEGER | | — | 종목 id (`stocks.id`). **FK 없음** — 종목을 지워도 이력을 남기기 위해 |
+| `stock_name` | TEXT | | — | 변경 시점의 종목명 |
 | `from_sector`, `to_sector` | TEXT | ✓ | | 변경 시점의 **섹터 이름** 스냅샷. NULL = 미분류 |
 | `reason` | TEXT | | — | 변경 사유 (앱에서 필수) |
 | `changed_at` | TEXT | | `datetime('now')` | |
@@ -479,7 +538,7 @@ erDiagram
 
 ## 7. 연결과 트랜잭션
 
-[src/db.rs](src/db.rs)의 연결 설정:
+MySQL은 원장별 연결 풀을 사용합니다. SQLite 연결은 [src/db.rs](src/db.rs)에서 다음과 같이 설정합니다.
 
 | 설정 | 값 | 이유 |
 |---|---|---|
@@ -497,14 +556,18 @@ erDiagram
 
 ## 8. 스키마 변경 (마이그레이션)
 
-시작할 때 `PRAGMA user_version`을 읽고, `db.rs`의 `MIGRATIONS` 배열에서 아직 적용하지 않은 SQL을 순서대로 실행합니다.
+MySQL은 각 원장의 `schema_migrations`에 버전을 기록합니다. DDL은 실패 후 재실행할 수 있도록 작성하고, 초기 데이터와 버전 기록은 같은 트랜잭션에서 커밋합니다.
+
+SQLite는 시작할 때 `PRAGMA user_version`을 읽고, `db.rs`의 `MIGRATIONS` 배열에서 아직 적용하지 않은 SQL을 순서대로 실행합니다.
 각 마이그레이션은 SQL 실행과 `user_version` 갱신을 한 트랜잭션으로 하므로, 실패하면 그 버전은 적용되지 않고 서버가 시작하지 않습니다.
 
 ```rust
 const MIGRATIONS: &[&str] = &[
-    include_str!("../migrations/001_init.sql"),     // user_version 1
-    include_str!("../migrations/002_accounts.sql"), // user_version 2: 계좌 테이블, holdings.account_id
-    // include_str!("../migrations/003_....sql"),   // user_version 3
+    include_str!("../migrations/001_init.sql"),            // user_version 1
+    include_str!("../migrations/002_accounts.sql"),        // user_version 2: 계좌 테이블, holdings.account_id
+    include_str!("../migrations/003_holding_details.sql"), // user_version 3: 매입단가, 매입금액, 평가손익, 수익률
+    include_str!("../migrations/004_stocks.sql"),          // user_version 4: stocks 마스터 테이블과 holdings 원장 분리
+    include_str!("../migrations/005_kb_connection.sql"),  // user_version 5: KB증권 연결
 ];
 ```
 
@@ -512,6 +575,9 @@ const MIGRATIONS: &[&str] = &[
 |---|---|---|
 | 1 | [001_init.sql](migrations/001_init.sql) | 초기 스키마와 기본 행 |
 | 2 | [002_accounts.sql](migrations/002_accounts.sql) | `accounts` 테이블, `holdings.account_id`(FK, NULL 허용) + 인덱스. 기존 종목은 모두 계좌 미지정 |
+| 3 | [003_holding_details.sql](migrations/003_holding_details.sql) | `holdings` 테이블에 `cost_basis`, `purchase_amount`, `unrealized_gain`, `return_rate` 컬럼 추가 |
+| 4 | [004_stocks.sql](migrations/004_stocks.sql) | `stocks` 마스터 테이블 신설, `holdings`를 계좌별 보유 잔고 원장(`stock_id` FK, `ON DELETE RESTRICT`)으로 분리, `sector_changes`를 `stock_id`/`stock_name` 기준으로 이관 |
+| 5 | [005_kb_connection.sql](migrations/005_kb_connection.sql) | KB 연결 정보와 확인 시각 |
 
 **규칙**
 
@@ -546,6 +612,9 @@ ALTER TABLE holdings ADD COLUMN avg_cost REAL;
 
 ### 9.1 백업
 
+전체 가족 데이터를 복원하려면 기본 DB와 `<database_path>.members/`의 모든 `<portfolio_key>.db`, 각 원장에 대응하는 `.kb-key`를 함께 보관합니다. 일괄 파일 복사 시 서버 및 CLI 쓰기 작업을 먼저 종료합니다. 아래 명령은 원장 한 개를 온라인 백업하는 예입니다.
+
+
 서버가 실행 중이어도 SQLite 온라인 백업으로 일관된 사본을 만들 수 있습니다(macOS 기본 `sqlite3` 사용).
 
 ```bash
@@ -575,13 +644,13 @@ rm data/portfolio.db*            # 완전히 비우기 — 다음 실행 때 빈
 ### 9.4 외부 노출과 배포
 
 - release 빌드: `cargo build --release` → `target/release/stock-portfolio`. 실행에 필요한 것은 바이너리, `Rocket.toml`(또는 환경 변수),
-  `web/dist`, DB 디렉터리입니다. Docker 이미지는 아직 없습니다.
-- 다른 컴퓨터에서 접속하게 하려면 `address = "0.0.0.0"`으로 바꾸고 **반드시 `mcp_token`을 설정**하세요.
-  `/api/graphql`과 대시보드는 인증이 없으므로 리버스 프록시(HTTPS, 접근 제한) 뒤에 두는 것을 권장합니다.
+  `web/dist`, DB 디렉터리입니다.
+- Docker 이미지와 `https://stock.ster.pe.kr` 배포 절차는 [Kubernetes 배포 문서](../k8s/README.md)에 있습니다.
+- 다른 컴퓨터에서 접속하게 하려면 `address = "0.0.0.0"`으로 바꿉니다. HTTP MCP 토큰은 Google 로그인 후 설정 화면에서 발급합니다.
+  HTTPS 리버스 프록시 뒤에서 `ROCKET_PUBLIC_URL`을 실제 서비스 주소로 설정합니다.
 
 ```bash
 ROCKET_ADDRESS=0.0.0.0 \
-ROCKET_MCP_TOKEN='긴-무작위-문자열' \
 ROCKET_STATIC_DIR=/opt/stock/web/dist \
 ./target/release/stock-portfolio --db /var/lib/stock/portfolio.db
 ```
@@ -591,7 +660,7 @@ ROCKET_STATIC_DIR=/opt/stock/web/dist \
 | 출처 | 출력 | 예 |
 |---|---|---|
 | Rocket (요청·라우트·시작 정보) | stdout | `POST /api/graphql application/json:` `>> Matched: (graphql_post) ...` |
-| 앱 | stderr | `[db] 경로`, `[mcp] mcp_token 미설정 ...`, `[web] ... 안내 페이지`, `[graphql] 오류: ...` |
+| 앱 | stderr | `[db] 경로`, `[web] ... 안내 페이지`, `[graphql] 오류: ...` |
 | stdio MCP | stderr만 | `[stock-portfolio] MCP stdio 서버 시작` |
 
 Rocket 로그 양은 `log_level`(또는 `ROCKET_LOG_LEVEL`)로 조절합니다. release 빌드 기본값은 `critical`이라 요청 로그가 나오지 않습니다.

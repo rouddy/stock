@@ -1,9 +1,9 @@
 # stock-portfolio 웹 대시보드
 
-포트폴리오의 현재 상태를 보여 주는 **읽기 전용** React 대시보드입니다.
+포트폴리오의 현재 상태를 보여 주고 자산배분 설정을 편집하는 React 대시보드입니다.
 
-- 데이터는 서버의 GraphQL API(`/api/graphql`)에서 **쿼리 한 번**으로 받습니다 — [docs/graphql.md](../docs/graphql.md)
-- 화면에서 데이터를 고치는 기능은 없습니다. 변경은 MCP 도구로 합니다 — [docs/mcp.md](../docs/mcp.md)
+- 조회 데이터는 서버의 GraphQL API(`/api/graphql`)에서 **쿼리 한 번**으로 받습니다 — [docs/graphql.md](../docs/graphql.md)
+- 설정 화면(`#settings`, **자산배분** 탭)에서 대분류(자산군)·위험자산 섹터·종목(모니터링·목표·배분)을 직접 편집할 수 있습니다(`/api/allocation/*`, `/api/stocks`). 전략 설정과 엑셀 자동 동기화는 MCP 도구로도 가능합니다 — [docs/mcp.md](../docs/mcp.md)
 - 빌드 결과(`dist/`)는 Rocket 서버가 `/`에서 제공합니다 — [server/README.md](../server/README.md)
 
 - [1. 기술 스택](#1-기술-스택)
@@ -72,7 +72,8 @@ web/
     styles.css            색 토큰(라이트/다크), 레이아웃, 차트·표 스타일 — CSS는 이 파일 하나
     components/
       Cards.tsx           카드 컴포넌트 (KPI, 자산군, 알림, 섹터, 상위 종목, 그룹, 태그, 메모, 이력)
-      HoldingsTable.tsx   보유 종목 표 (필터·정렬)
+      HoldingsTable.tsx   보유 종목 표 (필터·정렬·엑셀 가져오기)
+      SettingsPage.tsx    설정 화면 ('자산배분' 탭: 대분류·위험자산 섹터·종목별 배분 편집)
       Charts.tsx          차트 공통 컴포넌트 (분할 막대, 목표 미터, 순위 막대)
       Tooltip.tsx         툴팁 Provider와 hover·focus 훅
       StatusBadge.tsx     상태·경고 배지 (아이콘 + 라벨)
@@ -82,10 +83,10 @@ web/
 ## 4. 데이터 흐름
 
 1. [App.tsx](src/App.tsx)가 처음 열릴 때 `api.dashboard()`를 호출합니다.
-2. [api.ts](src/api.ts)의 `DASHBOARD_QUERY` 하나로 `summary`, `holdings`, `sectorChanges(limit: 20)`를 함께 받습니다.
+2. [api.ts](src/api.ts)의 `DASHBOARD_QUERY` 하나로 `summary`, `holdings`, `sectorChanges(limit: 20)`, `strategy`를 함께 받습니다.
    `POST /api/graphql`, `Content-Type: application/json`(서버가 이 헤더를 요구).
 3. 받은 데이터를 상태(`data`)에 넣고 화면 전체를 그립니다. 계산(비중·목표 금액·상태·경고)은 모두 서버가 하고, 웹은 표시만 합니다.
-4. **30초마다 다시 읽습니다**(`POLL_MS`). 탭이 보이지 않을 때(`document.visibilityState !== 'visible'`)는 건너뜁니다.
+4. 대시보드 화면에서는 **30초마다 다시 읽습니다**(`POLL_MS`). 탭이 보이지 않거나 설정 화면을 편집 중일 때는 건너뜁니다.
    헤더의 '새로고침' 버튼으로 즉시 다시 읽을 수 있습니다.
 
 | 상황 | 화면 |
@@ -108,6 +109,7 @@ web/
 | 자산군 배분 | `AssetClassCard` | `assetClasses` | 현재/목표 **분할 막대** 2줄 + 표(항상 표시) |
 | 점검 알림 | `AlertsCard` | `alerts` | 레벨 배지 + 메시지 목록 |
 | 주 섹터 배분 | `SectorCard` | `sectors`, `unclassifiedEquityValue` | **목표 미터 목록**(현재 막대, 목표 눈금, 상한 눈금) ↔ 표 전환 |
+| 모니터링 · 목표 종목 | `MonitoredStocksCard` | `stocks` (미보유 또는 목표 설정 종목) | 보유 상태, 현재 vs 목표 비중·금액, 목표까지 차액 표 (해당 종목이 있을 때 표시) |
 | 상위 10개 종목 | `TopHoldingsCard` | `topHoldings`, `singleHoldingMaxWeight` | **순위 막대** + 단일 종목 한도 선. 여러 계좌의 같은 종목은 서버가 합산 |
 | 섹터 그룹 합산 점검 | `GroupsCard` | `sectorGroups`, `owners`, `accounts`, `unassignedAccountValue` | 목표 미터 목록 + 소유자별 표 + 계좌별 표(계좌가 있을 때) |
 | 보조 노출 · 전략 태그 | `ExposuresCard` | `exposures`, `strategyTags` | 순위 막대 ↔ 표 전환 |
@@ -233,8 +235,8 @@ HTML로 바꾸지 않고 React 요소로 만들기 때문에 메모에 HTML이 �
 
 ## 11. 제한과 주의
 
-- **읽기 전용**이고 인증이 없습니다. 서버를 외부에 열 때의 주의는 [server/README.md 9.4](../server/README.md#94-외부-노출과-배포)를 보세요.
-- 화면이 하나뿐이라 라우터가 없습니다. 서버의 정적 파일 서버에는 SPA fallback(없는 경로를 `index.html`로 돌리기)이 없으므로, 경로 기반 화면을 추가하려면 서버 쪽 수정이 필요합니다.
-- 갱신 주기(30초)는 `App.tsx`의 `POLL_MS` 상수입니다. 설정 화면은 없습니다.
+- Google 로그인 후 부모는 통합 화면을, 자녀는 개인 화면과 읽기 전용 통합 화면을 사용합니다. 서버를 외부에 열 때의 주의는 [server/README.md 9.4](../server/README.md#94-외부-노출과-배포)를 보세요.
+- 별도 라우터 없이 URL 해시(`#settings`)로 대시보드와 설정 화면을 전환합니다. 서버의 정적 파일 서버에는 SPA fallback이 없으므로, 경로 기반 화면을 추가하려면 서버 쪽 수정이 필요합니다.
+- 갱신 주기(30초)는 `App.tsx`의 `POLL_MS` 상수입니다.
 - 문구는 한국어로 고정되어 있습니다(다국어 처리 없음).
 - 변경 이력 시각은 서버가 저장한 UTC를 그대로 표시하고, 헤더의 '갱신' 시각만 브라우저 시간대입니다.

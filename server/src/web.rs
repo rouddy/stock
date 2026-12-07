@@ -1,5 +1,6 @@
-//! Rocket 서버: GraphQL API(/api/graphql, 대시보드용), MCP Streamable HTTP(/mcp), 정적 파일(/).
+//! Rocket 서버: GraphQL API(/api/graphql), REST 쓰기 API(/api/*), MCP Streamable HTTP(/mcp), 정적 파일(/).
 
+use std::collections::BTreeMap;
 use std::io::Cursor;
 use std::path::PathBuf;
 
@@ -7,47 +8,100 @@ use async_graphql::http::GraphiQLSource;
 use async_graphql_rocket::{GraphQLQuery, GraphQLRequest, GraphQLResponse};
 use rocket::data::{Data, ToByteUnit};
 use rocket::figment::Figment;
-use rocket::fs::FileServer;
+use rocket::form::{Form, FromForm};
+use rocket::fs::{FileServer, TempFile};
 use rocket::http::{ContentType, Status};
 use rocket::request::{self, FromRequest, Outcome, Request};
 use rocket::response::{self, Responder, Response, content::RawHtml};
 use rocket::{Build, Rocket, State, delete, get, post, routes};
 use sea_orm::DatabaseConnection;
 use serde::Deserialize;
+use serde::de::DeserializeOwned;
+use serde_json::json;
+use tokio::io::AsyncReadExt;
 
 use crate::graphql::{self, AppSchema};
-use crate::mcp;
+use crate::{
+    auth,
+    family::{Editable, Portfolios, Scope},
+    mcp, ops, summary,
+};
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Deserialize)]
 pub struct AppConfig {
     #[serde(default = "default_database_path")]
-    pub database_path: PathBuf,
+    pub database_path: crate::db::DatabaseTarget,
+    #[serde(default = "default_mysql_key_dir")]
+    pub mysql_key_dir: PathBuf,
     #[serde(default = "default_static_dir")]
     pub static_dir: PathBuf,
     #[serde(default)]
-    pub mcp_token: Option<String>,
+    pub xlsx_path_import_token: Option<String>,
+    #[serde(default)]
+    pub google_client_id: String,
+    #[serde(default)]
+    pub google_client_secret: String,
+    #[serde(default = "default_public_url")]
+    pub public_url: String,
+    #[serde(default)]
+    pub legacy_owner_email: Option<String>,
     #[serde(default)]
     pub mcp_allowed_origins: Vec<String>,
 }
 
-fn default_database_path() -> PathBuf {
-    PathBuf::from("data/portfolio.db")
+fn default_public_url() -> String {
+    "http://localhost:8000".into()
+}
+
+fn default_mysql_key_dir() -> PathBuf {
+    "data".into()
+}
+
+fn default_database_path() -> crate::db::DatabaseTarget {
+    crate::db::DatabaseTarget::Sqlite("data/portfolio.db".into())
 }
 
 fn default_static_dir() -> PathBuf {
     PathBuf::from("../web/dist")
 }
 
+type JsonApiResult = Result<(ContentType, String), (Status, String)>;
+
+async fn read_json_body<T: DeserializeOwned>(data: Data<'_>) -> Result<T, (Status, String)> {
+    let body = match data.open(1.mebibytes()).into_string().await {
+        Ok(s) if s.is_complete() => s.into_inner(),
+        Ok(_) => return Err((Status::PayloadTooLarge, "요청 본문이 너무 큽니다".into())),
+        Err(e) => return Err((Status::BadRequest, e.to_string())),
+    };
+    serde_json::from_str(&body).map_err(|e| (Status::BadRequest, format!("JSON 파싱 실패: {e}")))
+}
+
+fn to_json_response(value: &impl serde::Serialize) -> JsonApiResult {
+    let json = serde_json::to_string(value).map_err(|e| (Status::InternalServerError, e.to_string()))?;
+    Ok((ContentType::JSON, json))
+}
+
 // ───────────────────────── GraphQL ─────────────────────────
 
 #[post("/graphql", data = "<request>", format = "application/json")]
-async fn graphql_post(schema: &State<AppSchema>, request: GraphQLRequest) -> GraphQLResponse {
-    request.execute(schema.inner()).await
+async fn graphql_post(
+    schema: &State<AppSchema>,
+    scope: Scope<'_>,
+    request: GraphQLRequest,
+) -> Result<GraphQLResponse, auth::HttpError> {
+    let portfolio = scope.portfolio().await.map_err(auth::internal)?;
+    Ok(GraphQLRequest(request.0.data(portfolio).data(scope.store.db.clone()))
+        .execute(schema.inner())
+        .await)
 }
 
 #[get("/graphql?<query..>")]
-async fn graphql_get(schema: &State<AppSchema>, query: GraphQLQuery) -> GraphQLResponse {
-    query.execute(schema.inner()).await
+async fn graphql_get(
+    schema: &State<AppSchema>,
+    scope: Scope<'_>,
+    query: GraphQLQuery,
+) -> Result<GraphQLResponse, auth::HttpError> {
+    graphql_post(schema, scope, query.into()).await
 }
 
 /// GraphQL IDE (스키마 탐색·쿼리 테스트용)
@@ -62,16 +116,293 @@ fn health() -> &'static str {
     "ok"
 }
 
+// ───────────────────────── 엑셀 임포트 API ─────────────────────────
+
+#[derive(FromForm)]
+pub struct ImportUpload<'r> {
+    file: TempFile<'r>,
+    account_number: Option<String>,
+    company: Option<String>,
+    dry_run: Option<bool>,
+    allow_new_account: Option<bool>,
+    valuation_date: Option<String>,
+    fx_rates: Option<String>,
+}
+
+#[post("/import-xlsx", data = "<form>")]
+async fn import_xlsx_upload(
+    db: Editable<'_>,
+    form: Form<ImportUpload<'_>>,
+) -> Result<(Status, (ContentType, String)), (Status, String)> {
+    let mut bytes = Vec::new();
+    let mut file = form
+        .file
+        .open()
+        .await
+        .map_err(|e| (Status::BadRequest, format!("파일 열기 실패: {e}")))?;
+    file.read_to_end(&mut bytes)
+        .await
+        .map_err(|e| (Status::BadRequest, format!("파일 읽기 실패: {e}")))?;
+
+    let fx_rates = form
+        .fx_rates
+        .as_deref()
+        .map(serde_json::from_str)
+        .transpose()
+        .map_err(|e| (Status::BadRequest, format!("환율 입력 형식 오류: {e}")))?;
+    let opts = crate::xlsx_import::ImportOptions {
+        account_number: form.account_number.as_deref(),
+        company: form.company.as_deref(),
+        dry_run: form.dry_run.unwrap_or(false),
+        allow_new_account: form.allow_new_account.unwrap_or(true),
+        valuation_date: form.valuation_date.as_deref(),
+        fx_rates: fx_rates.as_ref(),
+    };
+    match crate::xlsx_import::import_bytes(db.inner(), bytes, &opts).await {
+        Ok(result) => Ok((Status::Ok, to_json_response(&result)?)),
+        Err(err) => {
+            if let Some(missing) = err.downcast_ref::<crate::xlsx_import::MissingFxRates>() {
+                let body = json!({
+                    "missing_fx_rates": missing.currencies,
+                    "message": "등록되지 않은 통화의 환율을 입력하세요."
+                });
+                return Ok((Status::UnprocessableEntity, to_json_response(&body)?));
+            }
+            Err((Status::BadRequest, format!("임포트 실패: {err:#}")))
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct ImportJsonRequest {
+    file_path: String,
+    account_number: Option<String>,
+    company: Option<String>,
+    #[serde(default)]
+    dry_run: bool,
+    allow_new_account: Option<bool>,
+    valuation_date: Option<String>,
+    fx_rates: Option<BTreeMap<String, f64>>,
+}
+
+#[post("/import-xlsx-path", data = "<data>", format = "application/json")]
+async fn import_xlsx_json(_server: ServerFileAccess, db: Editable<'_>, data: Data<'_>) -> JsonApiResult {
+    let req: ImportJsonRequest = read_json_body(data).await?;
+    let opts = crate::xlsx_import::ImportOptions {
+        account_number: req.account_number.as_deref(),
+        company: req.company.as_deref(),
+        dry_run: req.dry_run,
+        allow_new_account: req.allow_new_account.unwrap_or(true),
+        valuation_date: req.valuation_date.as_deref(),
+        fx_rates: req.fx_rates.as_ref(),
+    };
+    let res = crate::xlsx_import::import_file(db.inner(), std::path::Path::new(&req.file_path), &opts)
+        .await
+        .map_err(|e| (Status::BadRequest, format!("임포트 실패: {e:#}")))?;
+
+    to_json_response(&res)
+}
+
+// ───────────────────────── 사실 데이터(원장) REST API ─────────────────────────
+
+#[derive(Deserialize)]
+struct IdsRequest {
+    ids: Vec<i64>,
+}
+
+#[derive(Deserialize)]
+struct UpsertAccountsRequest {
+    accounts: Vec<ops::AccountInput>,
+}
+
+#[post("/accounts", data = "<data>", format = "application/json")]
+async fn api_upsert_accounts(db: Editable<'_>, data: Data<'_>) -> JsonApiResult {
+    let req: UpsertAccountsRequest = read_json_body(data).await?;
+    let ids = ops::upsert_accounts(db.inner(), req.accounts)
+        .await
+        .map_err(|e| (Status::BadRequest, format!("{e:#}")))?;
+    let portfolio =
+        db.0.portfolio()
+            .await
+            .map_err(|e| (Status::InternalServerError, format!("{e:#}")))?;
+    let (accounts, _) = summary::account_views(&portfolio);
+    let saved: Vec<_> = accounts.into_iter().filter(|v| ids.contains(&v.account.id)).collect();
+    to_json_response(&json!({ "saved": saved }))
+}
+
+#[delete("/accounts", data = "<data>", format = "application/json")]
+async fn api_delete_accounts(db: Editable<'_>, data: Data<'_>) -> JsonApiResult {
+    let req: IdsRequest = read_json_body(data).await?;
+    let deleted = ops::delete_accounts(db.inner(), &req.ids)
+        .await
+        .map_err(|e| (Status::BadRequest, format!("{e:#}")))?;
+    to_json_response(&json!({ "deleted": deleted }))
+}
+
+#[delete("/accounts/<id>")]
+async fn api_delete_account_one(db: Editable<'_>, id: i64) -> JsonApiResult {
+    let deleted = ops::delete_accounts(db.inner(), &[id])
+        .await
+        .map_err(|e| (Status::BadRequest, format!("{e:#}")))?;
+    to_json_response(&json!({ "deleted": deleted }))
+}
+
+#[post("/market-data", data = "<data>", format = "application/json")]
+async fn api_update_market_data(db: Editable<'_>, data: Data<'_>) -> JsonApiResult {
+    let input: ops::MarketDataInput = read_json_body(data).await?;
+    let result = ops::update_market_data(db.inner(), input)
+        .await
+        .map_err(|e| (Status::BadRequest, format!("{e:#}")))?;
+    let portfolio =
+        db.0.portfolio()
+            .await
+            .map_err(|e| (Status::InternalServerError, format!("{e:#}")))?;
+    let s = summary::compute(&portfolio);
+    to_json_response(&json!({ "result": result, "total_value_krw": s.total_value }))
+}
+
+#[derive(Deserialize)]
+struct UpsertHoldingsRequest {
+    holdings: Vec<ops::HoldingInput>,
+}
+
+#[post("/holdings", data = "<data>", format = "application/json")]
+async fn api_upsert_holdings(db: Editable<'_>, data: Data<'_>) -> JsonApiResult {
+    let req: UpsertHoldingsRequest = read_json_body(data).await?;
+    let res = ops::upsert_holdings(db.inner(), req.holdings)
+        .await
+        .map_err(|e| (Status::BadRequest, format!("{e:#}")))?;
+    let portfolio =
+        db.0.portfolio()
+            .await
+            .map_err(|e| (Status::InternalServerError, format!("{e:#}")))?;
+    let saved: Vec<_> = summary::holding_views(&portfolio)
+        .into_iter()
+        .filter(|h| res.ids.contains(&h.id))
+        .collect();
+    to_json_response(&json!({ "saved": saved, "warnings": res.warnings }))
+}
+
+#[delete("/holdings", data = "<data>", format = "application/json")]
+async fn api_delete_holdings(db: Editable<'_>, data: Data<'_>) -> JsonApiResult {
+    let req: IdsRequest = read_json_body(data).await?;
+    let deleted = ops::delete_holdings(db.inner(), &req.ids)
+        .await
+        .map_err(|e| (Status::BadRequest, format!("{e:#}")))?;
+    to_json_response(&json!({ "deleted": deleted }))
+}
+
+#[delete("/holdings/<id>")]
+async fn api_delete_holding_one(db: Editable<'_>, id: i64) -> JsonApiResult {
+    let deleted = ops::delete_holdings(db.inner(), &[id])
+        .await
+        .map_err(|e| (Status::BadRequest, format!("{e:#}")))?;
+    to_json_response(&json!({ "deleted": deleted }))
+}
+
+// ───────────────────────── 종목(stocks) · 자산배분 설정 API ─────────────────────────
+
+#[derive(Deserialize)]
+struct UpsertStocksRequest {
+    stocks: Vec<ops::StockInput>,
+}
+
+#[post("/stocks", data = "<data>", format = "application/json")]
+async fn api_upsert_stocks(db: Editable<'_>, data: Data<'_>) -> JsonApiResult {
+    let req: UpsertStocksRequest = read_json_body(data).await?;
+    let res = ops::upsert_stocks(db.inner(), req.stocks)
+        .await
+        .map_err(|e| (Status::BadRequest, format!("{e:#}")))?;
+    let portfolio =
+        db.0.portfolio()
+            .await
+            .map_err(|e| (Status::InternalServerError, format!("{e:#}")))?;
+    let saved: Vec<_> = summary::stock_views(&portfolio)
+        .into_iter()
+        .filter(|s| res.ids.contains(&s.id))
+        .collect();
+    to_json_response(&json!({ "saved": saved, "warnings": res.warnings }))
+}
+
+#[delete("/stocks", data = "<data>", format = "application/json")]
+async fn api_delete_stocks(db: Editable<'_>, data: Data<'_>) -> JsonApiResult {
+    let req: IdsRequest = read_json_body(data).await?;
+    delete_view_stocks(db, &req.ids).await
+}
+
+#[delete("/stocks/<id>")]
+async fn api_delete_stock_one(db: Editable<'_>, id: i64) -> JsonApiResult {
+    delete_view_stocks(db, &[id]).await
+}
+
+async fn delete_view_stocks(db: Editable<'_>, ids: &[i64]) -> JsonApiResult {
+    let portfolio = db.0.portfolio().await.map_err(auth::internal)?;
+    if portfolio.holdings.iter().any(|h| {
+        h.id < 0
+            && ids.contains(&h.stock_id)
+            && (h.market_value.abs() > 1e-9 || h.quantity.is_some_and(|q| q.abs() > 1e-9))
+    }) {
+        return Err((Status::BadRequest, "가족 계좌에 보유 중인 종목입니다".into()));
+    }
+    let deleted = ops::delete_stocks(db.inner(), ids)
+        .await
+        .map_err(|e| (Status::BadRequest, format!("{e:#}")))?;
+    to_json_response(&json!({ "deleted": deleted }))
+}
+
+#[post("/allocation/asset-classes", data = "<data>", format = "application/json")]
+async fn save_asset_classes(db: Editable<'_>, data: Data<'_>) -> JsonApiResult {
+    let input: ops::SaveAssetClassesInput = read_json_body(data).await?;
+    let res = ops::save_asset_classes(db.inner(), input)
+        .await
+        .map_err(|e| (Status::BadRequest, format!("{e:#}")))?;
+    to_json_response(&res)
+}
+
+#[post("/allocation/sectors", data = "<data>", format = "application/json")]
+async fn save_sectors(db: Editable<'_>, data: Data<'_>) -> JsonApiResult {
+    let input: ops::SaveSectorsInput = read_json_body(data).await?;
+    let res = ops::save_sectors(db.inner(), input)
+        .await
+        .map_err(|e| (Status::BadRequest, format!("{e:#}")))?;
+    to_json_response(&res)
+}
+
+#[derive(Deserialize)]
+struct SaveStocksAllocationRequest {
+    stocks: Vec<ops::StockAllocationInput>,
+}
+
+#[post("/allocation/stocks", data = "<data>", format = "application/json")]
+async fn save_stocks_allocation(db: Editable<'_>, data: Data<'_>) -> JsonApiResult {
+    let req: SaveStocksAllocationRequest = read_json_body(data).await?;
+    let result = if req.stocks.iter().any(|s| s.id < 0) {
+        let combined = db.0.portfolio().await.map_err(auth::internal)?;
+        ops::update_combined_allocations(db.inner(), req.stocks, &combined).await
+    } else {
+        ops::update_stock_allocations(db.inner(), req.stocks).await
+    };
+    let res = result.map_err(|e| (Status::BadRequest, format!("{e:#}")))?;
+    to_json_response(&res)
+}
+
 // ───────────────────────── MCP (Streamable HTTP) ─────────────────────────
 
-/// Origin 검증(DNS rebinding 방지)과 선택적 Bearer 토큰 인증
-pub struct McpAccess;
+struct McpAccess(auth::User);
+
+struct ServerFileAccess;
 
 fn origin_allowed(origin: &str, extra: &[String]) -> bool {
-    if extra.iter().any(|o| o.trim_end_matches('/') == origin.trim_end_matches('/')) {
+    if extra
+        .iter()
+        .any(|o| o.trim_end_matches('/') == origin.trim_end_matches('/'))
+    {
         return true;
     }
-    let Some(rest) = origin.strip_prefix("http://").or_else(|| origin.strip_prefix("https://")) else {
+    let Some(rest) = origin
+        .strip_prefix("http://")
+        .or_else(|| origin.strip_prefix("https://"))
+    else {
         return false;
     };
     let host = if rest.starts_with('[') {
@@ -86,31 +417,99 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
+fn bearer<'r>(req: &'r Request<'_>) -> Option<&'r str> {
+    req.headers().get_one("Authorization")?.strip_prefix("Bearer ").filter(|token| !token.is_empty())
+}
+
+#[rocket::async_trait]
+impl<'r> FromRequest<'r> for ServerFileAccess {
+    type Error = String;
+
+    async fn from_request(req: &'r Request<'_>) -> request::Outcome<Self, Self::Error> {
+        let cfg = req.rocket().state::<AppConfig>().unwrap();
+        if let (Some(provided), Some(token)) = (bearer(req), cfg.xlsx_path_import_token.as_deref())
+            && constant_time_eq(provided.as_bytes(), token.as_bytes())
+        {
+            return Outcome::Success(Self);
+        }
+        Outcome::Error((Status::Unauthorized, "서버 파일 임포트 인증이 필요합니다".into()))
+    }
+}
+
 #[rocket::async_trait]
 impl<'r> FromRequest<'r> for McpAccess {
-    type Error = &'static str;
+    type Error = String;
 
     async fn from_request(req: &'r Request<'_>) -> request::Outcome<Self, Self::Error> {
         let Some(cfg) = req.rocket().state::<AppConfig>() else {
-            return Outcome::Error((Status::InternalServerError, "config missing"));
+            return Outcome::Error((Status::InternalServerError, "config missing".into()));
         };
         if let Some(origin) = req.headers().get_one("Origin")
             && !origin_allowed(origin, &cfg.mcp_allowed_origins)
         {
-            return Outcome::Error((Status::Forbidden, "origin not allowed"));
+            return Outcome::Error((Status::Forbidden, "origin not allowed".into()));
         }
-        if let Some(token) = cfg.mcp_token.as_deref().filter(|t| !t.is_empty()) {
-            let provided = req
-                .headers()
-                .get_one("Authorization")
-                .and_then(|h| h.strip_prefix("Bearer "))
-                .unwrap_or_default();
-            if !constant_time_eq(provided.trim().as_bytes(), token.as_bytes()) {
-                return Outcome::Error((Status::Unauthorized, "invalid or missing bearer token"));
-            }
+        let Some(token) = bearer(req) else {
+            return Outcome::Error((Status::Unauthorized, "HTTP MCP 토큰이 필요합니다".into()));
+        };
+        let db = req.rocket().state::<DatabaseConnection>().unwrap();
+        match auth::mcp_user(db, token).await {
+            Ok(Some(user)) => Outcome::Success(Self(user)),
+            Ok(None) => Outcome::Error((Status::Unauthorized, "토큰을 확인하세요".into())),
+            Err(error) => Outcome::Error(auth::internal(error)),
         }
-        Outcome::Success(McpAccess)
     }
+}
+
+#[get("/integrations/kb")]
+async fn kb_status(db: Editable<'_>) -> JsonApiResult {
+    let status = crate::kb::Kb::status(db.inner())
+        .await
+        .map_err(|_| (Status::InternalServerError, "KB 연결 상태 조회 실패".into()))?;
+    to_json_response(&status)
+}
+
+#[post("/integrations/kb", format = "application/json", data = "<data>")]
+async fn kb_save(db: Editable<'_>, data: Data<'_>) -> JsonApiResult {
+    let bytes = data
+        .open(4.kibibytes())
+        .into_bytes()
+        .await
+        .map_err(|_| (Status::BadRequest, "본문 읽기 실패".into()))?;
+    if !bytes.is_complete() {
+        return Err((Status::PayloadTooLarge, "요청 크기 초과".into()));
+    }
+    let keys =
+        serde_json::from_slice(&bytes).map_err(|_| (Status::BadRequest, "App Key와 App Secret을 입력하세요".into()))?;
+    let status =
+        db.0.store
+            .kb
+            .connect(db.inner(), keys)
+            .await
+            .map_err(|e| (Status::BadRequest, e.to_string()))?;
+    to_json_response(&status)
+}
+
+#[post("/integrations/kb/test")]
+async fn kb_test(db: Editable<'_>) -> JsonApiResult {
+    let status =
+        db.0.store
+            .kb
+            .test(db.inner())
+            .await
+            .map_err(|e| (Status::BadRequest, e.to_string()))?;
+    to_json_response(&status)
+}
+
+#[delete("/integrations/kb")]
+async fn kb_disconnect(db: Editable<'_>) -> JsonApiResult {
+    let status =
+        db.0.store
+            .kb
+            .disconnect(db.inner())
+            .await
+            .map_err(|_| (Status::InternalServerError, "KB 연결 해제 실패".into()))?;
+    to_json_response(&status)
 }
 
 pub enum McpResponse {
@@ -138,13 +537,24 @@ impl<'r> Responder<'r, 'static> for McpResponse {
 }
 
 #[post("/mcp", data = "<data>")]
-async fn mcp_post(_access: McpAccess, db: &State<DatabaseConnection>, data: Data<'_>) -> McpResponse {
+async fn mcp_post(
+    access: McpAccess,
+    stores: &State<Portfolios>,
+    data: Data<'_>,
+) -> McpResponse {
     let body = match data.open(4.mebibytes()).into_string().await {
         Ok(s) if s.is_complete() => s.into_inner(),
         Ok(_) => return McpResponse::Error(Status::PayloadTooLarge, "request body too large".into()),
         Err(e) => return McpResponse::Error(Status::BadRequest, e.to_string()),
     };
-    match mcp::handle_raw(db.inner(), &body).await {
+    let store = match stores.open(&access.0).await {
+        Ok(store) => store,
+        Err(error) => {
+            let (status, message) = auth::internal(error);
+            return McpResponse::Error(status, message);
+        }
+    };
+    match mcp::handle_raw(&store.db, Some(&store.kb), &body, mcp::Transport::Http).await {
         Some(json) => McpResponse::Json(json),
         None => McpResponse::Accepted,
     }
@@ -177,16 +587,533 @@ fn web_missing() -> RawHtml<&'static str> {
 pub fn build(figment: Figment, config: AppConfig, db: DatabaseConnection) -> Rocket<Build> {
     let static_dir = config.static_dir.clone();
     let rocket = rocket::custom(figment)
-        .manage(graphql::build_schema(db.clone()))
+        .manage(auth::Google::default())
+        .manage(graphql::build_schema())
+        .manage(Portfolios::new(db.clone(), &config))
         .manage(db)
         .manage(config)
-        .mount("/api", routes![graphql_post, graphql_get, graphiql, health])
+        .attach(rocket::fairing::AdHoc::on_response(
+            "개인 데이터 캐시 제한",
+            |req, res| {
+                Box::pin(async move {
+                    if req.uri().path().starts_with("/api/") {
+                        res.set_raw_header("Cache-Control", "no-store");
+                        res.set_raw_header("Referrer-Policy", "no-referrer");
+                    }
+                })
+            },
+        ))
+        .mount("/api", auth::routes())
+        .mount(
+            "/api",
+            routes![
+                graphql_post,
+                graphql_get,
+                graphiql,
+                health,
+                kb_status,
+                kb_save,
+                kb_test,
+                kb_disconnect,
+                import_xlsx_upload,
+                import_xlsx_json,
+                api_upsert_accounts,
+                api_delete_accounts,
+                api_delete_account_one,
+                api_update_market_data,
+                api_upsert_holdings,
+                api_delete_holdings,
+                api_delete_holding_one,
+                api_upsert_stocks,
+                api_delete_stocks,
+                api_delete_stock_one,
+                save_asset_classes,
+                save_sectors,
+                save_stocks_allocation
+            ],
+        )
         .mount("/", routes![mcp_post, mcp_get, mcp_delete]);
 
     if static_dir.join("index.html").is_file() {
         rocket.mount("/", FileServer::from(static_dir))
     } else {
-        eprintln!("[web] {} 에 빌드 결과가 없어 안내 페이지를 제공합니다", static_dir.display());
+        eprintln!(
+            "[web] {} 에 빌드 결과가 없어 안내 페이지를 제공합니다",
+            static_dir.display()
+        );
         rocket.mount("/", routes![web_missing])
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rocket::local::asynchronous::Client;
+    use serde_json::{Value, json};
+
+    pub(super) async fn login(client: &Client, sub: &str, email: &str) -> rocket::http::Cookie<'static> {
+        let app = client.rocket();
+        let token = auth::sign_in(
+            app.state().unwrap(),
+            app.state().unwrap(),
+            app.state().unwrap(),
+            sub,
+            email,
+        )
+        .await
+        .unwrap();
+        rocket::http::Cookie::new("portfolio_session", token)
+    }
+
+    pub(super) async fn test_client(seed: bool) -> (Client, tempfile::TempDir, rocket::http::Cookie<'static>) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("portfolio.db");
+        let (client, session) = client_for(crate::db::DatabaseTarget::Sqlite(path), dir.path(), seed).await;
+        (client, dir, session)
+    }
+
+    pub(super) async fn client_for(target: crate::db::DatabaseTarget, key_dir: &std::path::Path, seed: bool)
+        -> (Client, rocket::http::Cookie<'static>)
+    {
+        let db = target.connect().await.expect("임시 DB 열기");
+        if seed {
+            crate::seed::seed_example(&db, true).await.expect("시드 입력");
+        }
+        let cfg = AppConfig {
+            database_path: target,
+            mysql_key_dir: key_dir.to_owned(),
+            static_dir: PathBuf::from("../web/dist"),
+            xlsx_path_import_token: None,
+            mcp_allowed_origins: Vec::new(),
+            legacy_owner_email: Some("owner@example.com".into()),
+            google_client_id: "test-client".into(),
+            google_client_secret: "test-secret".into(),
+            public_url: default_public_url(),
+        };
+        let rocket = build(rocket::Config::figment(), cfg, db);
+        let client = Client::tracked(rocket).await.expect("Rocket 클라이언트 생성");
+        let session = login(&client, "owner", "owner@example.com").await;
+        (client, session)
+    }
+
+    async fn issue_token(client: &Client, session: &rocket::http::Cookie<'static>) -> String {
+        let res = client.post("/api/auth/mcp-token").cookie(session.clone()).dispatch().await;
+        assert_eq!(res.status(), Status::Ok);
+        assert_eq!(res.headers().get_one("Cache-Control"), Some("no-store"));
+        res.into_json::<Value>().await.unwrap()["token"].as_str().unwrap().to_owned()
+    }
+
+    #[tokio::test]
+    async fn xlsx_upload_registers_missing_fx_rates_with_holdings() {
+        let (client, dir, session) = test_client(false).await;
+        let db = crate::db::connect(&dir.path().join("portfolio.db")).await.unwrap();
+        let upload = |fields: &[(&str, &str)]| {
+            let mut body = Vec::new();
+            for (name, value) in fields {
+                body.extend_from_slice(
+                    format!("--test-boundary\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n{value}\r\n").as_bytes(),
+                );
+            }
+            body.extend_from_slice(concat!(
+                "--test-boundary\r\n",
+                "Content-Disposition: form-data; name=\"file\"; filename=\"holdings.xlsx\"\r\n",
+                "Content-Type: application/vnd.openxmlformats-officedocument.spreadsheetml.sheet\r\n\r\n",
+            ).as_bytes());
+            body.extend_from_slice(include_bytes!("../tests/fixtures/multi_currency_holdings.xlsx"));
+            body.extend_from_slice(b"\r\n--test-boundary--\r\n");
+            client
+                .post("/api/import-xlsx")
+                .header(ContentType::new("multipart", "form-data").with_params(("boundary", "test-boundary")))
+                .cookie(session.clone())
+                .body(body)
+        };
+
+        let res = upload(&[]).dispatch().await;
+        assert_eq!(res.status(), Status::UnprocessableEntity);
+        assert_eq!(res.into_json::<Value>().await.unwrap()["missing_fx_rates"], json!(["JPY", "USD"]));
+
+        let res = upload(&[("fx_rates", r#"{"USD":1400,"JPY":0}"#)]).dispatch().await;
+        assert_eq!(res.status(), Status::BadRequest);
+        assert!(res.into_string().await.unwrap().contains("JPY 환율"));
+
+        let rates = ("fx_rates", r#"{"USD":1400,"JPY":9}"#);
+        let res = upload(&[rates, ("allow_new_account", "false")]).dispatch().await;
+        assert_eq!(res.status(), Status::BadRequest);
+        assert!(res.into_string().await.unwrap().contains("등록되지 않은 계좌"));
+        assert_eq!(crate::model::load_fx_rates(&db).await.unwrap().len(), 1);
+
+        let res = upload(&[rates, ("dry_run", "true")]).dispatch().await;
+        assert_eq!(res.status(), Status::Ok);
+        assert_eq!(res.into_json::<Value>().await.unwrap()["accounts"][0]["inserted"], 2);
+        assert_eq!(crate::model::load_fx_rates(&db).await.unwrap().len(), 1);
+        assert!(crate::model::load_accounts(&db).await.unwrap().is_empty());
+        assert!(crate::model::load_stocks(&db).await.unwrap().is_empty());
+        assert!(crate::model::load_holdings(&db).await.unwrap().is_empty());
+
+        let res = upload(&[rates]).dispatch().await;
+        assert_eq!(res.status(), Status::Ok);
+        assert_eq!(res.into_json::<Value>().await.unwrap()["accounts"][0]["inserted"], 2);
+
+        let res = upload(&[("fx_rates", r#"{"USD":1500}"#)]).dispatch().await;
+        assert_eq!(res.status(), Status::Ok);
+        assert_eq!(res.into_json::<Value>().await.unwrap()["accounts"][0]["updated"], 2);
+        let rates: BTreeMap<_, _> = crate::model::load_fx_rates(&db).await.unwrap()
+            .into_iter().map(|rate| (rate.currency, rate.rate)).collect();
+        assert_eq!(rates["USD"], 1400.0);
+        assert_eq!(rates["JPY"], 9.0);
+        assert_eq!(crate::model::load_holdings(&db).await.unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn mcp_tokens_are_account_scoped_rotatable_and_revocable() {
+        let (client, _dir, owner) = test_client(false).await;
+        check_token_lifecycle(&client, owner).await;
+    }
+
+    pub(super) async fn check_token_lifecycle(client: &Client, owner: rocket::http::Cookie<'static>) {
+        use rocket::http::Header;
+        let member = login(client, "member", "member@example.com").await;
+        let management = "/api/auth/mcp-token";
+        assert_eq!(client.post(management).dispatch().await.status(), Status::Unauthorized);
+        assert_eq!(client.post(management).cookie(owner.clone())
+            .header(Header::new("Origin", "https://other.example")).dispatch().await.status(), Status::Forbidden);
+
+        let owner_token = issue_token(client, &owner).await;
+        let member_token = issue_token(client, &member).await;
+        let status = client.get(management).cookie(owner.clone()).dispatch().await.into_json::<Value>().await.unwrap();
+        assert!(status["created_at"].is_string());
+        assert!(status.get("token").is_none());
+
+        let mcp_request = |token: &str, body: Value| client.post("/mcp")
+            .header(Header::new("Authorization", format!("Bearer {token}")))
+            .body(body.to_string());
+        let call = |name: &str, arguments: Value| json!({
+            "jsonrpc":"2.0", "id":1, "method":"tools/call", "params":{"name":name,"arguments":arguments}
+        });
+        let update = call("update_settings", json!({"title":"Member private portfolio"}));
+        let response = mcp_request(&member_token, update).cookie(owner.clone())
+            .dispatch().await.into_json::<Value>().await.unwrap();
+        assert_eq!(response["result"]["isError"], false);
+        let strategy = call("get_strategy", json!({}));
+        let member_strategy = mcp_request(&member_token, strategy.clone()).dispatch().await.into_string().await.unwrap();
+        let owner_strategy = mcp_request(&owner_token, strategy).dispatch().await.into_string().await.unwrap();
+        assert!(member_strategy.contains("Member private portfolio"));
+        assert!(!owner_strategy.contains("Member private portfolio"));
+
+        let tools = json!({"jsonrpc":"2.0", "id":2, "method":"tools/list"});
+        let batch = json!([tools.clone(), call("import_holdings_xlsx", json!({"file_path":"server.xlsx"}))]);
+        let response = mcp_request(&member_token, batch).dispatch().await.into_json::<Value>().await.unwrap();
+        let listed = response[0]["result"]["tools"].as_array().unwrap();
+        assert!(listed.iter().all(|tool| tool["name"] != "import_holdings_xlsx"));
+        assert_eq!(response[1]["error"]["code"], -32602);
+        assert_eq!(client.post("/api/import-xlsx-path").cookie(member.clone())
+            .header(Header::new("Authorization", format!("Bearer {member_token}")))
+            .header(ContentType::JSON).body("{}").dispatch().await.status(), Status::Unauthorized);
+
+        let new_token = issue_token(client, &member).await;
+        assert_eq!(mcp_request(&member_token, tools.clone()).dispatch().await.status(), Status::Unauthorized);
+        assert_eq!(mcp_request(&new_token, tools.clone()).dispatch().await.status(), Status::Ok);
+        assert_eq!(client.delete(management).cookie(member).dispatch().await.status(), Status::NoContent);
+        assert_eq!(mcp_request(&new_token, tools.clone()).dispatch().await.status(), Status::Unauthorized);
+        assert_eq!(mcp_request(&owner_token, tools).dispatch().await.status(), Status::Ok);
+    }
+
+    #[tokio::test]
+    async fn kb_settings_auth_and_secret_free_status() {
+        use rocket::http::Header;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("kb.db");
+        let (figment, cfg) = crate::load_config(Some(path.clone())).unwrap();
+        let db = crate::db::connect(&path).await.unwrap();
+        let client = Client::tracked(build(figment, cfg, db)).await.unwrap();
+        let session = login(&client, "member", "test@example.com").await;
+        let token = issue_token(&client, &session).await;
+        assert_eq!(
+            client.get("/api/integrations/kb").dispatch().await.status(),
+            Status::Unauthorized
+        );
+        let res = client
+            .get("/api/integrations/kb")
+            .cookie(session.clone())
+            .dispatch()
+            .await;
+        assert_eq!(res.status(), Status::Ok);
+        let value: Value = serde_json::from_str(&res.into_string().await.unwrap()).unwrap();
+        assert_eq!(value, json!({"configured":false,"verified_at":null}));
+        let res = client
+            .post("/api/integrations/kb")
+            .cookie(session.clone())
+            .header(ContentType::JSON)
+            .body(r#"{"app_key":false,"app_secret":"secret-must-not-echo"}"#)
+            .dispatch()
+            .await;
+        assert_eq!(res.status(), Status::BadRequest);
+        assert!(!res.into_string().await.unwrap().contains("secret-must-not-echo"));
+        assert_eq!(
+            client
+                .post("/api/integrations/kb/test")
+                .cookie(session.clone())
+                .dispatch()
+                .await
+                .status(),
+            Status::BadRequest
+        );
+        assert_eq!(
+            client
+                .delete("/api/integrations/kb")
+                .cookie(session.clone())
+                .header(Header::new("Origin", "https://other.example"))
+                .dispatch()
+                .await
+                .status(),
+            Status::Forbidden
+        );
+        let req = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"query_kb","arguments":{"kind":"fx"}}});
+        let res = client
+            .post("/mcp")
+            .header(Header::new("Authorization", format!("Bearer {token}")))
+            .body(req.to_string())
+            .dispatch()
+            .await
+            .into_string()
+            .await
+            .unwrap();
+        let data: Value = serde_json::from_str(&res).unwrap();
+        assert_eq!(data["result"]["isError"], true);
+        assert!(res.contains("등록하세요"));
+    }
+
+    #[tokio::test]
+    async fn allocation_api_and_dashboard_query_end_to_end() {
+        let (client, _dir, session) = test_client(true).await;
+
+        // 1) GraphQL strategy + summary + stocks + holdings 조회
+        let gql = json!({
+            "query": "{ strategy { assetClasses { code name targetWeight tolerancePp sortOrder } sectors { id name description targetWeight maxWeight tolerancePp sortOrder } assetClassTargetSum sectorTargetSum } stocks { id name assetClass sector held holdingCount } holdings { id stockId name assetClass sector } }"
+        });
+        let res = client
+            .post("/api/graphql")
+            .cookie(session.clone())
+            .header(ContentType::JSON)
+            .body(gql.to_string())
+            .dispatch()
+            .await;
+        assert_eq!(res.status(), Status::Ok);
+        let body: Value = serde_json::from_str(&res.into_string().await.unwrap()).unwrap();
+        assert!(body.get("errors").is_none(), "GraphQL 오류: {body}");
+        assert_eq!(body["data"]["strategy"]["assetClasses"].as_array().unwrap().len(), 4);
+        assert_eq!(body["data"]["strategy"]["sectors"].as_array().unwrap().len(), 13);
+        assert_eq!(body["data"]["stocks"].as_array().unwrap().len(), 32);
+
+        // 2) 대분류 수정 + 새 대분류(commodity: 현물) 추가
+        let ac_payload = json!({
+            "upsert": [
+                { "code": "equity", "name": "위험자산", "target_weight": 75.0, "tolerance_pp": null, "sort_order": 1 },
+                { "code": "cash", "name": "현금", "target_weight": 5.0, "tolerance_pp": null, "sort_order": 2 },
+                { "code": "gold", "name": "금", "target_weight": 5.0, "tolerance_pp": null, "sort_order": 3 },
+                { "code": "bond", "name": "채권", "target_weight": 10.0, "tolerance_pp": null, "sort_order": 4 },
+                { "code": "commodity", "name": "현물", "target_weight": 5.0, "tolerance_pp": 2.0, "sort_order": 5 }
+            ],
+            "delete": []
+        });
+        let res = client
+            .post("/api/allocation/asset-classes")
+            .cookie(session.clone())
+            .header(ContentType::JSON)
+            .body(ac_payload.to_string())
+            .dispatch()
+            .await;
+        assert_eq!(res.status(), Status::Ok);
+        let ac_res: Value = serde_json::from_str(&res.into_string().await.unwrap()).unwrap();
+        assert_eq!(ac_res["warnings"].as_array().unwrap().len(), 0);
+
+        // 3) 새 섹터 추가
+        let sec_payload = json!({
+            "upsert": [
+                { "id": null, "name": "Space & Defense", "description": "우주·방산", "target_weight": 5.0, "max_weight": 10.0, "tolerance_pp": null, "sort_order": 14 }
+            ],
+            "delete_ids": []
+        });
+        let res = client
+            .post("/api/allocation/sectors")
+            .cookie(session.clone())
+            .header(ContentType::JSON)
+            .body(sec_payload.to_string())
+            .dispatch()
+            .await;
+        assert_eq!(res.status(), Status::Ok);
+        let sec_res: Value = serde_json::from_str(&res.into_string().await.unwrap()).unwrap();
+        assert!(!sec_res["warnings"].as_array().unwrap().is_empty());
+
+        // 4) 종목을 새 섹터로 배정 (사유 필수 검증 + 정상 저장)
+        let first_equity_stock_id = body["data"]["stocks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["assetClass"] == "equity")
+            .unwrap()["id"]
+            .as_i64()
+            .unwrap();
+
+        let bad_res = client
+            .post("/api/allocation/stocks").cookie(session.clone())
+            .header(ContentType::JSON)
+            .body(json!({ "stocks": [{ "id": first_equity_stock_id, "asset_class": "equity", "sector": "Space & Defense" }] }).to_string())
+            .dispatch()
+            .await;
+        assert_eq!(bad_res.status(), Status::BadRequest);
+
+        let ok_res = client
+            .post("/api/allocation/stocks").cookie(session.clone())
+            .header(ContentType::JSON)
+            .body(json!({ "stocks": [{ "id": first_equity_stock_id, "asset_class": "equity", "sector": "Space & Defense", "sector_change_reason": "테스트 섹터 이동" }] }).to_string())
+            .dispatch()
+            .await;
+        assert_eq!(ok_res.status(), Status::Ok);
+
+        // 5) GraphQL로 변경 결과 확인 (섹터 변경 이력 포함)
+        let check_gql = json!({
+            "query": "{ summary { assetClasses { code name targetWeight } } sectorChanges(limit: 5) { stockId toSector reason } }"
+        });
+        let res = client
+            .post("/api/graphql")
+            .cookie(session.clone())
+            .header(ContentType::JSON)
+            .body(check_gql.to_string())
+            .dispatch()
+            .await;
+        assert_eq!(res.status(), Status::Ok);
+        let check: Value = serde_json::from_str(&res.into_string().await.unwrap()).unwrap();
+        assert_eq!(check["data"]["summary"]["assetClasses"].as_array().unwrap().len(), 5);
+        assert_eq!(check["data"]["sectorChanges"][0]["stockId"], first_equity_stock_id);
+        assert_eq!(check["data"]["sectorChanges"][0]["toSector"], "Space & Defense");
+        assert_eq!(check["data"]["sectorChanges"][0]["reason"], "테스트 섹터 이동");
+    }
+
+    #[tokio::test]
+    async fn fact_rest_apis_accounts_market_data_holdings_and_stocks_lifecycle() {
+        let (client, _dir, session) = test_client(false).await;
+
+        // 1) 계좌 등록 (POST /api/accounts)
+        let res = client
+            .post("/api/accounts").cookie(session.clone())
+            .header(ContentType::JSON)
+            .body(json!({ "accounts": [{ "company": "미래에셋증권", "account_number": "123-45-678901", "account_type": "isa" }] }).to_string())
+            .dispatch()
+            .await;
+        assert_eq!(res.status(), Status::Ok);
+        let acc_body: Value = serde_json::from_str(&res.into_string().await.unwrap()).unwrap();
+        let acc_id = acc_body["saved"][0]["id"].as_i64().unwrap();
+
+        // 2) 환율·기준일 등록 (POST /api/market-data)
+        let res = client
+            .post("/api/market-data")
+            .cookie(session.clone())
+            .header(ContentType::JSON)
+            .body(json!({ "valuation_date": "2026-12-01", "fx_rates": { "USD": 1400.0 } }).to_string())
+            .dispatch()
+            .await;
+        assert_eq!(res.status(), Status::Ok);
+
+        // 3) 미보유 모니터링 종목 등록 (POST /api/stocks)
+        let res = client
+            .post("/api/stocks").cookie(session.clone())
+            .header(ContentType::JSON)
+            .body(json!({ "stocks": [{ "name": "VOO", "symbol": "VOO", "asset_class": "equity", "target_weight": 10.0 }] }).to_string())
+            .dispatch()
+            .await;
+        assert_eq!(res.status(), Status::Ok);
+        let st_body: Value = serde_json::from_str(&res.into_string().await.unwrap()).unwrap();
+        let stock_id = st_body["saved"][0]["id"].as_i64().unwrap();
+        assert_eq!(st_body["saved"][0]["held"], false);
+
+        // 4) 보유 잔고 등록 (POST /api/holdings)
+        let res = client
+            .post("/api/holdings").cookie(session.clone())
+            .header(ContentType::JSON)
+            .body(json!({ "holdings": [{ "stock_id": stock_id, "account_id": acc_id, "currency": "USD", "quantity": 10.0, "price": 500.0 }] }).to_string())
+            .dispatch()
+            .await;
+        assert_eq!(res.status(), Status::Ok);
+        let h_body: Value = serde_json::from_str(&res.into_string().await.unwrap()).unwrap();
+        let holding_id = h_body["saved"][0]["id"].as_i64().unwrap();
+        assert_eq!(h_body["saved"][0]["value_krw"], 7_000_000.0);
+
+        // 5) 시세 재평가 (POST /api/market-data, symbol 기준)
+        let res = client
+            .post("/api/market-data")
+            .cookie(session.clone())
+            .header(ContentType::JSON)
+            .body(json!({ "prices": [{ "symbol": "VOO", "price": 550.0 }] }).to_string())
+            .dispatch()
+            .await;
+        assert_eq!(res.status(), Status::Ok);
+        let md_body: Value = serde_json::from_str(&res.into_string().await.unwrap()).unwrap();
+        assert_eq!(md_body["total_value_krw"], 7_700_000.0);
+
+        // 6) 보유 중일 때는 종목 삭제·계좌 삭제 모두 거부
+        let bad_del_stock = client
+            .delete(format!("/api/stocks/{stock_id}"))
+            .cookie(session.clone())
+            .dispatch()
+            .await;
+        assert_eq!(bad_del_stock.status(), Status::BadRequest);
+        let bad_del_acc = client
+            .delete(format!("/api/accounts/{acc_id}"))
+            .cookie(session.clone())
+            .dispatch()
+            .await;
+        assert_eq!(bad_del_acc.status(), Status::BadRequest);
+
+        // 7) 보유 잔고 삭제 (DELETE /api/holdings/<id>) → 계좌 삭제 & 종목 삭제 모두 성공
+        let ok_del_h = client
+            .delete(format!("/api/holdings/{holding_id}"))
+            .cookie(session.clone())
+            .dispatch()
+            .await;
+        assert_eq!(ok_del_h.status(), Status::Ok);
+        let ok_del_acc = client
+            .delete(format!("/api/accounts/{acc_id}"))
+            .cookie(session.clone())
+            .dispatch()
+            .await;
+        assert_eq!(ok_del_acc.status(), Status::Ok);
+        let ok_del_stock = client
+            .delete(format!("/api/stocks/{stock_id}"))
+            .cookie(session.clone())
+            .dispatch()
+            .await;
+        assert_eq!(ok_del_stock.status(), Status::Ok);
+    }
+
+    #[tokio::test]
+    async fn web_dashboard_graphql_query_matches_server_schema() {
+        let (client, _dir, session) = test_client(true).await;
+        let api_ts = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../web/src/api.ts"))
+            .expect("web/src/api.ts 읽기");
+        let start = api_ts
+            .find("const DASHBOARD_QUERY = /* GraphQL */ `")
+            .expect("DASHBOARD_QUERY 시작")
+            + "const DASHBOARD_QUERY = /* GraphQL */ `".len();
+        let end = api_ts[start..].find('`').expect("DASHBOARD_QUERY 끝") + start;
+        let query = &api_ts[start..end];
+
+        let res = client
+            .post("/api/graphql")
+            .cookie(session.clone())
+            .header(ContentType::JSON)
+            .body(json!({ "query": query, "variables": { "changeLimit": 20 } }).to_string())
+            .dispatch()
+            .await;
+        assert_eq!(res.status(), Status::Ok);
+        let body: Value = serde_json::from_str(&res.into_string().await.unwrap()).unwrap();
+        assert!(body.get("errors").is_none(), "DASHBOARD_QUERY 스키마 불일치: {body}");
+        assert_eq!(body["data"]["summary"]["stockCount"], 32);
+        assert_eq!(body["data"]["stocks"].as_array().unwrap().len(), 32);
+        assert_eq!(body["data"]["holdings"].as_array().unwrap().len(), 32);
+    }
+}
+
+#[cfg(test)]
+#[path = "family_tests.rs"]
+mod family_tests;

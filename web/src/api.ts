@@ -1,4 +1,4 @@
-// Rocket 서버 GraphQL API(/api/graphql) 클라이언트.
+// Rocket 서버 GraphQL API(/api/graphql) 및 REST API(/api/*) 클라이언트.
 // 타입은 서버 스키마(server/src/summary.rs, model.rs의 SimpleObject)와 일치해야 한다.
 // 스키마는 /api/graphiql 에서 확인할 수 있다.
 
@@ -70,6 +70,7 @@ export interface SectorGroupView {
 }
 
 export interface AccountView {
+  portfolioOwner: string | null
   id: number
   company: string
   accountNumber: string
@@ -116,6 +117,8 @@ export interface Summary {
   totalValue: number
   equityValue: number
   holdingCount: number
+  stockCount: number
+  unheldStockCount: number
   assetClasses: AssetClassView[]
   assetClassTargetSum: number
   sectors: SectorView[]
@@ -131,8 +134,34 @@ export interface Summary {
   alerts: Alert[]
 }
 
+export interface StockView {
+  id: number
+  name: string
+  symbol: string | null
+  assetClass: string
+  assetClassName: string
+  sector: string | null
+  held: boolean
+  holdingCount: number
+  holdingIds: number[]
+  accounts: string[]
+  valueKrw: number
+  weight: number
+  weightInEquity: number | null
+  targetWeight: number | null
+  targetValue: number | null
+  gapValue: number | null
+  diffPp: number | null
+  status: Status
+  exposures: string[]
+  strategyTags: string[]
+  note: string | null
+  updatedAt: string
+}
+
 export interface HoldingView {
   id: number
+  stockId: number
   name: string
   symbol: string | null
   owner: string
@@ -155,23 +184,55 @@ export interface HoldingView {
   exposures: string[]
   strategyTags: string[]
   note: string | null
+  costBasis: number | null
+  purchaseAmount: number | null
+  unrealizedGain: number | null
+  unrealizedGainKrw: number | null
+  returnRate: number | null
   updatedAt: string
 }
 
 export interface SectorChange {
   id: number
-  holdingId: number
-  holdingName: string
+  stockId: number
+  stockName: string
   fromSector: string | null
   toSector: string | null
   reason: string
   changedAt: string
 }
 
+export interface AssetClassConfig {
+  code: string
+  name: string
+  targetWeight: number
+  tolerancePp: number | null
+  sortOrder: number
+}
+
+export interface SectorConfig {
+  id: number
+  name: string
+  description: string
+  targetWeight: number
+  maxWeight: number | null
+  tolerancePp: number | null
+  sortOrder: number
+}
+
+export interface StrategyConfig {
+  assetClasses: AssetClassConfig[]
+  sectors: SectorConfig[]
+  assetClassTargetSum: number
+  sectorTargetSum: number
+}
+
 export interface Dashboard {
   summary: Summary
+  stocks: StockView[]
   holdings: HoldingView[]
   sectorChanges: SectorChange[]
+  strategy: StrategyConfig
 }
 
 const DASHBOARD_QUERY = /* GraphQL */ `
@@ -204,6 +265,8 @@ const DASHBOARD_QUERY = /* GraphQL */ `
       totalValue
       equityValue
       holdingCount
+      stockCount
+      unheldStockCount
       assetClasses {
         code
         name
@@ -256,6 +319,7 @@ const DASHBOARD_QUERY = /* GraphQL */ `
         id
         company
         accountNumber
+        portfolioOwner
         accountType
         accountTypeName
         updatedAt
@@ -285,8 +349,33 @@ const DASHBOARD_QUERY = /* GraphQL */ `
         message
       }
     }
+    stocks {
+      id
+      name
+      symbol
+      assetClass
+      assetClassName
+      sector
+      held
+      holdingCount
+      holdingIds
+      accounts
+      valueKrw
+      weight
+      weightInEquity
+      targetWeight
+      targetValue
+      gapValue
+      diffPp
+      status
+      exposures
+      strategyTags
+      note
+      updatedAt
+    }
     holdings {
       id
+      stockId
       name
       symbol
       owner
@@ -309,16 +398,41 @@ const DASHBOARD_QUERY = /* GraphQL */ `
       exposures
       strategyTags
       note
+      costBasis
+      purchaseAmount
+      unrealizedGain
+      unrealizedGainKrw
+      returnRate
       updatedAt
     }
     sectorChanges(limit: $changeLimit) {
       id
-      holdingId
-      holdingName
+      stockId
+      stockName
       fromSector
       toSector
       reason
       changedAt
+    }
+    strategy {
+      assetClasses {
+        code
+        name
+        targetWeight
+        tolerancePp
+        sortOrder
+      }
+      sectors {
+        id
+        name
+        description
+        targetWeight
+        maxWeight
+        tolerancePp
+        sortOrder
+      }
+      assetClassTargetSum
+      sectorTargetSum
     }
   }
 `
@@ -328,10 +442,25 @@ interface GraphQLResponse<T> {
   errors?: { message: string }[]
 }
 
-async function graphql<T>(query: string, variables?: Record<string, unknown>): Promise<T> {
-  const res = await fetch('/api/graphql', {
+export type PortfolioView = 'combined' | 'personal'
+interface User { id: number; email: string; parent_id: number | null }
+export interface FamilySession {
+  user: User
+  members: User[]
+  invitations: { id: number; from: string }[]
+}
+export type Session = FamilySession | { user: null; configured: boolean; login_url: string }
+
+export async function portfolioFetch(url: string, init?: RequestInit) {
+  const res = await fetch(url, init)
+  if (res.status === 401) window.dispatchEvent(new Event('session-expired'))
+  return res
+}
+
+async function graphql<T>(view: PortfolioView, query: string, variables?: Record<string, unknown>): Promise<T> {
+  const res = await portfolioFetch('/api/graphql', {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+    headers: { 'Content-Type': 'application/json', Accept: 'application/json', 'X-Portfolio-View': view },
     body: JSON.stringify({ query, variables }),
   })
   if (!res.ok) throw new Error(`${res.status} ${res.statusText}`)
@@ -341,6 +470,86 @@ async function graphql<T>(query: string, variables?: Record<string, unknown>): P
   return body.data
 }
 
+export interface AssetClassSavePayload {
+  code: string
+  name: string
+  target_weight: number
+  tolerance_pp: number | null
+  sort_order: number
+}
+
+export interface SectorSavePayload {
+  id: number | null
+  name: string
+  description: string
+  target_weight: number
+  max_weight: number | null
+  tolerance_pp: number | null
+  sort_order: number
+}
+
+export interface StockAllocationPayload {
+  id: number
+  asset_class: string
+  sector: string | null
+  target_weight?: number | null
+  sector_change_reason?: string
+}
+
+export interface StockUpsertPayload {
+  id?: number
+  name?: string
+  symbol?: string | null
+  asset_class?: string
+  sector?: string | null
+  target_weight?: number | null
+  exposures?: string[]
+  strategy_tags?: string[]
+  note?: string | null
+  sector_change_reason?: string
+}
+
+export interface SaveAllocationResult {
+  warnings: string[]
+}
+
+export interface SaveStocksAllocationResult {
+  ids: number[]
+  warnings: string[]
+}
+
+export interface UpsertStocksResult {
+  saved: unknown[]
+  warnings: string[]
+}
+
+export interface DeleteResult {
+  deleted: string[]
+}
+
+async function requestJson<T>(method: 'POST' | 'DELETE', url: string, body: unknown): Promise<T> {
+  const res = await portfolioFetch(url, {
+    method,
+    headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+    body: JSON.stringify(body),
+  })
+  if (!res.ok) {
+    const text = await res.text()
+    throw new Error(text || `${res.status} ${res.statusText}`)
+  }
+  return (await res.json()) as T
+}
+
 export const api = {
-  dashboard: () => graphql<Dashboard>(DASHBOARD_QUERY, { changeLimit: 20 }),
+  dashboard: (view: PortfolioView) => graphql<Dashboard>(view, DASHBOARD_QUERY, { changeLimit: 20 }),
+  saveAssetClasses: (payload: { upsert: AssetClassSavePayload[]; delete: string[] }) =>
+    requestJson<SaveAllocationResult>('POST', '/api/allocation/asset-classes', payload),
+  saveSectors: (payload: { upsert: SectorSavePayload[]; delete_ids: number[] }) =>
+    requestJson<SaveAllocationResult>('POST', '/api/allocation/sectors', payload),
+  saveStocksAllocation: (stocks: StockAllocationPayload[]) =>
+    requestJson<SaveStocksAllocationResult>('POST', '/api/allocation/stocks', { stocks }),
+  upsertStocks: (stocks: StockUpsertPayload[]) =>
+    requestJson<UpsertStocksResult>('POST', '/api/stocks', { stocks }),
+  deleteStocks: (ids: number[]) =>
+    requestJson<DeleteResult>('DELETE', '/api/stocks', { ids }),
 }
