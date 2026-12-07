@@ -179,6 +179,7 @@ async fn run(cli: Cli) -> Result<()> {
                     dry_run: false,
                     allow_new_account: true,
                     valuation_date: None,
+                    fx_rates: None,
                 };
                 let res = xlsx_import::import_file(&db, &file, &opts).await?;
 

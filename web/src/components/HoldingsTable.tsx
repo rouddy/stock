@@ -56,17 +56,23 @@ export function HoldingsTable({
   const [sort, setSort] = useState<{ key: SortKey; desc: boolean }>({ key: 'valueKrw', desc: true })
   const [importStatus, setImportStatus] = useState<string | null>(null)
   const [importing, setImporting] = useState(false)
+  const [pendingImport, setPendingImport] = useState<{ file: File; currencies: string[] } | null>(null)
   const fileInputRef = useRef<HTMLInputElement>(null)
 
-  const handleFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0]
-    if (!file) return
+  const importFile = async (file: File, fxRates?: Record<string, number>) => {
     setImporting(true)
     setImportStatus(null)
     try {
       const formData = new FormData()
       formData.append('file', file)
+      if (fxRates) formData.append('fx_rates', JSON.stringify(fxRates))
       const res = await portfolioFetch('/api/import-xlsx', { method: 'POST', body: formData })
+      if (res.status === 422 && res.headers.get('Content-Type')?.includes('application/json')) {
+        const error = (await res.json()) as { missing_fx_rates: string[]; message: string }
+        setPendingImport({ file, currencies: error.missing_fx_rates })
+        setImportStatus(error.message)
+        return
+      }
       if (!res.ok) {
         const text = await res.text()
         throw new Error(text || `서버 오류 (${res.status})`)
@@ -90,14 +96,34 @@ export function HoldingsTable({
             `${a.company} ${a.account_number}: ${a.total}개 종목 (신규 ${a.inserted}, 갱신 ${a.updated}, 삭제 ${a.deleted})`,
         )
         .join(' · ')
+      setPendingImport(null)
       setImportStatus(`[${data.broker_format}] 가져오기 완료: ${accSummaries}`)
       onImportSuccess?.()
     } catch (err) {
       setImportStatus(`오류: ${err instanceof Error ? err.message : String(err)}`)
     } finally {
       setImporting(false)
-      if (fileInputRef.current) fileInputRef.current.value = ''
     }
+  }
+
+  const handleFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.currentTarget.files?.[0]
+    if (!file) return
+    e.currentTarget.value = ''
+    setPendingImport(null)
+    void importFile(file)
+  }
+
+  const retryImport = (e: React.FormEvent<HTMLFormElement>) => {
+    e.preventDefault()
+    if (!pendingImport || importing) return
+    const values = new FormData(e.currentTarget)
+    const fxRates = Object.fromEntries(pendingImport.currencies.map((code) => [code, Number(values.get(code))]))
+    if (Object.values(fxRates).some((rate) => !Number.isFinite(rate) || rate <= 0)) {
+      setImportStatus('오류: 환율은 0보다 커야 합니다.')
+      return
+    }
+    void importFile(pendingImport.file, fxRates)
   }
 
   const options = useMemo(() => {
@@ -177,9 +203,24 @@ export function HoldingsTable({
         </button></>}
       </div>
       {importStatus && (
-        <div className={importStatus.startsWith('오류') ? 'error-banner' : 'meta'} style={{ margin: '8px 0', fontSize: '13px' }}>
+        <div role="status" className={importStatus.startsWith('오류') ? 'error-banner' : 'meta'} style={{ margin: '8px 0', fontSize: '13px' }}>
           {importStatus}
         </div>
+      )}
+      {onImportSuccess && pendingImport && (
+        <form className="filters import-fx-rates" onSubmit={retryImport}>
+          {pendingImport.currencies.map((code) => (
+            <label key={code}>
+              {code} 1단위당 원화 환율
+              <input name={code} type="number" step="any" required disabled={importing} />
+            </label>
+          ))}
+          <button className="button" type="submit" disabled={importing}>환율 저장 및 가져오기</button>
+          <button className="button" type="button" disabled={importing} onClick={() => {
+            setPendingImport(null)
+            setImportStatus(null)
+          }}>취소</button>
+        </form>
       )}
       <div className="table-wrap">
         <table className="data holdings">

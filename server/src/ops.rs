@@ -59,7 +59,7 @@ pub fn check_date(field: &str, s: &str) -> Result<String> {
     Ok(s.to_string())
 }
 
-fn normalize_currency(c: &str) -> Result<String> {
+pub(crate) fn normalize_currency(c: &str) -> Result<String> {
     let c = c.trim().to_ascii_uppercase();
     if c.len() != 3 || !c.chars().all(|ch| ch.is_ascii_alphabetic()) {
         bail!("통화 코드는 USD, JPY 같은 3자리 영문이어야 합니다 (입력: {c})");

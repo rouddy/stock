@@ -1,5 +1,6 @@
 //! Rocket 서버: GraphQL API(/api/graphql), REST 쓰기 API(/api/*), MCP Streamable HTTP(/mcp), 정적 파일(/).
 
+use std::collections::BTreeMap;
 use std::io::Cursor;
 use std::path::PathBuf;
 
@@ -119,10 +120,14 @@ pub struct ImportUpload<'r> {
     dry_run: Option<bool>,
     allow_new_account: Option<bool>,
     valuation_date: Option<String>,
+    fx_rates: Option<String>,
 }
 
 #[post("/import-xlsx", data = "<form>")]
-async fn import_xlsx_upload(db: Editable<'_>, form: Form<ImportUpload<'_>>) -> JsonApiResult {
+async fn import_xlsx_upload(
+    db: Editable<'_>,
+    form: Form<ImportUpload<'_>>,
+) -> Result<(Status, (ContentType, String)), (Status, String)> {
     let mut bytes = Vec::new();
     let mut file = form
         .file
@@ -133,18 +138,33 @@ async fn import_xlsx_upload(db: Editable<'_>, form: Form<ImportUpload<'_>>) -> J
         .await
         .map_err(|e| (Status::BadRequest, format!("파일 읽기 실패: {e}")))?;
 
+    let fx_rates = form
+        .fx_rates
+        .as_deref()
+        .map(serde_json::from_str)
+        .transpose()
+        .map_err(|e| (Status::BadRequest, format!("환율 입력 형식 오류: {e}")))?;
     let opts = crate::xlsx_import::ImportOptions {
         account_number: form.account_number.as_deref(),
         company: form.company.as_deref(),
         dry_run: form.dry_run.unwrap_or(false),
         allow_new_account: form.allow_new_account.unwrap_or(true),
         valuation_date: form.valuation_date.as_deref(),
+        fx_rates: fx_rates.as_ref(),
     };
-    let res = crate::xlsx_import::import_bytes(db.inner(), bytes, &opts)
-        .await
-        .map_err(|e| (Status::BadRequest, format!("임포트 실패: {e:#}")))?;
-
-    to_json_response(&res)
+    match crate::xlsx_import::import_bytes(db.inner(), bytes, &opts).await {
+        Ok(result) => Ok((Status::Ok, to_json_response(&result)?)),
+        Err(err) => {
+            if let Some(missing) = err.downcast_ref::<crate::xlsx_import::MissingFxRates>() {
+                let body = json!({
+                    "missing_fx_rates": missing.currencies,
+                    "message": "등록되지 않은 통화의 환율을 입력하세요."
+                });
+                return Ok((Status::UnprocessableEntity, to_json_response(&body)?));
+            }
+            Err((Status::BadRequest, format!("임포트 실패: {err:#}")))
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -156,6 +176,7 @@ struct ImportJsonRequest {
     dry_run: bool,
     allow_new_account: Option<bool>,
     valuation_date: Option<String>,
+    fx_rates: Option<BTreeMap<String, f64>>,
 }
 
 #[post("/import-xlsx-path", data = "<data>", format = "application/json")]
@@ -167,6 +188,7 @@ async fn import_xlsx_json(_server: ServerFileAccess, db: Editable<'_>, data: Dat
         dry_run: req.dry_run,
         allow_new_account: req.allow_new_account.unwrap_or(true),
         valuation_date: req.valuation_date.as_deref(),
+        fx_rates: req.fx_rates.as_ref(),
     };
     let res = crate::xlsx_import::import_file(db.inner(), std::path::Path::new(&req.file_path), &opts)
         .await
@@ -665,6 +687,67 @@ mod tests {
         assert_eq!(res.status(), Status::Ok);
         assert_eq!(res.headers().get_one("Cache-Control"), Some("no-store"));
         res.into_json::<Value>().await.unwrap()["token"].as_str().unwrap().to_owned()
+    }
+
+    #[tokio::test]
+    async fn xlsx_upload_registers_missing_fx_rates_with_holdings() {
+        let (client, dir, session) = test_client(false).await;
+        let db = crate::db::connect(&dir.path().join("portfolio.db")).await.unwrap();
+        let upload = |fields: &[(&str, &str)]| {
+            let mut body = Vec::new();
+            for (name, value) in fields {
+                body.extend_from_slice(
+                    format!("--test-boundary\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n{value}\r\n").as_bytes(),
+                );
+            }
+            body.extend_from_slice(concat!(
+                "--test-boundary\r\n",
+                "Content-Disposition: form-data; name=\"file\"; filename=\"holdings.xlsx\"\r\n",
+                "Content-Type: application/vnd.openxmlformats-officedocument.spreadsheetml.sheet\r\n\r\n",
+            ).as_bytes());
+            body.extend_from_slice(include_bytes!("../tests/fixtures/multi_currency_holdings.xlsx"));
+            body.extend_from_slice(b"\r\n--test-boundary--\r\n");
+            client
+                .post("/api/import-xlsx")
+                .header(ContentType::new("multipart", "form-data").with_params(("boundary", "test-boundary")))
+                .cookie(session.clone())
+                .body(body)
+        };
+
+        let res = upload(&[]).dispatch().await;
+        assert_eq!(res.status(), Status::UnprocessableEntity);
+        assert_eq!(res.into_json::<Value>().await.unwrap()["missing_fx_rates"], json!(["JPY", "USD"]));
+
+        let res = upload(&[("fx_rates", r#"{"USD":1400,"JPY":0}"#)]).dispatch().await;
+        assert_eq!(res.status(), Status::BadRequest);
+        assert!(res.into_string().await.unwrap().contains("JPY 환율"));
+
+        let rates = ("fx_rates", r#"{"USD":1400,"JPY":9}"#);
+        let res = upload(&[rates, ("allow_new_account", "false")]).dispatch().await;
+        assert_eq!(res.status(), Status::BadRequest);
+        assert!(res.into_string().await.unwrap().contains("등록되지 않은 계좌"));
+        assert_eq!(crate::model::load_fx_rates(&db).await.unwrap().len(), 1);
+
+        let res = upload(&[rates, ("dry_run", "true")]).dispatch().await;
+        assert_eq!(res.status(), Status::Ok);
+        assert_eq!(res.into_json::<Value>().await.unwrap()["accounts"][0]["inserted"], 2);
+        assert_eq!(crate::model::load_fx_rates(&db).await.unwrap().len(), 1);
+        assert!(crate::model::load_accounts(&db).await.unwrap().is_empty());
+        assert!(crate::model::load_stocks(&db).await.unwrap().is_empty());
+        assert!(crate::model::load_holdings(&db).await.unwrap().is_empty());
+
+        let res = upload(&[rates]).dispatch().await;
+        assert_eq!(res.status(), Status::Ok);
+        assert_eq!(res.into_json::<Value>().await.unwrap()["accounts"][0]["inserted"], 2);
+
+        let res = upload(&[("fx_rates", r#"{"USD":1500}"#)]).dispatch().await;
+        assert_eq!(res.status(), Status::Ok);
+        assert_eq!(res.into_json::<Value>().await.unwrap()["accounts"][0]["updated"], 2);
+        let rates: BTreeMap<_, _> = crate::model::load_fx_rates(&db).await.unwrap()
+            .into_iter().map(|rate| (rate.currency, rate.rate)).collect();
+        assert_eq!(rates["USD"], 1400.0);
+        assert_eq!(rates["JPY"], 9.0);
+        assert_eq!(crate::model::load_holdings(&db).await.unwrap().len(), 2);
     }
 
     #[tokio::test]

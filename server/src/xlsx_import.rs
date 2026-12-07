@@ -8,11 +8,12 @@
 //! - 신한투자증권 (해외주식 종목코드, 환율, 매입단가, 현재가)
 //! - 일반/공통 형식 (열 이름 자동 매핑)
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::fmt;
 use std::io::{Cursor, Read, Seek};
 use std::path::Path;
 
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use calamine::{Data, Reader, Xlsx, open_workbook_auto};
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, ConnectionTrait, DatabaseConnection, EntityTrait, NotSet,
@@ -22,7 +23,7 @@ use serde::Serialize;
 
 use crate::entity::{account, fx_rate, holding, settings, stock};
 use crate::model::{AccountType, EQUITY, Sector, Stock};
-use crate::ops::{check_date, now};
+use crate::ops::{check_date, normalize_currency, now};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub enum BrokerFormat {
@@ -109,6 +110,8 @@ pub struct ImportOptions<'a> {
     pub allow_new_account: bool,
     /// 평가 기준일 (YYYY-MM-DD). None이면 오늘(로컬) 날짜로 갱신한다
     pub valuation_date: Option<&'a str>,
+    /// 가져올 보유분에 필요하고 아직 등록되지 않은 통화의 1단위당 원화 환율
+    pub fx_rates: Option<&'a BTreeMap<String, f64>>,
 }
 
 impl Default for ImportOptions<'_> {
@@ -119,6 +122,7 @@ impl Default for ImportOptions<'_> {
             dry_run: false,
             allow_new_account: true,
             valuation_date: None,
+            fx_rates: None,
         }
     }
 }
@@ -1241,6 +1245,69 @@ pub fn parse_xlsx_reader<R: Reader<RS>, RS: Read + Seek>(
 
 // ───────────────────────── DB 저장 및 덮어쓰기 ─────────────────────────
 
+#[derive(Debug)]
+pub struct MissingFxRates {
+    pub currencies: Vec<String>,
+}
+
+impl fmt::Display for MissingFxRates {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "등록되지 않은 환율: {}. 가져오기 화면 또는 시세·환율 API(/api/market-data)에서 1단위당 원화 환율을 등록하세요.",
+            self.currencies.join(", ")
+        )
+    }
+}
+
+impl std::error::Error for MissingFxRates {}
+
+async fn register_missing_fx_rates<C: ConnectionTrait>(
+    db: &C,
+    accounts: &[ParsedAccountData],
+    supplied_rates: Option<&BTreeMap<String, f64>>,
+) -> Result<()> {
+    let registered: HashSet<_> = crate::model::load_fx_rates(db)
+        .await?
+        .into_iter()
+        .map(|rate| rate.currency)
+        .collect();
+    let mut missing = BTreeSet::new();
+    for holding in accounts.iter().flat_map(|account| &account.holdings) {
+        if !registered.contains(&holding.currency) {
+            normalize_currency(&holding.currency)
+                .with_context(|| format!("'{}' 종목의 통화 코드가 올바르지 않습니다", holding.name))?;
+            missing.insert(holding.currency.as_str());
+        }
+    }
+
+    let mut required = Vec::new();
+    let mut new_rates = Vec::new();
+    for currency in missing {
+        match supplied_rates.and_then(|rates| rates.get(currency)) {
+            Some(&rate) => {
+                ensure!(rate.is_finite() && rate > 0.0, "{currency} 환율은 0보다 커야 합니다");
+                ensure!(currency != "KRW" || rate == 1.0, "KRW 환율은 1이어야 합니다");
+                new_rates.push((currency, rate));
+            }
+            None => required.push(currency.to_owned()),
+        }
+    }
+    if !required.is_empty() {
+        return Err(MissingFxRates { currencies: required }.into());
+    }
+    for (currency, rate) in new_rates {
+        fx_rate::ActiveModel {
+            currency: Set(currency.to_owned()),
+            rate: Set(rate),
+            updated_at: Set(now()),
+        }
+        .insert(db)
+        .await?;
+    }
+    Ok(())
+}
+
 /// 파싱된 계좌/종목 데이터를 DB에 반영한다.
 /// 같은 계좌번호의 기존 보유 잔고는 덮어쓰고, xlsx에 없는 보유 행은 삭제한다(stocks 마스터 행은 유지).
 pub async fn apply_import<C: ConnectionTrait>(
@@ -1255,11 +1322,18 @@ pub async fn apply_import<C: ConnectionTrait>(
     let mut known_stocks = crate::model::load_stocks(db).await?;
     let db_sectors = crate::model::load_sectors(db).await?;
     let mut known_accounts = crate::model::load_accounts(db).await?;
+    let mut asset_classes: HashSet<_> = crate::model::load_asset_classes(db)
+        .await?
+        .into_iter()
+        .map(|class| class.code)
+        .collect();
 
     let val_date = match opts.valuation_date {
         Some(d) if !d.trim().is_empty() => check_date("valuation_date", d)?,
         _ => chrono::Local::now().format("%Y-%m-%d").to_string(),
     };
+
+    register_missing_fx_rates(db, &accounts_data, opts.fx_rates).await?;
 
     for account_data in &mut accounts_data {
         // 1. 계좌 찾기 또는 생성
@@ -1335,8 +1409,14 @@ pub async fn apply_import<C: ConnectionTrait>(
                 Some(sid) => sid,
                 None => {
                     let ac = h.asset_class.clone().unwrap_or_else(|| EQUITY.into());
-                    if ac == "gold" {
+                    if !asset_classes.contains(&ac) {
+                        ensure!(
+                            ac == "gold",
+                            "'{}' 종목의 자산군 '{ac}'이(가) 등록되어 있지 않습니다. 자산 배분 설정에서 자산군을 등록하세요.",
+                            h.name
+                        );
                         db.execute_unprepared("INSERT OR IGNORE INTO asset_classes(code,name,sort_order) VALUES('gold','금',4)").await?;
+                        asset_classes.insert(ac.clone());
                     }
                     let sector_id = if ac == EQUITY {
                         h.sector_name.as_deref().and_then(|sec_name| {
@@ -1486,26 +1566,9 @@ pub async fn import_file(
         bail!("파일을 찾을 수 없습니다: {}", path.display());
     }
 
-    let usd_fx = fx_rate::Entity::find_by_id("USD".to_string())
-        .one(db)
-        .await?
-        .map(|r| r.rate)
-        .unwrap_or(1363.66);
-
     let reader =
         open_workbook_auto(path).with_context(|| format!("엑셀 파일 열기 실패: {}", path.display()))?;
-
-    let (format, accounts_data) = parse_xlsx_reader(reader, opts.account_number, opts.company, usd_fx)?;
-
-    let txn = db.begin().await?;
-    let result = apply_import(&txn, format, accounts_data, opts).await?;
-    if opts.dry_run {
-        txn.rollback().await?;
-    } else {
-        txn.commit().await?;
-    }
-
-    Ok(result)
+    import_workbook(db, reader, opts).await
 }
 
 /// 메모리 바이트 버퍼에서 임포트 실행 (웹 업로드용)
@@ -1514,18 +1577,26 @@ pub async fn import_bytes(
     bytes: Vec<u8>,
     opts: &ImportOptions<'_>,
 ) -> Result<ImportResult> {
+    let reader = Xlsx::new(Cursor::new(bytes)).context("엑셀 파일 파싱 실패")?;
+    import_workbook(db, reader, opts).await
+}
+
+async fn import_workbook<R: Reader<RS>, RS: Read + Seek>(
+    db: &DatabaseConnection,
+    reader: R,
+    opts: &ImportOptions<'_>,
+) -> Result<ImportResult> {
+    let txn = db.begin().await?;
     let usd_fx = fx_rate::Entity::find_by_id("USD".to_string())
-        .one(db)
+        .one(&txn)
         .await?
         .map(|r| r.rate)
+        .or_else(|| opts.fx_rates.and_then(|rates| rates.get("USD")).copied())
+        // 누락된 환율을 확인할 때만 파싱에 사용하며, 이 값은 DB에 등록하지 않는다.
         .unwrap_or(1363.66);
-
-    let cursor = Cursor::new(bytes);
-    let reader = Xlsx::new(cursor).context("엑셀 파일 파싱 실패")?;
 
     let (format, accounts_data) = parse_xlsx_reader(reader, opts.account_number, opts.company, usd_fx)?;
 
-    let txn = db.begin().await?;
     let result = apply_import(&txn, format, accounts_data, opts).await?;
     if opts.dry_run {
         txn.rollback().await?;

@@ -304,6 +304,7 @@ async fn import_holdings_xlsx(db: &DatabaseConnection, args: Value) -> Result<Va
         // MCP에서는 새 계좌 자동 생성을 허용하지 않는다 (계좌 등록은 REST API /api/accounts 전용)
         allow_new_account: false,
         valuation_date: a.valuation_date.as_deref(),
+        fx_rates: None,
     };
     let res = crate::xlsx_import::import_file(db, std::path::Path::new(&a.file_path), &opts).await?;
     Ok(json!(res))

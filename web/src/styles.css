@@ -738,6 +738,21 @@ button.sort:hover {
   min-width: 240px;
 }
 
+.import-fx-rates {
+  align-items: flex-end;
+}
+
+.import-fx-rates label {
+  display: grid;
+  gap: 4px;
+  font-size: 13px;
+}
+
+.import-fx-rates input {
+  min-width: 0;
+  width: 150px;
+}
+
 .name-cell {
   min-width: 200px;
   max-width: 320px;
