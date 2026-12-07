@@ -28,7 +28,6 @@ const INSTRUCTIONS: &str = "가족 투자 포트폴리오의 현황을 조회하
   · delete_stocks는 연결된 보유 주식이 0일 때만 성공합니다(보유 중인 종목은 삭제 불가).\n\
   · holdings는 계좌별 실제 보유 원장(수량·가격·평가액·매입가·손익)이며 list_holdings로 조회합니다.\n\
 - 역할 경계(사실 데이터 보호): 계좌 등록/삭제, 시세·환율·평가 기준일 직접 갱신, 보유 잔고 직접 수정/삭제는 MCP에서 불가능하며 REST API(/api/accounts, /api/market-data, /api/holdings)로 처리해야 합니다.\n\
-- 증권사 엑셀(.xlsx) 자동 동기화: 이미 등록된 계좌의 잔고는 import_holdings_xlsx로 반영할 수 있습니다(먼저 dry_run: true로 미리보기 권장, 새 계좌 자동 생성은 불가).\n\
 - 주식 종목은 주 섹터 하나에만 속하고, 다른 사업 노출은 exposures 태그로만 기록합니다(중복 합산 금지).\n\
 - 전략 원칙과 점검 규칙은 get_strategy 결과의 settings.notes에 있으니 조언 전에 확인하세요.\n\
 - 후보 근거는 query_kb, ETF 비교는 list_etf_benchmarks → compare_sector_etf를 사용하세요. 조회 기준일과 출처를 표시하세요.\n\
@@ -40,8 +39,16 @@ fn error_response(id: Value, code: i64, message: &str) -> Value {
     json!({ "jsonrpc": "2.0", "id": id, "error": { "code": code, "message": message } })
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Transport {
+    Http,
+    Stdio,
+}
+
+const LOCAL_XLSX_TOOL: &str = "import_holdings_xlsx";
+
 /// 원문 메시지 하나(또는 배치)를 처리한다. 응답할 것이 없으면(알림 등) None.
-pub async fn handle_raw(db: &DatabaseConnection, kb: Option<&Kb>, raw: &str) -> Option<String> {
+pub async fn handle_raw(db: &DatabaseConnection, kb: Option<&Kb>, raw: &str, transport: Transport) -> Option<String> {
     let parsed: Value = match serde_json::from_str(raw) {
         Ok(v) => v,
         Err(e) => return Some(error_response(Value::Null, -32700, &format!("Parse error: {e}")).to_string()),
@@ -51,18 +58,18 @@ pub async fn handle_raw(db: &DatabaseConnection, kb: Option<&Kb>, raw: &str) -> 
         Value::Array(items) => {
             let mut responses = Vec::new();
             for item in items {
-                if let Some(r) = handle_message(db, kb, item).await {
+                if let Some(r) = handle_message(db, kb, item, transport).await {
                     responses.push(r);
                 }
             }
             (!responses.is_empty()).then_some(Value::Array(responses))
         }
-        single => handle_message(db, kb, single).await,
+        single => handle_message(db, kb, single, transport).await,
     };
     out.map(|v| v.to_string())
 }
 
-async fn handle_message(db: &DatabaseConnection, kb: Option<&Kb>, msg: Value) -> Option<Value> {
+async fn handle_message(db: &DatabaseConnection, kb: Option<&Kb>, msg: Value, transport: Transport) -> Option<Value> {
     let Value::Object(obj) = msg else {
         return Some(error_response(Value::Null, -32600, "Invalid Request"));
     };
@@ -79,10 +86,10 @@ async fn handle_message(db: &DatabaseConnection, kb: Option<&Kb>, msg: Value) ->
     let params = obj.get("params").cloned().unwrap_or(Value::Null);
 
     let result = match method {
-        "initialize" => Ok(initialize(&params)),
+        "initialize" => Ok(initialize(&params, transport)),
         "ping" => Ok(json!({})),
-        "tools/list" => Ok(json!({ "tools": tool_definitions() })),
-        "tools/call" => tools_call(db, kb, &params).await,
+        "tools/list" => Ok(json!({ "tools": tool_definitions(transport) })),
+        "tools/call" => tools_call(db, kb, &params, transport).await,
         // 광고하지 않은 기능이지만 일부 클라이언트가 호출하므로 빈 목록으로 응답한다.
         "resources/list" => Ok(json!({ "resources": [] })),
         "resources/templates/list" => Ok(json!({ "resourceTemplates": [] })),
@@ -95,7 +102,7 @@ async fn handle_message(db: &DatabaseConnection, kb: Option<&Kb>, msg: Value) ->
     })
 }
 
-fn initialize(params: &Value) -> Value {
+fn initialize(params: &Value, transport: Transport) -> Value {
     let requested = params.get("protocolVersion").and_then(Value::as_str);
     let version = requested
         .filter(|v| SUPPORTED_PROTOCOL_VERSIONS.contains(v))
@@ -108,11 +115,15 @@ fn initialize(params: &Value) -> Value {
             "title": "가족 포트폴리오",
             "version": env!("CARGO_PKG_VERSION"),
         },
-        "instructions": INSTRUCTIONS,
+        "instructions": if transport == Transport::Stdio {
+            format!("{INSTRUCTIONS}\n- 등록된 계좌의 잔고는 import_holdings_xlsx로 동기화할 수 있습니다. 먼저 dry_run: true로 확인하세요.")
+        } else {
+            INSTRUCTIONS.to_owned()
+        },
     })
 }
 
-async fn tools_call(db: &DatabaseConnection, kb: Option<&Kb>, params: &Value) -> Result<Value, (i64, String)> {
+async fn tools_call(db: &DatabaseConnection, kb: Option<&Kb>, params: &Value, transport: Transport) -> Result<Value, (i64, String)> {
     let name = params
         .get("name")
         .and_then(Value::as_str)
@@ -121,7 +132,7 @@ async fn tools_call(db: &DatabaseConnection, kb: Option<&Kb>, params: &Value) ->
         None | Some(Value::Null) => json!({}),
         Some(v) => v.clone(),
     };
-    match run_tool(db, kb, name, args).await {
+    match run_tool(db, kb, name, args, transport).await {
         None => Err((-32602, format!("Unknown tool: {name}"))),
         Some(Ok(value)) => Ok(json!({
             "content": [{ "type": "text", "text": value.to_string() }],
@@ -196,7 +207,7 @@ struct McpSettingsArgs {
 }
 
 /// None이면 알 수 없는 도구
-async fn run_tool(db: &DatabaseConnection, kb: Option<&Kb>, name: &str, args: Value) -> Option<Result<Value>> {
+async fn run_tool(db: &DatabaseConnection, kb: Option<&Kb>, name: &str, args: Value, transport: Transport) -> Option<Result<Value>> {
     Some(match name {
         "query_kb" => {
             async {
@@ -218,7 +229,7 @@ async fn run_tool(db: &DatabaseConnection, kb: Option<&Kb>, name: &str, args: Va
         "list_accounts" => list_accounts(db).await,
         "upsert_stocks" => upsert_stocks(db, args).await,
         "delete_stocks" => delete_stocks(db, args).await,
-        "import_holdings_xlsx" => import_holdings_xlsx(db, args).await,
+        LOCAL_XLSX_TOOL if transport == Transport::Stdio => import_holdings_xlsx(db, args).await,
         "upsert_asset_classes" => upsert_asset_classes(db, args).await,
         "upsert_sectors" => upsert_sectors(db, args).await,
         "upsert_sector_groups" => upsert_sector_groups(db, args).await,
@@ -323,7 +334,7 @@ async fn delete_strategy_items(db: &DatabaseConnection, args: Value) -> Result<V
 
 async fn update_settings(db: &DatabaseConnection, args: Value) -> Result<Value> {
     if args.get("valuation_date").is_some() {
-        bail!("valuation_date는 사실 데이터이므로 update_settings로 수정할 수 없습니다. 시세·환율 API(/api/market-data) 또는 엑셀 임포트(import_holdings_xlsx)를 사용하세요");
+        bail!("valuation_date는 사실 데이터이므로 update_settings로 수정할 수 없습니다. 시세·환율 API(/api/market-data) 또는 엑셀 임포트를 사용하세요");
     }
     let a: McpSettingsArgs = parse(args)?;
     let input = ops::SettingsInput {
@@ -349,7 +360,7 @@ fn write(destructive: bool, idempotent: bool) -> Value {
     json!({ "readOnlyHint": false, "destructiveHint": destructive, "idempotentHint": idempotent, "openWorldHint": false })
 }
 
-fn tool_definitions() -> Value {
+fn tool_definitions(transport: Transport) -> Vec<Value> {
     let nullable_number = |desc: &str| json!({ "type": ["number", "null"], "description": desc });
     let nullable_string = |desc: &str| json!({ "type": ["string", "null"], "description": desc });
     let string_array = |desc: &str| json!({ "type": "array", "items": { "type": "string" }, "description": desc });
@@ -366,7 +377,7 @@ fn tool_definitions() -> Value {
     let mut apply_properties = plan_properties.clone();
     apply_properties["preview_id"] = json!({"type":"string","description":"사용자가 검토한 변경안의 preview_id"});
     let external_read = json!({"readOnlyHint":true,"openWorldHint":true});
-    Value::Array(vec![
+    let mut tools = vec![
         json!({"name":"query_kb","title":"KB증권 투자정보 조회",
             "description":"서버에 등록한 키로 KB증권을 조회한다. candidates는 국내 거래대금 상위 30개, company는 국내 기업개요, quote는 국내·해외 현재가, fx는 환율, domestic_balance 및 overseas_balance는 인증된 계좌 잔고 한 페이지. quote/company는 symbol 필수, 해외 현재가는 exchange도 지정한다. 연속 잔고는 응답의 다음키를 next_key로 전달한다. 원장에는 쓰지 않는다.",
             "inputSchema":{"type":"object","additionalProperties":false,"required":["kind"],"properties":{
@@ -444,7 +455,7 @@ fn tool_definitions() -> Value {
         json!({
             "name": "list_accounts",
             "title": "증권 계좌 목록",
-            "description": "등록된 증권 계좌(증권회사, 계좌번호, 계좌 종류)와 계좌별 보유 행 수·평가액(KRW)·가족 전체 비중을 평가액 내림차순으로 조회한다. 계좌가 지정되지 않은 금액은 unassigned_account_value. import_holdings_xlsx에서 계좌번호를 지정할 때 여기의 account_number를 참고한다.",
+            "description": "등록된 증권 계좌(증권회사, 계좌번호, 계좌 종류)와 계좌별 보유 행 수·평가액(KRW)·포트폴리오 전체 비중을 평가액 내림차순으로 조회한다. 계좌가 지정되지 않은 금액은 unassigned_account_value.",
             "inputSchema": { "type": "object", "properties": {} },
             "annotations": read_only(),
         }),
@@ -491,7 +502,7 @@ fn tool_definitions() -> Value {
             "annotations": write(true, true),
         }),
         json!({
-            "name": "import_holdings_xlsx",
+            "name": LOCAL_XLSX_TOOL,
             "title": "증권사 엑셀(XLSX) 잔고 동기화",
             "description": "증권사에서 내려받은 보유주식 엑셀(.xlsx) 파일(KB증권, 메리츠증권, 미래에셋증권, 삼성증권, 신한투자증권 및 일반 서식)을 파싱하여 이미 등록된 계좌의 보유 잔고를 동기화한다. 파일에 없는 기존 보유 행은 삭제되지만 소속 종목(stocks)의 분류·목표·메모는 유지된다. 새 계좌 자동 생성은 허용되지 않으므로 먼저 list_accounts로 등록된 계좌를 확인해야 한다(미래에셋·신한처럼 파일에 계좌번호가 없으면 account_number 필수). 실제 반영 전에 dry_run: true로 변경 내역을 미리 확인하는 것을 권장한다.",
             "inputSchema": {
@@ -623,7 +634,11 @@ fn tool_definitions() -> Value {
             },
             "annotations": write(false, true),
         }),
-    ])
+    ];
+    if transport == Transport::Http {
+        tools.retain(|tool| tool["name"] != LOCAL_XLSX_TOOL);
+    }
+    tools
 }
 
 // ───────────────────────── stdio 전송 ─────────────────────────
@@ -638,7 +653,7 @@ pub async fn run_stdio(db: &DatabaseConnection, kb: &Kb) -> Result<()> {
         if line.trim().is_empty() {
             continue;
         }
-        if let Some(response) = handle_raw(db, Some(kb), &line).await {
+        if let Some(response) = handle_raw(db, Some(kb), &line, Transport::Stdio).await {
             stdout.write_all(response.as_bytes()).await?;
             stdout.write_all(b"\n").await?;
             stdout.flush().await?;
@@ -653,7 +668,7 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     async fn rpc(db: &DatabaseConnection, req: Value) -> Value {
-        let raw = handle_raw(db, None, &req.to_string()).await.expect("응답 필요");
+        let raw = handle_raw(db, None, &req.to_string(), Transport::Stdio).await.expect("응답 필요");
         serde_json::from_str(&raw).unwrap()
     }
 

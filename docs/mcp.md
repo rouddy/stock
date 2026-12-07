@@ -17,7 +17,7 @@
 
 - **도구(tools)만 제공합니다.** resources, prompts, sampling 같은 다른 MCP 기능은 없습니다.
 - **실제 매매·주문 기능은 없습니다.** 포트폴리오 현황 조회와 종목(모니터링·분류·목표)·자산배분 전략 관리, 증권사 엑셀 잔고 동기화를 제공합니다.
-- 읽기 도구 10개와 쓰기 도구 9개가 있습니다. 쓰기 도구는 호출 하나가 하나의 DB 트랜잭션이라, 중간에 실패하면 그 호출의 변경이 모두 취소됩니다.
+- 읽기 도구 10개와 쓰기 도구 9개가 있습니다. HTTP에서는 로컬 엑셀 파일 임포트를 제외한 8개 쓰기 도구를 제공합니다. 쓰기 도구는 호출 하나가 하나의 DB 트랜잭션이라, 중간에 실패하면 그 호출의 변경이 모두 취소됩니다.
 - **사실(원장) 데이터와 전략 데이터의 분리**: 계좌 등록·삭제, 시세·환율·평가 기준일 직접 갱신, 보유 잔고 수량/평가액 직접 수정·삭제는 MCP에서 제공하지 않으며 REST API(`/api/accounts`, `/api/market-data`, `/api/holdings`)로 처리합니다.
 - 세션을 쓰지 않습니다(stateless). 요청마다 독립적으로 처리합니다.
 
@@ -34,7 +34,7 @@
 ### 2.1 Claude Code
 
 ```bash
-# HTTP — 서버에 설정한 MCP 토큰을 전달
+# HTTP — 설정 → MCP 토큰에서 발급한 계정 토큰을 전달
 claude mcp add --transport http portfolio http://127.0.0.1:8000/mcp \
   --header "Authorization: Bearer <token>"
 
@@ -111,13 +111,12 @@ curl -s -H "Authorization: Bearer <token>" -X POST http://127.0.0.1:8000/mcp \
 
 | 설정 ([server/Rocket.toml](../server/Rocket.toml)) | 환경 변수 | 동작 |
 |---|---|---|
-| `mcp_token = "..."` | `ROCKET_MCP_TOKEN` | `Authorization: Bearer <token>`이 없거나 다르면 `401` |
 | `mcp_allowed_origins = ["https://..."]` | `ROCKET_MCP_ALLOWED_ORIGINS='["https://..."]'` | localhost 외에 허용할 브라우저 Origin (정확히 일치) |
 
 - **Origin 검사**(DNS rebinding 방지): `Origin` 헤더가 있는 요청은 호스트가 `localhost`, `127.0.0.1`, `[::1]`(포트 무관)이거나
   `mcp_allowed_origins`에 있을 때만 받고, 아니면 `403`을 응답합니다. CLI 클라이언트처럼 `Origin`을 보내지 않으면 검사하지 않습니다.
-- HTTP MCP는 서버에 설정한 토큰으로 기본 DB 원장에 접근합니다. 토큰 미설정 시 401을 반환합니다. 웹 API는 Google 로그인 세션으로 계정별 접근 범위를 결정합니다.
-- 토큰 비교는 상수 시간 비교를 씁니다. 토큰은 TLS 없이 평문으로 전달되므로, 외부망에서는 HTTPS 리버스 프록시 뒤에 두세요.
+- Google 로그인 후 **설정 → MCP 토큰**에서 발급하고 `Authorization: Bearer <token>`으로 전달합니다. 토큰은 발급 시 한 번 표시되고, 서버에는 해시만 저장합니다. 계정마다 활성 토큰은 하나이며 재발급이나 폐기 후 기존 토큰으로 요청하면 `401`을 반환합니다.
+- HTTP MCP는 토큰 소유자의 원장과 KB 연결을 사용합니다. 가족 통합 화면에서 다른 구성원의 원장을 볼 수 있는 계정도 HTTP MCP에서는 자기 원장만 사용합니다. 기존 공용 토큰을 쓰던 클라이언트는 계정별 토큰으로 교체합니다. 외부망에서 연결할 때는 HTTPS를 사용하세요.
 
 ### 3.3 stdio
 
@@ -203,7 +202,7 @@ curl -s -H "Authorization: Bearer <token>" -X POST http://127.0.0.1:8000/mcp \
 | [`list_accounts`](#list_accounts) | 읽기 | readOnly | 증권 계좌 목록 + 계좌별 평가액 |
 | [`upsert_stocks`](#upsert_stocks) | 쓰기 | idempotent | 모니터링·목표 종목 추가 및 분류·목표·메모 수정 |
 | [`delete_stocks`](#delete_stocks) | 쓰기 | destructive, idempotent | 모니터링 종목 삭제 (**보유 주식 0일 때만 성공**) |
-| [`import_holdings_xlsx`](#import_holdings_xlsx) | 쓰기 | destructive, idempotent | 증권사 엑셀(`.xlsx`)로 등록 계좌 잔고 자동 동기화 (`dry_run` 지원) |
+| [`import_holdings_xlsx`](#import_holdings_xlsx) | 쓰기 | destructive, idempotent | stdio에서 증권사 엑셀(`.xlsx`)로 등록 계좌 잔고 자동 동기화 (`dry_run` 지원) |
 | [`upsert_asset_classes`](#upsert_asset_classes) | 쓰기 | idempotent | 자산군 목표 |
 | [`upsert_sectors`](#upsert_sectors) | 쓰기 | idempotent | 주 섹터 목표 |
 | [`upsert_sector_groups`](#upsert_sector_groups) | 쓰기 | idempotent | 섹터 합산 점검 그룹 |
@@ -218,7 +217,7 @@ curl -s -H "Authorization: Bearer <token>" -X POST http://127.0.0.1:8000/mcp \
 
 설정 → **KB증권 연결**에서 개인 Open API의 App Key와 App Secret을 입력하고 **연결 확인 및 저장**을 누릅니다. 서버는 토큰 발급에 성공한 키 쌍만 저장합니다. 교체에 실패하면 기존 연결로 계속 조회할 수 있습니다. 저장 후 **연결 테스트**는 환율 조회를 실행합니다. **연결 해제**는 이 포트폴리오에서 자격증명을 제거합니다. 증권사 측 키 폐기는 KB 포털에서 진행합니다. [KB 개발 가이드](https://openapi.kbsec.com/guide_b2c)
 
-HTTP MCP에서 설치 시 설정한 `mcp_token`으로 인증해야 KB 기능을 쓸 수 있습니다. 원격 브라우저는 HTTPS 및 허용 Origin을 설정하세요. 서버에서 국내 IP로 KB 운영 서버에 접속할 수 있어야 합니다. stdio는 웹과 같은 DB 경로와 같은 보호 키 파일을 사용합니다. [KB 접속 정책](https://openapi.kbsec.com/intro)
+HTTP MCP에서는 토큰을 발급한 계정의 KB 연결을 사용합니다. 원격 브라우저는 HTTPS 및 허용 Origin을 설정하세요. 서버에서 국내 IP로 KB 운영 서버에 접속할 수 있어야 합니다. stdio는 웹과 같은 DB 경로와 같은 보호 키 파일을 사용합니다. [KB 접속 정책](https://openapi.kbsec.com/intro)
 
 | `kind` | 추가 인자 | KB 조회 |
 |---|---|---|
@@ -606,6 +605,8 @@ Level 2 주 섹터의 목표(주식 위험자산 내부 %)·점검 상한·설�
 
 ### import_holdings_xlsx
 
+stdio에서 사용할 수 있습니다. 웹에서는 보유 종목 화면의 엑셀 업로드를 사용합니다.
+
 증권사에서 내려받은 보유주식 내역 엑셀 파일(`.xlsx`) 경로를 읽어 **이미 등록된 계좌**의 보유 잔고를 동기화합니다.
 서식을 자동 감지(KB증권, 메리츠증권, 미래에셋증권, 삼성증권, 신한투자증권 및 일반 서식)하며, **동일 계좌번호 내의 기존 보유 행은 모두 덮어쓰고 파일에 없는 보유 행은 삭제**합니다.
 
@@ -636,7 +637,7 @@ Level 2 주 섹터의 목표(주식 위험자산 내부 %)·점검 상한·설�
 | "TSMC를 AI Infrastructure에 목표 비중 4%로 관심 종목에 추가해줘" | `upsert_stocks` (새 미보유 모니터링 종목) |
 | "관심 종목 중 아직 안 산 것들 부족액 보여줘" | `list_stocks` (`held: false`) |
 | "전량 매도해서 보유가 0인 종목 정리해줘" | `list_stocks` (`held: false`) → `delete_stocks` |
-| "방금 내려받은 KB증권 엑셀 반영해줘" | `list_accounts` → `import_holdings_xlsx` (`dry_run: true`) → `import_holdings_xlsx` (`dry_run: false`) |
+| "방금 내려받은 KB증권 엑셀 반영해줘" (stdio) | `list_accounts` → `import_holdings_xlsx` (`dry_run: true`) → `import_holdings_xlsx` (`dry_run: false`) |
 | "연금저축 계좌에 뭐 있어?" | `list_holdings` (`account_type: "연금저축"`) |
 | "자동차·모빌리티 섹터를 3%로 만들고 Etc를 1%로 줄여줘" | `upsert_sectors` → (현대차 이동 시) `upsert_stocks` + `sector_change_reason` |
 | "지금 신규 자금은 어느 섹터/종목부터 검토해야 해?" | `get_strategy`(원칙 확인) + `get_portfolio_summary`(gap_value, alerts) + `list_stocks` (`has_target: true`) |

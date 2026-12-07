@@ -120,9 +120,6 @@ async fn run(cli: Cli) -> Result<()> {
             if holding_count(&db).await? == 0 {
                 eprintln!("[db] 종목이 없습니다. `stock-portfolio seed` 로 예제 데이터를 넣을 수 있습니다.");
             }
-            if config.mcp_token.as_deref().is_none_or(str::is_empty) {
-                eprintln!("[mcp] mcp_token 미설정 — HTTP MCP 연결이 비활성화되었습니다");
-            }
             web::build(figment, config, db)
                 .launch()
                 .await

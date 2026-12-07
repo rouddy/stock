@@ -24,6 +24,7 @@ MCP(Model Context Protocol)로 조회/재설정하며, React 대시보드로 현
 |---|---|
 | [server/README.md](server/README.md) | 서버 빌드·실행, CLI, 설정, 코드 구조, **REST API**, **DB 스키마(ERD)**, 마이그레이션, 백업·운영 |
 | [web/README.md](web/README.md) | 대시보드 개발·빌드, 데이터 흐름, 화면·차트 구성, 색·숫자 표기 규칙 |
+| [k8s/README.md](k8s/README.md) | `https://stock.ster.pe.kr` 배포, Docker 이미지, Kubernetes와 데이터 백업 |
 | [docs/mcp.md](docs/mcp.md) | MCP 연결 방법(Claude Code·Desktop·Inspector), 전송·인증, 도구 19개 레퍼런스, 작업 흐름 |
 | [docs/graphql.md](docs/graphql.md) | GraphQL 요청 방법, Query·타입 레퍼런스, 예시 쿼리, 전체 스키마 |
 | [example/portfolio_allocation_strategy.md](example/portfolio_allocation_strategy.md) | 자산배분 전략 문서 (seed 데이터와 규칙의 출처) |
@@ -44,7 +45,7 @@ cargo run                    # = cargo run -- serve
 서버 명령은 **`server/` 디렉터리에서 실행**합니다(설정의 상대 경로가 실행 위치 기준).
 웹 개발 중에는 `cd web && npm run dev`(5173)로 띄우면 `/api`가 8000번 서버로 프록시됩니다.
 
-CLI 명령·옵션, 설정 키(포트, DB 경로, MCP 토큰 등), 배포 방법은 **[server/README.md](server/README.md)** 를 보세요.
+CLI 명령·옵션, 설정 키(포트, DB 경로 등), 배포 방법은 **[server/README.md](server/README.md)** 를 보세요.
 
 ## Google 로그인과 가족 포트폴리오
 
@@ -54,7 +55,7 @@ Google Cloud에서 OAuth 클라이언트 유형으로 **웹 애플리케이션**
 - **가족 관리**에서 상대방의 Google 이메일을 입력합니다. 상대방이 같은 이메일로 로그인하면 화면에 초대가 표시됩니다. 초대는 7일간 유효하며 수락 시 계좌와 잔고를 공유합니다.
 - 부모는 **통합 포트폴리오**에서 가족 전체의 보유분을 보고 분류와 목표를 편집합니다. 자녀는 **개인 포트폴리오**에서 자신의 잔고와 전략을 관리하고 **통합 포트폴리오**에서 부모의 전략을 조회합니다. 엑셀 가져오기는 로그인한 사용자의 계좌에 적용됩니다.
 - 통합 평가액은 각 사용자 원장의 환율로 계산합니다. 같은 티커(티커가 없는 종목은 같은 이름)의 보유분을 합산합니다. 자녀에게만 있는 종목은 일치하는 부모 분류를 사용하고, 대응 자산군이 없으면 **통합 미분류**로 표시합니다. 부모가 저장한 통합 분류와 목표는 자녀의 개인 전략과 독립적으로 유지됩니다.
-- 기존 `data/portfolio.db`를 이어받으려면 그 소유자의 첫 로그인 **전에** `ROCKET_LEGACY_OWNER_EMAIL`을 지정하세요. 기존 설정과 잔고를 보존하며, 다른 Google 계정은 빈 원장으로 시작합니다. CLI와 서버 토큰을 쓰는 HTTP MCP는 기존 원장에 연결됩니다. 개인 원장 경로와 백업 방법은 [서버 문서](server/README.md#91-백업)에 있습니다.
+- 기존 `data/portfolio.db`를 이어받으려면 그 소유자의 첫 로그인 **전에** `ROCKET_LEGACY_OWNER_EMAIL`을 지정하세요. 기존 설정과 잔고를 보존하며, 다른 Google 계정은 빈 원장으로 시작합니다. CLI는 지정한 DB를 열고, HTTP MCP는 설정에서 토큰을 발급한 계정의 원장에 연결됩니다. 개인 원장 경로와 백업 방법은 [서버 문서](server/README.md#91-백업)에 있습니다.
 
 ## MCP
 
@@ -72,7 +73,7 @@ claude mcp add --transport http portfolio http://127.0.0.1:8000/mcp --header "Au
 | `query_kb`, `list_etf_benchmarks`, `compare_sector_etf` | 설정 → KB증권 연결에서 등록한 키로 국내·해외 시세와 잔고 조회, 운용사 보유내역과 섹터 비교 |
 | `preview_sector_allocation`, `apply_sector_allocation` | 섹터 내부 비중을 전체 목표로 환산하고 승인 후 반영 |
 | `upsert_stocks`, `delete_stocks` | 모니터링·목표 종목 추가/분류/목표 수정, 미보유(보유 0) 종목 삭제 |
-| `import_holdings_xlsx` | 증권사 엑셀(`.xlsx`)로 등록 계좌 잔고 자동 동기화 (`dry_run` 지원) |
+| `import_holdings_xlsx` | stdio에서 증권사 엑셀(`.xlsx`)로 등록 계좌 잔고 자동 동기화 (`dry_run` 지원) |
 | `upsert_asset_classes`, `upsert_sectors`, `upsert_sector_groups`, `delete_strategy_items`, `update_settings` | 목표·규칙 변경 (`valuation_date` 제외) |
 
 stdio 연결, Claude Desktop 설정, 인자·응답 형식, 작업 흐름은 **[docs/mcp.md](docs/mcp.md)** 를 보세요.
@@ -148,6 +149,7 @@ example/   자산배분 전략 문서 (seed 데이터의 출처)
 docs/      MCP·GraphQL API 문서
 server/    Rust 서버 — Rocket + SeaORM(SQLite) + async-graphql + MCP
 web/       React + Vite + TypeScript 대시보드 (GraphQL 쿼리 한 번으로 화면 전체를 읽음)
+k8s/       Docker 이미지, Kubernetes 배포 매니페스트, 운영 스크립트
 ```
 
 서버 모듈 구성과 DB 스키마는 [server/README.md](server/README.md#5-코드-구조), 대시보드 구조는 [web/README.md](web/README.md#3-디렉터리-구조)에 있습니다.

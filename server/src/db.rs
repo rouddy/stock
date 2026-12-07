@@ -19,6 +19,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/004_stocks.sql"),          // user_version 4: stocks 마스터 테이블과 holdings 원장 분리
     include_str!("../migrations/005_kb_connection.sql"),
     include_str!("../migrations/006_members.sql"),
+    include_str!("../migrations/007_mcp_tokens.sql"),
 ];
 
 pub async fn connect(path: &Path) -> Result<DatabaseConnection> {
