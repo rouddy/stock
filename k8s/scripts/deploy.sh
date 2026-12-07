@@ -9,7 +9,7 @@ if grep -q 'newTag: "unpublished"' "$k8s_dir/app/kustomization.yaml"; then
 fi
 
 secret_status="$(kubectl -n stock get secret stock-secret --ignore-not-found \
-  -o go-template='{{if and (index .data "ROCKET_GOOGLE_CLIENT_ID") (index .data "ROCKET_GOOGLE_CLIENT_SECRET")}}ready{{end}}')"
+  -o go-template='{{if and (index .data "ROCKET_DATABASE_PATH") (index .data "ROCKET_GOOGLE_CLIENT_ID") (index .data "ROCKET_GOOGLE_CLIENT_SECRET")}}ready{{end}}')"
 if [[ "$secret_status" != ready ]]; then
   echo 'k8s/scripts/configure-secret.sh로 stock-secret을 먼저 설정하세요.' >&2
   exit 1

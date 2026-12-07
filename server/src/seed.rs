@@ -229,10 +229,12 @@ pub async fn seed_example(db: &DatabaseConnection, force: bool) -> Result<()> {
          DELETE FROM sector_groups;
          DELETE FROM sectors;
          DELETE FROM asset_classes WHERE code NOT IN ('equity', 'cash', 'gold', 'bond');
-         DELETE FROM fx_rates WHERE currency <> 'KRW';
-         DELETE FROM sqlite_sequence WHERE name IN ('holdings', 'stocks', 'accounts', 'sectors', 'sector_groups', 'sector_changes');",
+         DELETE FROM fx_rates WHERE currency <> 'KRW';",
     )
     .await?;
+    if db.get_database_backend() == sea_orm::DbBackend::Sqlite {
+        txn.execute_unprepared("DELETE FROM sqlite_sequence WHERE name IN ('holdings','stocks','accounts','sectors','sector_groups','sector_changes')").await?;
+    }
     txn.commit().await?;
 
     ops::update_settings(

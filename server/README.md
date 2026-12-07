@@ -25,7 +25,7 @@
 |---|---|---|
 | 언어 | Rust, edition 2024 | **Rust 1.88 이상** (let-chain 사용). 개발 환경 1.95 |
 | 웹 서버 | Rocket 0.5.2 | 라우팅, 설정(figment), 정적 파일 |
-| ORM | SeaORM 2.0.4 | `sqlx-sqlite` 0.9 백엔드. SQLite 3.54는 번들되어 시스템 SQLite와 무관 |
+| ORM | SeaORM 2.0.4 | `sqlx-sqlite` 및 `sqlx-mysql` 백엔드. SQLite 3.54는 번들되어 시스템 SQLite와 무관 |
 | GraphQL | async-graphql 7.2 + async-graphql-rocket | Query만 사용 |
 | MCP | 직접 구현 | JSON-RPC 2.0, 도구만 제공 ([이유](../docs/mcp.md#8-구현-메모)) |
 | 비동기 | tokio (Rocket 런타임) | stdio 입출력도 tokio 사용 |
@@ -74,14 +74,14 @@ stock-portfolio [명령] [옵션]
 
 | 옵션 | 설명 |
 |---|---|
-| `--db <path>` | SQLite 파일 경로. `database_path` 설정보다 우선 |
+| `--db <path>` | SQLite 파일 경로 또는 MySQL URL. `database_path` 설정보다 우선 |
 | `--force` | `seed`에서 기존 데이터를 덮어씀 |
 | `--account <num>` | `import` 시 파일 내 계좌번호가 없거나 강제 지정할 계좌번호 |
 | `--company <name>` | `import` 시 파일 내 증권사명이 없거나 강제 지정할 증권사명 |
 
 - 성공하면 종료 코드 `0`, 실패하면 `오류: ...`를 stderr에 쓰고 `1`로 끝납니다.
 - 알 수 없는 명령·옵션, 인자 개수 초과도 오류(`1`)입니다.
-- `seed --force`는 설정(`settings`)의 제목·날짜·한도 규칙·전략 메모도 예제 값으로 되돌리고, id 번호(`sqlite_sequence`)도 1부터 다시 시작합니다.
+- `seed --force`는 설정(`settings`)의 제목·날짜·한도 규칙·전략 메모도 예제 값으로 되돌리고, SQLite에서는 id 번호(`sqlite_sequence`)도 1부터 다시 시작합니다.
 
 ## 4. 설정
 
@@ -104,7 +104,8 @@ stock-portfolio [명령] [옵션]
 | `address` | `127.0.0.1` | 바인드 주소. 외부에 열려면 `0.0.0.0` ([9.4](#94-외부-노출과-배포)) |
 | `port` | `8000` | 포트 |
 | `log_level` | debug `normal`, release `critical` | Rocket 로그 수준: `off` · `critical` · `normal` · `debug` |
-| `database_path` | `data/portfolio.db` | SQLite 파일. 디렉터리가 없으면 만듦 |
+| `database_path` | `data/portfolio.db` | SQLite 파일 경로 또는 `mysql://USER:PASSWORD@HOST:3306/stock` |
+| `mysql_key_dir` | `data` | MySQL 사용 시 KB 연결 암호화 키를 보관하는 로컬 디렉터리 |
 | `static_dir` | `../web/dist` | 대시보드 빌드 결과물. `index.html`이 없으면 안내 페이지를 대신 보여 줌 |
 | `xlsx_path_import_token` | 없음 | 서버 로컬 파일 임포트에만 쓰는 운영자 토큰 (`ROCKET_XLSX_PATH_IMPORT_TOKEN`) |
 | `mcp_allowed_origins` | `[]` | localhost 외에 `/mcp` 호출을 허용할 브라우저 Origin (`ROCKET_MCP_ALLOWED_ORIGINS='["https://..."]'`) |
@@ -115,6 +116,8 @@ stock-portfolio [명령] [옵션]
 웹 API는 Google 로그인으로 발급된 `portfolio_session` 쿠키를 확인합니다. CLI에서 호출할 때는 로그인 세션 쿠키를 함께 전달합니다. `X-Portfolio-View`로 `combined` 또는 `personal`을 지정합니다. 생략하면 부모는 통합, 자녀는 개인 범위를 사용합니다. 부모의 개인 범위 조회와 자녀의 통합 범위 쓰기는 403을 반환합니다. 서버 파일 경로를 읽는 HTTP 임포트에는 추가로 `xlsx_path_import_token`을 Bearer 토큰으로 전달해야 합니다.
 
 인증·Origin 검사의 자세한 동작은 [docs/mcp.md 3.2](../docs/mcp.md#32-인증과-origin-검사)를 보세요.
+
+MySQL은 8.0.16 이상을 지원합니다. 기본 DB 준비, 개인 원장별 DB 권한, 백업 범위는 [Kubernetes DB 설정](../k8s/README.md#db-선택-및-기존-배포-업데이트)을 참조하세요. MySQL 스키마는 `migrations/mysql/`에서 관리합니다. 통합 테스트는 빈 테스트 전용 DB의 URL을 `STOCK_TEST_MYSQL_URL`에 지정하고 `cargo test mysql_family_and_tokens -- --ignored`로 실행합니다.
 
 ### 4.3 경로 해석 주의
 
@@ -535,7 +538,7 @@ erDiagram
 
 ## 7. 연결과 트랜잭션
 
-[src/db.rs](src/db.rs)의 연결 설정:
+MySQL은 원장별 연결 풀을 사용합니다. SQLite 연결은 [src/db.rs](src/db.rs)에서 다음과 같이 설정합니다.
 
 | 설정 | 값 | 이유 |
 |---|---|---|
@@ -553,7 +556,9 @@ erDiagram
 
 ## 8. 스키마 변경 (마이그레이션)
 
-시작할 때 `PRAGMA user_version`을 읽고, `db.rs`의 `MIGRATIONS` 배열에서 아직 적용하지 않은 SQL을 순서대로 실행합니다.
+MySQL은 각 원장의 `schema_migrations`에 버전을 기록합니다. DDL은 실패 후 재실행할 수 있도록 작성하고, 초기 데이터와 버전 기록은 같은 트랜잭션에서 커밋합니다.
+
+SQLite는 시작할 때 `PRAGMA user_version`을 읽고, `db.rs`의 `MIGRATIONS` 배열에서 아직 적용하지 않은 SQL을 순서대로 실행합니다.
 각 마이그레이션은 SQL 실행과 `user_version` 갱신을 한 트랜잭션으로 하므로, 실패하면 그 버전은 적용되지 않고 서버가 시작하지 않습니다.
 
 ```rust

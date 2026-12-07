@@ -14,7 +14,7 @@
 
 1. `stock.ster.pe.kr`의 DNS 레코드를 공개 Traefik 주소로 지정합니다. 현재 클러스터에서는 `cashbook.ster.pe.kr`과 동일한 Ingress 주소를 사용합니다. 외부에서 80번 포트는 Let's Encrypt HTTP-01 검증에, 443번 포트는 HTTPS 접속에 연결되어야 합니다.
 2. Google Cloud의 웹 애플리케이션 OAuth 클라이언트에 승인된 리디렉션 URI `https://stock.ster.pe.kr/api/auth/google/callback`을 추가합니다.
-3. 저장소 루트에서 Secret 입력 파일을 만들고 OAuth 클라이언트 ID와 보안 비밀을 채웁니다. 값을 따옴표 없이 입력합니다. 기존 원장을 가져오는 경우, 그 원장을 이어받을 계정의 이메일을 첫 로그인 전에 `ROCKET_LEGACY_OWNER_EMAIL`에 지정합니다.
+3. 저장소 루트에서 Secret 입력 파일을 만들고 OAuth 클라이언트 ID, 보안 비밀, 아래의 DB 연결 값을 채웁니다. 값을 따옴표 없이 입력합니다. 기존 원장을 가져오는 경우, 그 원장을 이어받을 계정의 이메일을 첫 로그인 전에 `ROCKET_LEGACY_OWNER_EMAIL`에 지정합니다.
 
    ```bash
    (umask 077; cp -n k8s/setup/secret.env.example k8s/setup/secret.env)
@@ -48,7 +48,30 @@ kubectl -n stock get pods,pvc,ingress,certificate
 kubectl -n stock logs deployment/stock
 ```
 
-배포 후 Google로 로그인하고 **설정 → MCP 토큰**에서 계정별 HTTP MCP 토큰을 발급합니다. 토큰 해시는 원장과 함께 PVC에 저장됩니다. 기존 공용 MCP 토큰을 사용하던 클라이언트에는 새 계정 토큰을 등록합니다.
+배포 후 Google로 로그인하고 **설정 → MCP 토큰**에서 계정별 HTTP MCP 토큰을 발급합니다. 토큰 해시는 선택한 기본 데이터베이스에 저장됩니다. 기존 공용 MCP 토큰을 사용하던 클라이언트에는 새 계정 토큰을 등록합니다.
+
+## DB 선택 및 기존 배포 업데이트
+
+`setup/secret.env`의 `ROCKET_DATABASE_PATH`를 다음 중 하나로 지정합니다. 실제 접속 정보는 로컬 Secret 파일에만 입력합니다.
+
+| 데이터베이스 | Secret 값 예시 | 저장 위치 |
+|---|---|---|
+| SQLite | `/data/portfolio.db` | 기존 `stock-data` PVC |
+| MySQL 8.0.16 이상 | `mysql://stock_app:PASSWORD@mysql.example:3306/stock?ssl-mode=VERIFY_IDENTITY` | 외부 MySQL 서버 |
+
+MySQL에서는 기본 데이터베이스(예: `stock`)를 먼저 만들고 앱 계정에 해당 DB의 테이블 생성과 읽기·쓰기 권한을 부여합니다. 개인 원장은 첫 로그인 시 `stock_p_<32자리 원장 키>` 데이터베이스로 생성됩니다. 앱 계정에는 이 이름 패턴의 DB 생성 및 테이블 생성·읽기·쓰기 권한도 필요합니다. 두 범위에 필요한 권한은 `CREATE, REFERENCES, SELECT, INSERT, UPDATE, DELETE`입니다. 기본 DB 이름은 영문·숫자·밑줄·하이픈 1~29자이며 URL의 사용자명과 비밀번호에 쓰이는 특수문자는 퍼센트 인코딩합니다. 사설 CA를 쓰면 인증서를 Pod에 마운트하고 URL의 `ssl-ca`로 경로를 지정합니다.
+
+기본 DB가 `stock`이고 앱 계정 `stock_app`이 이미 있는 경우, 관리자가 실행할 SQL 예시는 다음과 같습니다. 계정의 호스트 부분은 설치 환경에 맞춥니다.
+
+```sql
+CREATE DATABASE IF NOT EXISTS stock CHARACTER SET utf8mb4;
+GRANT CREATE, REFERENCES, SELECT, INSERT, UPDATE, DELETE ON stock.* TO 'stock_app'@'%';
+GRANT CREATE, REFERENCES, SELECT, INSERT, UPDATE, DELETE ON `stock\_p\_%`.* TO 'stock_app'@'%';
+```
+
+기존 SQLite 배포를 업데이트할 때도 Secret 파일에 `ROCKET_DATABASE_PATH=/data/portfolio.db`를 추가하고 `k8s/scripts/configure-secret.sh`를 먼저 실행합니다. MySQL을 선택하면 새 원장이 초기화됩니다. 기존 SQLite 데이터를 이어 쓰려면 별도 데이터 이관이 필요합니다. 이 버전의 서버 이미지를 게시한 뒤 `k8s/scripts/deploy.sh`로 적용하고, 이후 Secret 값만 바꿀 때는 Deployment를 재시작합니다.
+
+MySQL 백업에는 기본 DB와 개인 DB를 모두 포함합니다. KB 연결을 사용하면 복호화 키가 있는 `stock-data` PVC의 `/data/mysql-keys/`도 함께 백업·복구합니다. 아래의 `backup-data.sh`는 기본 SQLite 배포용입니다.
 
 ## 웹 ZIP 업데이트와 롤백
 

@@ -1415,7 +1415,12 @@ pub async fn apply_import<C: ConnectionTrait>(
                             "'{}' 종목의 자산군 '{ac}'이(가) 등록되어 있지 않습니다. 자산 배분 설정에서 자산군을 등록하세요.",
                             h.name
                         );
-                        db.execute_unprepared("INSERT OR IGNORE INTO asset_classes(code,name,sort_order) VALUES('gold','금',4)").await?;
+                        let insert = if db.get_database_backend() == sea_orm::DbBackend::MySql {
+                            "INSERT INTO asset_classes(code,name,sort_order) VALUES('gold','금',4) ON DUPLICATE KEY UPDATE code=code"
+                        } else {
+                            "INSERT OR IGNORE INTO asset_classes(code,name,sort_order) VALUES('gold','금',4)"
+                        };
+                        db.execute_unprepared(insert).await?;
                         asset_classes.insert(ac.clone());
                     }
                     let sector_id = if ac == EQUITY {

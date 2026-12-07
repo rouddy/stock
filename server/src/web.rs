@@ -27,10 +27,12 @@ use crate::{
     mcp, ops, summary,
 };
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Deserialize)]
 pub struct AppConfig {
     #[serde(default = "default_database_path")]
-    pub database_path: PathBuf,
+    pub database_path: crate::db::DatabaseTarget,
+    #[serde(default = "default_mysql_key_dir")]
+    pub mysql_key_dir: PathBuf,
     #[serde(default = "default_static_dir")]
     pub static_dir: PathBuf,
     #[serde(default)]
@@ -51,8 +53,12 @@ fn default_public_url() -> String {
     "http://localhost:8000".into()
 }
 
-fn default_database_path() -> PathBuf {
-    PathBuf::from("data/portfolio.db")
+fn default_mysql_key_dir() -> PathBuf {
+    "data".into()
+}
+
+fn default_database_path() -> crate::db::DatabaseTarget {
+    crate::db::DatabaseTarget::Sqlite("data/portfolio.db".into())
 }
 
 fn default_static_dir() -> PathBuf {
@@ -583,7 +589,7 @@ pub fn build(figment: Figment, config: AppConfig, db: DatabaseConnection) -> Roc
     let rocket = rocket::custom(figment)
         .manage(auth::Google::default())
         .manage(graphql::build_schema())
-        .manage(Portfolios::new(db.clone(), &config.database_path))
+        .manage(Portfolios::new(db.clone(), &config))
         .manage(db)
         .manage(config)
         .attach(rocket::fairing::AdHoc::on_response(
@@ -662,12 +668,20 @@ mod tests {
     pub(super) async fn test_client(seed: bool) -> (Client, tempfile::TempDir, rocket::http::Cookie<'static>) {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("portfolio.db");
-        let db = crate::db::connect(&path).await.expect("임시 DB 열기");
+        let (client, session) = client_for(crate::db::DatabaseTarget::Sqlite(path), dir.path(), seed).await;
+        (client, dir, session)
+    }
+
+    pub(super) async fn client_for(target: crate::db::DatabaseTarget, key_dir: &std::path::Path, seed: bool)
+        -> (Client, rocket::http::Cookie<'static>)
+    {
+        let db = target.connect().await.expect("임시 DB 열기");
         if seed {
             crate::seed::seed_example(&db, true).await.expect("시드 입력");
         }
         let cfg = AppConfig {
-            database_path: path.clone(),
+            database_path: target,
+            mysql_key_dir: key_dir.to_owned(),
             static_dir: PathBuf::from("../web/dist"),
             xlsx_path_import_token: None,
             mcp_allowed_origins: Vec::new(),
@@ -679,7 +693,7 @@ mod tests {
         let rocket = build(rocket::Config::figment(), cfg, db);
         let client = Client::tracked(rocket).await.expect("Rocket 클라이언트 생성");
         let session = login(&client, "owner", "owner@example.com").await;
-        (client, dir, session)
+        (client, session)
     }
 
     async fn issue_token(client: &Client, session: &rocket::http::Cookie<'static>) -> String {
@@ -752,16 +766,20 @@ mod tests {
 
     #[tokio::test]
     async fn mcp_tokens_are_account_scoped_rotatable_and_revocable() {
-        use rocket::http::Header;
         let (client, _dir, owner) = test_client(false).await;
-        let member = login(&client, "member", "member@example.com").await;
+        check_token_lifecycle(&client, owner).await;
+    }
+
+    pub(super) async fn check_token_lifecycle(client: &Client, owner: rocket::http::Cookie<'static>) {
+        use rocket::http::Header;
+        let member = login(client, "member", "member@example.com").await;
         let management = "/api/auth/mcp-token";
         assert_eq!(client.post(management).dispatch().await.status(), Status::Unauthorized);
         assert_eq!(client.post(management).cookie(owner.clone())
             .header(Header::new("Origin", "https://other.example")).dispatch().await.status(), Status::Forbidden);
 
-        let owner_token = issue_token(&client, &owner).await;
-        let member_token = issue_token(&client, &member).await;
+        let owner_token = issue_token(client, &owner).await;
+        let member_token = issue_token(client, &member).await;
         let status = client.get(management).cookie(owner.clone()).dispatch().await.into_json::<Value>().await.unwrap();
         assert!(status["created_at"].is_string());
         assert!(status.get("token").is_none());
@@ -792,7 +810,7 @@ mod tests {
             .header(Header::new("Authorization", format!("Bearer {member_token}")))
             .header(ContentType::JSON).body("{}").dispatch().await.status(), Status::Unauthorized);
 
-        let new_token = issue_token(&client, &member).await;
+        let new_token = issue_token(client, &member).await;
         assert_eq!(mcp_request(&member_token, tools.clone()).dispatch().await.status(), Status::Unauthorized);
         assert_eq!(mcp_request(&new_token, tools.clone()).dispatch().await.status(), Status::Ok);
         assert_eq!(client.delete(management).cookie(member).dispatch().await.status(), Status::NoContent);

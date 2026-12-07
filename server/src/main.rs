@@ -6,7 +6,7 @@
 //!   stock-portfolio seed [--force] example 문서 기준 초기 데이터 입력
 //!   stock-portfolio schema         GraphQL 스키마(SDL) 출력
 //! 공통 옵션:
-//!   --db <path>                    SQLite 파일 경로 (Rocket.toml의 database_path 대신 사용)
+//!   --db <path>                    SQLite 파일 경로 또는 MySQL URL (Rocket.toml의 database_path 대신 사용)
 
 mod allocation_plan;
 mod auth;
@@ -45,7 +45,7 @@ stock-portfolio — 가족 포트폴리오 비중/목표 관리 서버
   stock-portfolio schema           GraphQL 스키마(SDL) 출력
 
 옵션:
-  --db <path>       SQLite 파일 경로 (기본: Rocket.toml의 database_path)
+  --db <path>       SQLite 파일 경로 또는 MySQL URL (기본: Rocket.toml의 database_path)
   --force           seed 시 기존 데이터를 지우고 다시 입력
   --account <num>   계좌번호 지정 (엑셀 내에 계좌번호가 없을 때 사용)
   --company <name>  증권회사 이름 지정 (자동 인식 대신 지정할 때 사용)
@@ -115,8 +115,8 @@ async fn run(cli: Cli) -> Result<()> {
         }
         "serve" => {
             let (figment, config) = load_config(cli.db)?;
-            let db = db::connect(&config.database_path).await?;
-            eprintln!("[db] {}", config.database_path.display());
+            let db = config.database_path.connect().await?;
+            eprintln!("[db] {}", config.database_path);
             if holding_count(&db).await? == 0 {
                 eprintln!("[db] 종목이 없습니다. `stock-portfolio seed` 로 예제 데이터를 넣을 수 있습니다.");
             }
@@ -128,24 +128,24 @@ async fn run(cli: Cli) -> Result<()> {
         }
         "mcp" => {
             let (_, config) = load_config(cli.db)?;
-            let db = db::connect(&config.database_path).await?;
-            eprintln!("[db] {}", config.database_path.display());
-            mcp::run_stdio(&db, &kb::Kb::new(&config.database_path)).await
+            let db = config.database_path.connect().await?;
+            eprintln!("[db] {}", config.database_path);
+            mcp::run_stdio(&db, &kb::Kb::new(&config.database_path.key_anchor(&config.mysql_key_dir))).await
         }
         "seed" => {
             let (_, config) = load_config(cli.db)?;
-            let db = db::connect(&config.database_path).await?;
+            let db = config.database_path.connect().await?;
             seed::seed_example(&db, cli.force).await?;
             println!(
                 "예제 데이터 입력 완료: {} ({}개 종목)",
-                config.database_path.display(),
+                config.database_path,
                 holding_count(&db).await?
             );
             Ok(())
         }
         "import" | "import-xlsx" => {
             let (_, config) = load_config(cli.db)?;
-            let db = db::connect(&config.database_path).await?;
+            let db = config.database_path.connect().await?;
             if cli.paths.is_empty() {
                 bail!("가져올 엑셀(.xlsx) 파일 경로를 지정하세요.\n예: stock-portfolio import example/KB증권.xlsx\n또는 stock-portfolio import example/*.xlsx");
             }

@@ -54,8 +54,8 @@ pub async fn limited_body(mut response: reqwest::Response, max: usize) -> Result
     Ok(bytes)
 }
 
-fn sql(query: &str) -> Statement {
-    Statement::from_string(DbBackend::Sqlite, query)
+fn sql(db: &DatabaseConnection, query: &str) -> Statement {
+    Statement::from_string(db.get_database_backend(), query)
 }
 
 fn random<const N: usize>() -> Result<[u8; N]> {
@@ -78,7 +78,9 @@ impl Kb {
 
     fn key(&self, create: bool) -> Result<aead::LessSafeKey> {
         if create && !self.key_path.exists() {
-            let mut tmp = tempfile::NamedTempFile::new_in(self.key_path.parent().context("키 파일 경로 오류")?)?;
+            let parent = self.key_path.parent().context("키 파일 경로 오류")?;
+            std::fs::create_dir_all(parent)?;
+            let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
             tmp.write_all(&random::<32>()?)?;
             tmp.as_file().sync_all()?;
             if let Err(err) = tmp.persist_noclobber(&self.key_path)
@@ -94,7 +96,7 @@ impl Kb {
 
     pub async fn status(db: &DatabaseConnection) -> Result<Value> {
         let row = db
-            .query_one_raw(sql("SELECT verified_at FROM kb_connection WHERE id=1"))
+            .query_one_raw(sql(db, "SELECT verified_at FROM kb_connection WHERE id=1"))
             .await?;
         let last = row.map(|row| row.try_get_by_index::<String>(0)).transpose()?;
         Ok(json!({"configured":last.is_some(),"verified_at":last}))
@@ -102,7 +104,7 @@ impl Kb {
 
     pub async fn test(&self, db: &DatabaseConnection) -> Result<Value> {
         let row = db
-            .query_one_raw(sql("SELECT sealed FROM kb_connection WHERE id=1"))
+            .query_one_raw(sql(db, "SELECT sealed FROM kb_connection WHERE id=1"))
             .await?
             .context("먼저 KB 키를 등록하세요")?;
         let sealed: Vec<u8> = row.try_get_by_index(0)?;
@@ -119,7 +121,7 @@ impl Kb {
         let at = crate::ops::now();
         let updated = db
             .execute_raw(Statement::from_sql_and_values(
-                DbBackend::Sqlite,
+                db.get_database_backend(),
                 "UPDATE kb_connection SET verified_at=? WHERE id=1 AND sealed=?",
                 [at.clone().into(), sealed.into()],
             ))
@@ -130,7 +132,7 @@ impl Kb {
 
     pub async fn disconnect(&self, db: &DatabaseConnection) -> Result<Value> {
         let mut session = self.session.lock().await;
-        db.execute_raw(sql("DELETE FROM kb_connection WHERE id=1")).await?;
+        db.execute_raw(sql(db, "DELETE FROM kb_connection WHERE id=1")).await?;
         *session = None;
         Ok(json!({"configured":false,"verified_at":null}))
     }
@@ -203,8 +205,14 @@ impl Kb {
             .map_err(|_| anyhow!("자격증명 보호 실패"))?;
         let sealed = [nonce.as_slice(), &payload].concat();
         let at = crate::ops::now();
-        db.execute_raw(Statement::from_sql_and_values(DbBackend::Sqlite,
-            "INSERT INTO kb_connection (id,sealed,verified_at) VALUES (1,?,?) ON CONFLICT(id) DO UPDATE SET sealed=excluded.sealed,verified_at=excluded.verified_at",
+        let upsert = if db.get_database_backend() == DbBackend::MySql {
+            "INSERT INTO kb_connection (id,sealed,verified_at) VALUES (1,?,?)
+             ON DUPLICATE KEY UPDATE sealed=VALUES(sealed),verified_at=VALUES(verified_at)"
+        } else {
+            "INSERT INTO kb_connection (id,sealed,verified_at) VALUES (1,?,?)
+             ON CONFLICT(id) DO UPDATE SET sealed=excluded.sealed,verified_at=excluded.verified_at"
+        };
+        db.execute_raw(Statement::from_sql_and_values(db.get_database_backend(), upsert,
             [sealed.clone().into(), at.clone().into()])).await?;
         verified.sealed = sealed;
         *session = Some(verified);
@@ -214,7 +222,7 @@ impl Kb {
     async fn auth(&self, db: &DatabaseConnection, rejected: Option<&str>) -> Result<(String, String)> {
         let mut session = self.session.lock().await;
         let row = db
-            .query_one_raw(sql("SELECT sealed FROM kb_connection WHERE id=1"))
+            .query_one_raw(sql(db, "SELECT sealed FROM kb_connection WHERE id=1"))
             .await?
             .context("설정 → KB증권 연결에서 App Key와 App Secret을 등록하세요")?;
         let sealed: Vec<u8> = row.try_get_by_index(0)?;
@@ -396,7 +404,7 @@ mod tests {
         };
         assert_eq!(kb.connect(&db, keys("fixture-secreT")).await.unwrap()["configured"], true);
         let sealed: Vec<u8> = db
-            .query_one_raw(sql("SELECT sealed FROM kb_connection"))
+            .query_one_raw(sql(&db, "SELECT sealed FROM kb_connection"))
             .await
             .unwrap()
             .unwrap()

@@ -3,7 +3,7 @@
 address = "127.0.0.1"
 port = 8000
 
-## SQLite 파일 경로 (실행 위치 기준 상대 경로 또는 절대 경로). server/ 에서 실행하는 것을 기준으로 한다.
+## SQLite 파일 경로 또는 mysql://USER:PASSWORD@HOST:3306/stock. 운영 접속 정보는 ROCKET_DATABASE_PATH로 전달한다.
 database_path = "data/portfolio.db"
 ## React 빌드 결과물 경로 (../web 에서 npm run build)
 static_dir = "../web/dist"
