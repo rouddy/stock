@@ -1,6 +1,6 @@
 # stock-portfolio
 
-가족 포트폴리오의 **보유 종목·평가액·현재 비중·목표 비중**을 SQLite에 저장하고,
+가족 포트폴리오의 **보유 종목·평가액·현재 비중·목표 비중**을 SQLite 또는 MySQL에 저장하고,
 MCP(Model Context Protocol)로 조회/재설정하며, React 대시보드로 현재 상태를 보여주는 Rust 서버입니다.
 (Rocket · SeaORM · async-graphql)
 
@@ -11,7 +11,7 @@ MCP(Model Context Protocol)로 조회/재설정하며, React 대시보드로 현
 ```
 ┌──────────────┐  POST /mcp (Streamable HTTP)  ┌──────────────────────────┐
 │ MCP 클라이언트 │ ─────────────────────────────▶│  Rocket 서버 (Rust)       │
-│ (Claude 등)   │  또는 stdio (`... mcp`)        │  ├─ /mcp    MCP JSON-RPC  │──▶ SQLite
+│ (Claude 등)   │  또는 stdio (`... mcp`)        │  ├─ /mcp    MCP JSON-RPC  │──▶ SQLite / MySQL
 └──────────────┘                                │  ├─ /api/graphql (Query)  │   server/data/portfolio.db
 ┌──────────────┐  POST /api/graphql · /api/*    │  ├─ /api/*  REST 쓰기 API │
 │ 브라우저 / API │ ─────────────────────────────▶│  └─ /       React 빌드     │
@@ -147,7 +147,7 @@ curl -s -X POST http://127.0.0.1:8000/api/graphql -H 'Content-Type: application/
 ```
 example/   자산배분 전략 문서 (seed 데이터의 출처)
 docs/      MCP·GraphQL API 문서
-server/    Rust 서버 — Rocket + SeaORM(SQLite) + async-graphql + MCP
+server/    Rust 서버 — Rocket + SeaORM(SQLite / MySQL) + async-graphql + MCP
 web/       React + Vite + TypeScript 대시보드 (GraphQL 쿼리 한 번으로 화면 전체를 읽음)
 k8s/       Docker 이미지, Kubernetes 배포 매니페스트, 운영 스크립트
 ```

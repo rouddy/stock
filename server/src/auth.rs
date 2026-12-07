@@ -26,8 +26,8 @@ pub fn internal(error: impl std::fmt::Display) -> HttpError {
     (Status::InternalServerError, "요청을 처리할 수 없습니다".into())
 }
 
-pub fn sql<const N: usize>(query: &str, args: [sea_orm::Value; N]) -> Statement {
-    Statement::from_sql_and_values(DbBackend::Sqlite, query, args)
+pub fn sql<const N: usize>(db: &DatabaseConnection, query: &str, args: [sea_orm::Value; N]) -> Statement {
+    Statement::from_sql_and_values(db.get_database_backend(), query, args)
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -70,9 +70,9 @@ impl<'r> FromRequest<'r> for User {
             return Outcome::Error((Status::Unauthorized, "로그인이 필요합니다".into()));
         };
         let db = req.rocket().state::<DatabaseConnection>().unwrap();
-        match db.query_one_raw(sql(
-            "SELECT u.* FROM sessions s JOIN users u ON u.id=s.user_id WHERE s.token_hash=? AND s.expires>unixepoch()",
-            [hash(cookie.value()).into()],
+        match db.query_one_raw(sql(db,
+            "SELECT u.* FROM sessions s JOIN users u ON u.id=s.user_id WHERE s.token_hash=? AND s.expires>?",
+            [hash(cookie.value()).into(), chrono::Utc::now().timestamp().into()],
         )).await.map_err(anyhow::Error::from).and_then(|row| row.map(User::from_row).transpose()) {
             Ok(Some(user)) => Outcome::Success(user),
             Ok(None) => Outcome::Error((Status::Unauthorized, "다시 로그인하세요".into())),
@@ -94,7 +94,7 @@ fn hash(value: &str) -> String {
 }
 
 pub async fn mcp_user(db: &DatabaseConnection, token: &str) -> Result<Option<User>> {
-    db.query_one_raw(sql(
+    db.query_one_raw(sql(db,
         "SELECT u.* FROM mcp_tokens t JOIN users u ON u.id=t.user_id WHERE t.token_hash=?",
         [hash(token).into()],
     ))
@@ -105,7 +105,7 @@ pub async fn mcp_user(db: &DatabaseConnection, token: &str) -> Result<Option<Use
 
 #[get("/auth/mcp-token")]
 async fn mcp_token_status(user: User, db: &State<DatabaseConnection>) -> Result<Json<Value>, HttpError> {
-    let row = db.query_one_raw(sql(
+    let row = db.query_one_raw(sql(db,
         "SELECT created_at FROM mcp_tokens WHERE user_id=?",
         [user.id.into()],
     )).await.map_err(internal)?;
@@ -116,19 +116,18 @@ async fn mcp_token_status(user: User, db: &State<DatabaseConnection>) -> Result<
 #[post("/auth/mcp-token")]
 async fn issue_mcp_token(user: User, db: &State<DatabaseConnection>) -> Result<Json<Value>, HttpError> {
     let token = format!("stock_{}", random().map_err(internal)?);
-    let row = db.query_one_raw(sql(
-        "INSERT INTO mcp_tokens (user_id, token_hash) VALUES (?, ?)
-         ON CONFLICT(user_id) DO UPDATE SET token_hash=excluded.token_hash, created_at=excluded.created_at
-         RETURNING created_at",
-        [user.id.into(), hash(&token).into()],
-    )).await.map_err(internal)?.context("MCP 토큰 생성 실패").map_err(internal)?;
-    let created_at: String = row.try_get_by_index(0).map_err(internal)?;
+    let created_at = crate::ops::now();
+    let txn = db.begin().await.map_err(internal)?;
+    txn.execute_raw(sql(db, "DELETE FROM mcp_tokens WHERE user_id=?", [user.id.into()])).await.map_err(internal)?;
+    txn.execute_raw(sql(db, "INSERT INTO mcp_tokens (user_id,token_hash,created_at) VALUES (?,?,?)",
+        [user.id.into(), hash(&token).into(), created_at.clone().into()])).await.map_err(internal)?;
+    txn.commit().await.map_err(internal)?;
     Ok(Json(json!({ "token": token, "created_at": created_at })))
 }
 
 #[delete("/auth/mcp-token")]
 async fn revoke_mcp_token(user: User, db: &State<DatabaseConnection>) -> Result<Status, HttpError> {
-    db.execute_raw(sql("DELETE FROM mcp_tokens WHERE user_id=?", [user.id.into()]))
+    db.execute_raw(sql(db, "DELETE FROM mcp_tokens WHERE user_id=?", [user.id.into()]))
         .await.map_err(internal)?;
     Ok(Status::NoContent)
 }
@@ -256,18 +255,25 @@ pub(crate) async fn sign_in(
         .is_some_and(|owner| email.eq_ignore_ascii_case(owner.trim()));
     let session = random()?;
     let txn = db.begin().await?;
-    let row = txn.query_one_raw(sql(
-        "INSERT INTO users(google_sub,email,legacy) VALUES(?,?,?) ON CONFLICT(google_sub) DO UPDATE SET email=excluded.email RETURNING *",
-        [sub.into(), email.into(), legacy.into()],
-    )).await?.context("사용자 생성 실패")?;
+    // Match identity by Google subject only. A collision on email or legacy ownership
+    // must never log the caller into the conflicting account.
+    let insert = if db.get_database_backend() == DbBackend::MySql {
+        "INSERT INTO users(google_sub,email,legacy) VALUES(?,?,?) ON DUPLICATE KEY UPDATE id=id"
+    } else {
+        "INSERT INTO users(google_sub,email,legacy) VALUES(?,?,?) ON CONFLICT(google_sub) DO NOTHING"
+    };
+    txn.execute_raw(sql(db, insert, [sub.into(), email.clone().into(), legacy.into()])).await?;
+    txn.execute_raw(sql(db, "UPDATE users SET email=? WHERE google_sub=?", [email.into(), sub.into()])).await?;
+    let row = txn.query_one_raw(sql(db, "SELECT * FROM users WHERE google_sub=?", [sub.into()]))
+        .await?.context("사용자 생성 실패")?;
     let user = User::from_row(row)?;
     // 사용자와 세션을 공개하기 전에 원장과 기본 분류를 준비한다.
     stores.open(&user).await?;
-    txn.execute_raw(sql("DELETE FROM sessions WHERE expires<=unixepoch()", []))
+    txn.execute_raw(sql(db, "DELETE FROM sessions WHERE expires<=?", [chrono::Utc::now().timestamp().into()]))
         .await?;
-    txn.execute_raw(sql(
-        "INSERT INTO sessions(token_hash,user_id,expires) VALUES(?,?,unixepoch()+?)",
-        [hash(&session).into(), user.id.into(), WEEK.into()],
+    txn.execute_raw(sql(db,
+        "INSERT INTO sessions(token_hash,user_id,expires) VALUES(?,?,?)",
+        [hash(&session).into(), user.id.into(), (chrono::Utc::now().timestamp() + WEEK).into()],
     ))
     .await?;
     txn.commit().await?;
@@ -316,7 +322,7 @@ async fn google_callback(
 #[post("/auth/logout")]
 async fn logout(_user: User, jar: &CookieJar<'_>, db: &State<DatabaseConnection>) -> Result<Status, HttpError> {
     if let Some(cookie) = jar.get(SESSION) {
-        db.execute_raw(sql(
+        db.execute_raw(sql(db,
             "DELETE FROM sessions WHERE token_hash=?",
             [hash(cookie.value()).into()],
         ))
@@ -338,9 +344,9 @@ async fn session(
             json!({"user":null,"configured":configured(cfg),"login_url":format!("{}/api/auth/google",cfg.public_url.trim_end_matches('/'))}),
         );
     };
-    let pending = db.query_all_raw(sql(
-        "SELECT i.id,u.email FROM family_invitations i JOIN users u ON i.parent_id=u.id WHERE i.email=? AND i.expires>unixepoch() AND u.parent_id IS NULL ORDER BY i.id",
-        [user.email.clone().into()],
+    let pending = db.query_all_raw(sql(db,
+        "SELECT i.id,u.email FROM family_invitations i JOIN users u ON i.parent_id=u.id WHERE i.email=? AND i.expires>? AND u.parent_id IS NULL ORDER BY i.id",
+        [user.email.clone().into(), chrono::Utc::now().timestamp().into()],
     )).await.map_err(internal)?;
     let mut invitations = Vec::new();
     for row in pending {
@@ -370,12 +376,18 @@ async fn invite(user: User, db: &State<DatabaseConnection>, input: Json<Invite>)
     {
         return Err((Status::BadRequest, "초대할 사용자의 이메일을 확인하세요".into()));
     }
-    let result = db.execute_raw(sql(
-        "INSERT INTO family_invitations(parent_id,email,expires)
-         SELECT id,?,unixepoch()+? FROM users WHERE id=? AND parent_id IS NULL
+    let conflict = if db.get_database_backend() == DbBackend::MySql {
+        "ON DUPLICATE KEY UPDATE expires=?"
+    } else {
+        "ON CONFLICT(parent_id,email) DO UPDATE SET expires=?"
+    };
+    let expires = chrono::Utc::now().timestamp() + WEEK;
+    let query = format!("INSERT INTO family_invitations(parent_id,email,expires)
+         SELECT id,?,? FROM users WHERE id=? AND parent_id IS NULL
          AND NOT EXISTS(SELECT 1 FROM users WHERE email=? AND (parent_id IS NOT NULL OR id IN (SELECT parent_id FROM users WHERE parent_id IS NOT NULL)))
-         ON CONFLICT(parent_id,email) DO UPDATE SET expires=excluded.expires",
-        [email.clone().into(), WEEK.into(), user.id.into(), email.into()],
+         {conflict}");
+    let result = db.execute_raw(sql(db, &query,
+        [email.clone().into(), expires.into(), user.id.into(), email.into(), expires.into()],
     )).await.map_err(internal)?;
     if result.rows_affected() == 0 {
         return Err((Status::Conflict, "이미 가족에 속한 계정은 초대할 수 없습니다".into()));
@@ -386,20 +398,25 @@ async fn invite(user: User, db: &State<DatabaseConnection>, input: Json<Invite>)
 #[post("/family/invitations/<id>/accept")]
 async fn accept(user: User, db: &State<DatabaseConnection>, id: i64) -> Result<Status, HttpError> {
     let txn = db.begin().await.map_err(internal)?;
-    let result = txn
-        .execute_raw(sql(
-            "UPDATE users AS child SET parent_id=i.parent_id FROM family_invitations i JOIN users p ON p.id=i.parent_id
-         WHERE child.id=? AND i.id=? AND i.email=child.email AND i.expires>unixepoch()
+    let update = if db.get_database_backend() == DbBackend::MySql {
+        "UPDATE users child JOIN family_invitations i ON i.email=child.email
+         JOIN users p ON p.id=i.parent_id LEFT JOIN users dependent ON dependent.parent_id=child.id
+         SET child.parent_id=p.id WHERE child.id=? AND i.id=? AND i.expires>?
+         AND child.parent_id IS NULL AND p.parent_id IS NULL AND child.id<>p.id AND dependent.id IS NULL"
+    } else {
+        "UPDATE users AS child SET parent_id=i.parent_id FROM family_invitations i JOIN users p ON p.id=i.parent_id
+         WHERE child.id=? AND i.id=? AND i.email=child.email AND i.expires>?
          AND child.parent_id IS NULL AND p.parent_id IS NULL AND child.id<>p.id
-         AND NOT EXISTS(SELECT 1 FROM users WHERE parent_id=child.id)",
-            [user.id.into(), id.into()],
-        ))
+         AND NOT EXISTS(SELECT 1 FROM users WHERE parent_id=child.id)"
+    };
+    let result = txn.execute_raw(sql(db, update,
+            [user.id.into(), id.into(), chrono::Utc::now().timestamp().into()]))
         .await
         .map_err(internal)?;
     if result.rows_affected() != 1 {
         return Err((Status::Conflict, "수락할 수 없는 초대입니다".into()));
     }
-    txn.execute_raw(sql(
+    txn.execute_raw(sql(db,
         "DELETE FROM family_invitations WHERE parent_id=? OR email IN (
             ?, (SELECT p.email FROM users p JOIN users child ON child.parent_id=p.id WHERE child.id=?)
         )",
@@ -438,9 +455,9 @@ mod tests {
         cfg.google_client_secret = "fixture-secret".into();
         cfg.public_url = "http://localhost:8000".into();
         let app = rocket::custom(figment)
+            .manage(Portfolios::new(db.clone(), &cfg))
             .manage(cfg)
             .manage(google)
-            .manage(Portfolios::new(db.clone(), &path))
             .manage(db)
             .mount("/api", routes());
         let client = Client::tracked(app).await.unwrap();

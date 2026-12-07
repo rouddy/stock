@@ -39,6 +39,23 @@ async fn dashboard(client: &Client, who: &Session, view: &str) -> Value {
 #[tokio::test]
 async fn accepted_family_shares_balances_and_keeps_strategies_independent() {
     let (client, _dir, parent) = test_client(false).await;
+    check_family(client, parent).await;
+}
+
+#[tokio::test]
+#[ignore = "requires STOCK_TEST_MYSQL_URL pointing at a fresh, disposable MySQL database"]
+async fn mysql_family_and_tokens() {
+    let target = crate::db::DatabaseTarget::try_from(std::env::var("STOCK_TEST_MYSQL_URL").unwrap()).unwrap();
+    assert!(matches!(target, crate::db::DatabaseTarget::Mysql(_)));
+    let dir = tempfile::tempdir().unwrap();
+    let (client, owner) = super::tests::client_for(target.clone(), dir.path(), false).await;
+    check_family(client, owner).await;
+    // Reconnect to verify migration replay and persistent member routing.
+    let (client, owner) = super::tests::client_for(target, dir.path(), false).await;
+    super::tests::check_token_lifecycle(&client, owner).await;
+}
+
+async fn check_family(client: Client, parent: Session) {
     let child = login(&client, "child", "child@example.com").await;
     let stranger = login(&client, "other", "other@example.com").await;
     let classes = &dashboard(&client, &child, "combined").await["strategy"]["assetClasses"];

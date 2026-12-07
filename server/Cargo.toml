@@ -1,6 +1,6 @@
 [package]
 name = "stock-portfolio"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 description = "가족 포트폴리오 비중/목표 관리 서버 (Rocket + SeaORM + GraphQL + MCP)"
 
@@ -13,8 +13,7 @@ calamine = "0.39.0"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 base64 = "0.22"
 rocket = { version = "0.5.2", features = ["json"] }
-# SQLite만 사용한다. 기본 feature(with-* 타입 지원 등)는 쓰지 않는다.
-sea-orm = { version = "2.0.4", default-features = false, features = ["macros", "runtime-tokio-rustls", "sqlx-sqlite"] }
+sea-orm = { version = "2.0.4", default-features = false, features = ["macros", "runtime-tokio-rustls", "sqlx-sqlite", "sqlx-mysql"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 # MCP stdio 전송에 tokio::io::stdin/stdout이 필요하다.

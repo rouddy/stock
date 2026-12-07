@@ -1,4 +1,4 @@
-//! 개인 SQLite 원장을 선택하고 부모의 전략으로 가족 보유분을 집계한다.
+//! 개인 원장을 선택하고 부모의 전략으로 가족 보유분을 집계한다.
 use crate::{
     auth::{User, internal, sql},
     db,
@@ -24,16 +24,19 @@ pub struct Store {
 
 pub struct Portfolios {
     legacy: Arc<Store>,
+    target: db::DatabaseTarget,
     directory: PathBuf,
     cache: Mutex<HashMap<String, Arc<Store>>>,
 }
 
 impl Portfolios {
-    pub fn new(db: DatabaseConnection, path: &std::path::Path) -> Self {
+    pub fn new(db: DatabaseConnection, config: &crate::web::AppConfig) -> Self {
+        let path = config.database_path.key_anchor(&config.mysql_key_dir);
         let mut directory = path.as_os_str().to_owned();
         directory.push(".members");
         Self {
-            legacy: Arc::new(Store { db, kb: Kb::new(path) }),
+            legacy: Arc::new(Store { db, kb: Kb::new(&path) }),
+            target: config.database_path.clone(),
             directory: directory.into(),
             cache: Mutex::default(),
         }
@@ -48,7 +51,7 @@ impl Portfolios {
             return Ok(store.clone());
         }
         let path = self.directory.join(format!("{}.db", user.portfolio_key));
-        let db = db::connect_portfolio(&path, true).await?;
+        let db = self.target.connect_member(&user.portfolio_key, &path).await?;
         let store = Arc::new(Store { db, kb: Kb::new(&path) });
         if cache.len() >= 32 {
             cache.retain(|_, store| Arc::strong_count(store) > 1);
@@ -59,7 +62,7 @@ impl Portfolios {
 }
 
 pub async fn members(db: &DatabaseConnection, parent: i64) -> Result<Vec<User>> {
-    db.query_all_raw(sql(
+    db.query_all_raw(sql(db,
         "SELECT * FROM users WHERE id=? OR parent_id=? ORDER BY parent_id IS NOT NULL,id",
         [parent.into(), parent.into()],
     ))
