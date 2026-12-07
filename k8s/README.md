@@ -4,11 +4,11 @@
 
 | 경로 | 구성 |
 |---|---|
-| `docker/` | React와 Rust를 함께 빌드하는 Dockerfile, 빌드 컨텍스트 허용 목록, 이미지 게시 스크립트 |
+| `docker/` | 서버 이미지와 웹 ZIP에 쓰는 별도 빌드 스테이지가 있는 Dockerfile, 빌드 컨텍스트 허용 목록, 이미지 게시 스크립트 |
 | `app/` | Kustomize 구성, Deployment, Service, Ingress, Traefik Middleware |
-| `setup/` | `stock` 네임스페이스, Longhorn `stock-data` PVC, Secret 환경 변수 예제 |
-| `scripts/` | Secret 등록, 앱 배포, SQLite 원장 백업 |
-| `tools/` | 백업과 복구에 사용하는 PVC 작업용 Pod |
+| `setup/` | `stock` 네임스페이스, Longhorn `stock-data`·`stock-web` PVC, Secret 환경 변수 예제 |
+| `scripts/` | Secret 등록, 서버·웹 배포, SQLite 원장 백업 |
+| `tools/` | 데이터 백업·복구 및 웹 ZIP 설치용 Pod |
 
 ## 첫 배포
 
@@ -20,19 +20,26 @@
    (umask 077; cp -n k8s/setup/secret.env.example k8s/setup/secret.env)
    ```
 
-4. 연결된 클러스터를 확인하고 Secret을 등록한 뒤, 이미지를 게시하고 배포합니다.
+4. CircleCI의 성공한 `master` 워크플로에서 **build-web → Artifacts → web/stock-web_<버전>.zip**을 내려받습니다. ZIP 루트에는 `index.html`과 `assets/`가 있습니다. 아래 예의 파일명을 내려받은 버전으로 바꿉니다.
+5. 연결된 클러스터를 확인하고 Secret을 등록한 뒤, 웹 ZIP을 먼저 배포하고 서버를 시작합니다. 노드에서 Longhorn의 ReadWriteMany(NFSv4) 볼륨을 마운트할 수 있어야 합니다.
 
    ```bash
    kubectl config current-context
    k8s/scripts/configure-secret.sh
-   docker login -u rouddy
-   k8s/docker/build_and_push.sh
+   k8s/scripts/deploy-web.sh "$HOME/Downloads/stock-web_0.1.0.zip"
    k8s/scripts/deploy.sh
    ```
 
+서버 이미지는 `app/kustomization.yaml`의 `newName`과 `newTag`로 선택합니다. 직접 이미지를 게시하려면 서버 배포 전에 다음 명령을 실행합니다.
+
+```bash
+docker login -u rouddy
+k8s/docker/build_and_push.sh
+```
+
 `build_and_push.sh`의 기본 이미지는 `rouddy/stock`, 플랫폼은 현재 노드에 맞춘 `linux/amd64`입니다. `IMAGE`, `PLATFORMS`, `TAG` 환경 변수로 바꿀 수 있습니다. 기본 태그는 Git 커밋과 UTC 빌드 시각으로 생성합니다. 푸시가 끝나면 `app/kustomization.yaml`의 이미지 경로와 태그가 갱신됩니다. 비공개 레지스트리를 사용하면 `stock` 네임스페이스에 레지스트리 Secret을 만들고 Deployment의 `spec.template.spec.imagePullSecrets`에 추가합니다.
 
-`deploy.sh`는 PVC와 앱을 적용한 뒤 Deployment와 TLS 인증서가 준비될 때까지 기다립니다. 이후 업데이트는 이미지 게시와 배포 명령을 다시 실행합니다. Secret 값만 바뀌면 `configure-secret.sh`를 다시 실행하고 `kubectl -n stock rollout restart deployment/stock`으로 반영합니다.
+`deploy.sh`는 PVC와 앱을 적용한 뒤 Deployment와 TLS 인증서가 준비될 때까지 기다립니다. 서버만 업데이트할 때는 이미지 태그를 바꾸고 `deploy.sh`를 다시 실행합니다. 서버가 시작할 때 init container는 웹 PVC에 `current/index.html`이 준비될 때까지 기다립니다. Secret 값만 바뀌면 `configure-secret.sh`를 다시 실행하고 `kubectl -n stock rollout restart deployment/stock`으로 반영합니다.
 
 ```bash
 curl -fsS https://stock.ster.pe.kr/api/health
@@ -43,11 +50,25 @@ kubectl -n stock logs deployment/stock
 
 배포 후 Google로 로그인하고 **설정 → MCP 토큰**에서 계정별 HTTP MCP 토큰을 발급합니다. 토큰 해시는 원장과 함께 PVC에 저장됩니다. 기존 공용 MCP 토큰을 사용하던 클라이언트에는 새 계정 토큰을 등록합니다.
 
+## 웹 ZIP 업데이트와 롤백
+
+`stock-web`은 서버와 임시 배포 Pod가 공유하는 1Gi Longhorn PVC입니다. 서버는 이 PVC를 `/app/web`에 읽기 전용으로 마운트하고 `/app/web/current`에서 정적 파일을 제공합니다. 기존에 이미지 안의 웹을 서비스하던 배포도 **웹 ZIP 업로드 → 새 매니페스트 적용** 순서로 전환합니다.
+
+새 웹 버전은 CircleCI에서 해당 ZIP을 내려받아 다음과 같이 배포합니다. 저장소 루트에서 실행하며, 실행 계정에는 `stock` 네임스페이스에 작업 Pod를 생성하고 `exec`한 뒤 삭제할 권한이 필요합니다.
+
+```bash
+k8s/scripts/deploy-web.sh "$HOME/Downloads/stock-web_0.2.0.zip"
+kubectl -n stock exec deployment/stock -- readlink /app/web/current
+curl -fsS https://stock.ster.pe.kr/ -o /dev/null
+```
+
+스크립트는 ZIP을 임시 디렉터리에 풀고 `index.html`을 확인한 뒤 `releases/<버전>/`에 저장합니다. 마지막에 `current` 링크를 원자적으로 교체하므로 서버 재시작 없이 새 웹이 반영됩니다. 이전 버전은 PVC에 보관합니다. 롤백하려면 이전에 배포한 ZIP 원본을 같은 명령에 전달합니다. 동일 버전의 다른 ZIP은 거부하므로 웹 내용이 바뀌면 `web/package.json`의 버전을 올립니다. 서버와 웹이 함께 사용하는 API가 바뀐 경우에는 호환되는 버전 조합을 선택합니다.
+
 ## CircleCI 빌드와 이미지 게시
 
-CircleCI에 `rouddy/stock` GitHub 저장소를 연결하고 GitHub 푸시 트리거를 설정합니다. 프로젝트 환경 변수 `DOCKERHUB_TOKEN`에는 `rouddy` 계정의 쓰기 권한이 있는 Docker Hub 액세스 토큰을 등록합니다. 빌드는 `master` 브랜치에서만 실행합니다. `web/package.json`의 `version`을 읽어 이미지에 포함하는 React 파일을 `stock-web_{version}.zip`으로 묶고 빌드 잡의 **Artifacts**에 저장합니다.
+CircleCI에 `rouddy/stock` GitHub 저장소를 연결하고 GitHub 푸시 트리거를 설정합니다. 프로젝트 환경 변수 `DOCKERHUB_TOKEN`에는 `rouddy` 계정의 쓰기 권한이 있는 Docker Hub 액세스 토큰을 등록합니다. 빌드는 `master` 브랜치에서만 실행합니다. `web/package.json`의 `version`을 읽어 React 빌드 결과를 `stock-web_{version}.zip`으로 묶고 빌드 잡의 **Artifacts**에 저장합니다.
 
-Docker Hub에는 `linux/amd64`와 `linux/arm64` 이미지를 `rouddy/stock:<version>` 태그 하나로 게시합니다. 태그는 `server/Cargo.toml`의 `[package].version`을 사용하며, 같은 버전을 다시 게시하면 해당 태그가 갱신됩니다. CI에서 게시한 이미지를 배포하려면 `app/kustomization.yaml`의 `newTag`에 이 버전을 넣고 `k8s/scripts/deploy.sh`를 실행합니다.
+Docker Hub에는 `linux/amd64`와 `linux/arm64` 이미지를 `rouddy/stock:<version>` 태그 하나로 게시합니다. 태그는 `server/Cargo.toml`의 `[package].version`을 사용하며, 이미 게시된 서버 태그는 건너뜁니다. 서버 변경을 릴리스할 때는 Cargo 패키지 버전과 잠금 파일을 함께 갱신합니다. CI에서 게시한 이미지를 배포하려면 `app/kustomization.yaml`의 `newTag`에 이 버전을 넣고 `k8s/scripts/deploy.sh`를 실행합니다.
 
 ## 데이터 보관과 백업
 

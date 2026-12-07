@@ -27,6 +27,19 @@ spec:
         fsGroupChangePolicy: OnRootMismatch
         seccompProfile:
           type: RuntimeDefault
+      initContainers:
+        - name: wait-for-web
+          image: busybox:1.37
+          command: ["sh", "-ec", "until test -s /app/web/current/index.html; do sleep 2; done"]
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+          volumeMounts:
+            - name: web
+              mountPath: /app/web
+              readOnly: true
       containers:
         - name: server
           image: stock-server
@@ -38,6 +51,8 @@ spec:
             - configMapRef:
                 name: stock-config
           env:
+            - name: ROCKET_STATIC_DIR
+              value: /app/web/current
             - name: ROCKET_GOOGLE_CLIENT_ID
               valueFrom:
                 secretKeyRef:
@@ -61,6 +76,9 @@ spec:
                   key: ROCKET_LEGACY_OWNER_EMAIL
                   optional: true
           volumeMounts:
+            - name: web
+              mountPath: /app/web
+              readOnly: true
             - name: data
               mountPath: /data
             - name: tmp
@@ -92,6 +110,9 @@ spec:
             capabilities:
               drop: [ALL]
       volumes:
+        - name: web
+          persistentVolumeClaim:
+            claimName: stock-web
         - name: data
           persistentVolumeClaim:
             claimName: stock-data

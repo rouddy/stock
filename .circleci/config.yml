@@ -20,6 +20,13 @@ jobs:
             image_tag="$(python3 -c 'import tomllib; print(tomllib.load(open("server/Cargo.toml", "rb"))["package"]["version"])')"
             : "${DOCKERHUB_TOKEN:?Set DOCKERHUB_TOKEN in CircleCI project settings}"
             printf '%s' "$DOCKERHUB_TOKEN" | docker login --username rouddy --password-stdin
+            if manifest=$(docker buildx imagetools inspect "$DOCKER_IMAGE:$image_tag" 2>&1); then
+              echo "Server image $DOCKER_IMAGE:$image_tag is already published."
+              exit 0
+            elif [[ "$manifest" != *"not found"* && "$manifest" != *"manifest unknown"* ]]; then
+              echo "$manifest" >&2
+              exit 1
+            fi
             docker buildx build --builder stock-ci --platform linux/amd64,linux/arm64 \
               --build-arg RUST_BUILD_PLATFORM=linux/amd64 \
               --file k8s/docker/Dockerfile --tag "$DOCKER_IMAGE:$image_tag" --push .

@@ -38,12 +38,11 @@ RUN apt-get update \
     && install -d -o stock -g stock /data
 WORKDIR /app
 COPY --from=server-build /stock-portfolio /usr/local/bin/stock-portfolio
-COPY --from=web-dist / /app/web/
 COPY server/Rocket.toml ./Rocket.toml
 
 ENV ROCKET_ADDRESS=0.0.0.0 \
     ROCKET_DATABASE_PATH=/data/portfolio.db \
-    ROCKET_STATIC_DIR=/app/web
+    ROCKET_STATIC_DIR=/app/web/current
 USER 10001:10001
 EXPOSE 8000
 ENTRYPOINT ["/usr/local/bin/stock-portfolio"]

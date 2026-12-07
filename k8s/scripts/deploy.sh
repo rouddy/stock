@@ -16,6 +16,7 @@ if [[ "$secret_status" != ready ]]; then
 fi
 
 kubectl apply -f "$k8s_dir/setup/storage.yaml"
+kubectl apply -f "$k8s_dir/setup/web-storage.yaml"
 kubectl apply -k "$k8s_dir/app"
 kubectl -n stock rollout status deployment/stock --timeout=5m
 kubectl -n stock wait --for=create certificate/stock-tls --timeout=90s
