@@ -81,7 +81,7 @@ impl<'r> FromRequest<'r> for User {
     }
 }
 
-fn random() -> Result<String> {
+pub(crate) fn random() -> Result<String> {
     let mut bytes = [0u8; 32];
     SystemRandom::new()
         .fill(&mut bytes)
@@ -89,7 +89,7 @@ fn random() -> Result<String> {
     Ok(URL_SAFE_NO_PAD.encode(bytes))
 }
 
-fn hash(value: &str) -> String {
+pub(crate) fn hash(value: &str) -> String {
     URL_SAFE_NO_PAD.encode(digest::digest(&digest::SHA256, value.as_bytes()))
 }
 
@@ -132,7 +132,7 @@ async fn revoke_mcp_token(user: User, db: &State<DatabaseConnection>) -> Result<
     Ok(Status::NoContent)
 }
 
-fn cookie(name: &'static str, value: String, cfg: &AppConfig, seconds: i64) -> Cookie<'static> {
+pub(crate) fn cookie(name: &'static str, value: String, cfg: &AppConfig, seconds: i64) -> Cookie<'static> {
     Cookie::build((name, value))
         .path("/")
         .http_only(true)
@@ -146,12 +146,12 @@ fn callback(cfg: &AppConfig) -> String {
     format!("{}/api/auth/google/callback", cfg.public_url.trim_end_matches('/'))
 }
 
-fn configured(cfg: &AppConfig) -> bool {
+pub(crate) fn configured(cfg: &AppConfig) -> bool {
     !cfg.google_client_id.trim().is_empty() && !cfg.google_client_secret.trim().is_empty()
 }
 
-#[get("/auth/google")]
-fn google(cfg: &State<AppConfig>, jar: &CookieJar<'_>) -> Result<Redirect, HttpError> {
+#[get("/auth/google?<mcp>")]
+fn google(cfg: &State<AppConfig>, jar: &CookieJar<'_>, mcp: Option<bool>) -> Result<Redirect, HttpError> {
     if !configured(cfg) {
         return Err((
             Status::ServiceUnavailable,
@@ -171,7 +171,14 @@ fn google(cfg: &State<AppConfig>, jar: &CookieJar<'_>) -> Result<Redirect, HttpE
         ("code_challenge_method", "S256"),
         ("prompt", "select_account"),
     ]);
-    jar.add(cookie(FLOW, format!("{state}.{verifier}"), cfg, 600));
+    let mut flow = format!("{state}.{verifier}");
+    if mcp == Some(true) {
+        let pending = jar.get(crate::mcp_oauth::PENDING_COOKIE)
+            .ok_or((Status::BadRequest, "MCP 연결을 다시 시작하세요".into()))?;
+        flow.push('.');
+        flow.push_str(&hash(pending.value()));
+    }
+    jar.add(cookie(FLOW, flow, cfg, 600));
     Ok(Redirect::to(url.to_string()))
 }
 
@@ -298,11 +305,23 @@ async fn google_callback(
 ) -> Result<Redirect, HttpError> {
     let flow = jar.get(FLOW).and_then(|c| c.value().split_once('.'));
     let (expected, verifier) = flow.ok_or((Status::BadRequest, "로그인을 다시 시작하세요".into()))?;
+    let (verifier, mcp_request) = match verifier.split_once('.') {
+        Some((verifier, pending)) => (verifier, Some(pending)),
+        None => (verifier, None),
+    };
     if Some(expected) != params.state || !configured(cfg) {
         return Err((Status::BadRequest, "로그인 요청이 일치하지 않습니다".into()));
     }
     jar.remove(Cookie::build(FLOW).path("/"));
+    if let Some(pending) = mcp_request
+        && jar.get(crate::mcp_oauth::PENDING_COOKIE).is_none_or(|c| hash(c.value()) != pending)
+    {
+        return Err((Status::BadRequest, "MCP 연결을 다시 시작하세요".into()));
+    }
     if params.error.is_some() {
+        if mcp_request.is_some() {
+            return crate::mcp_oauth::cancel_login(cfg, db, jar).await;
+        }
         return Ok(Redirect::to("/?signin=cancelled"));
     }
     let code = params.code.ok_or((Status::BadRequest, "인증 코드가 없습니다".into()))?;
@@ -316,7 +335,7 @@ async fn google_callback(
         .await
         .map_err(internal)?;
     jar.add(cookie(SESSION, token, cfg, WEEK));
-    Ok(Redirect::to("/"))
+    Ok(Redirect::to(if mcp_request.is_some() { "/oauth/consent" } else { "/" }))
 }
 
 #[post("/auth/logout")]
@@ -461,8 +480,13 @@ mod tests {
             .manage(db)
             .mount("/api", routes());
         let client = Client::tracked(app).await.unwrap();
-        for verified in [false, true] {
-            let start = client.get("/api/auth/google").dispatch().await;
+        for (verified, mcp) in [(false, false), (true, false), (true, true)] {
+            let pending = Cookie::new(crate::mcp_oauth::PENDING_COOKIE, "test-pending");
+            let start = if mcp {
+                client.get("/api/auth/google?mcp=true").cookie(pending.clone())
+            } else {
+                client.get("/api/auth/google")
+            }.dispatch().await;
             let url = reqwest::Url::parse(start.headers().get_one("Location").unwrap()).unwrap();
             let params: std::collections::HashMap<_, _> = url.query_pairs().collect();
             let callback = format!("/api/auth/google/callback?state={}&code=fixture-code", params["state"]);
@@ -517,13 +541,19 @@ mod tests {
                     stream.write_all(response.as_bytes()).await.unwrap();
                 }
             };
+            let request = if mcp {
+                client.get(callback.clone()).cookie(pending)
+            } else {
+                client.get(callback.clone())
+            };
             let (res, ()) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
-                tokio::join!(client.get(callback.clone()).dispatch(), exchange)
+                tokio::join!(request.dispatch(), exchange)
             })
             .await
             .unwrap();
             if verified {
                 assert_eq!(res.status(), Status::SeeOther);
+                assert_eq!(res.headers().get_one("Location"), Some(if mcp { "/oauth/consent" } else { "/" }));
                 assert_eq!(res.cookies().get(SESSION).unwrap().http_only(), Some(true));
                 let session: Value = client
                     .get("/api/auth/session")

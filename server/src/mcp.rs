@@ -41,7 +41,7 @@ fn error_response(id: Value, code: i64, message: &str) -> Value {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Transport {
-    Http,
+    Http { oauth: bool },
     Stdio,
 }
 
@@ -636,8 +636,15 @@ fn tool_definitions(transport: Transport) -> Vec<Value> {
             "annotations": write(false, true),
         }),
     ];
-    if transport == Transport::Http {
+    if let Transport::Http { oauth } = transport {
         tools.retain(|tool| tool["name"] != LOCAL_XLSX_TOOL);
+        if oauth {
+            let schemes = json!([{ "type": "oauth2", "scopes": [crate::mcp_oauth::SCOPE] }]);
+            for tool in &mut tools {
+                tool["securitySchemes"] = schemes.clone();
+                tool["_meta"]["securitySchemes"] = schemes.clone();
+            }
+        }
     }
     tools
 }

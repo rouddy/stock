@@ -21,6 +21,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/005_kb_connection.sql"),
     include_str!("../migrations/006_members.sql"),
     include_str!("../migrations/007_mcp_tokens.sql"),
+    include_str!("../migrations/008_mcp_oauth.sql"),
 ];
 
 #[derive(Clone, serde::Deserialize)]
@@ -131,7 +132,7 @@ async fn mysql_pool(url: &Url) -> Result<DatabaseConnection> {
                 })
             })
         });
-    Ok(Database::connect(options).await.context("MySQL 연결 실패")?)
+    Database::connect(options).await.context("MySQL 연결 실패")
 }
 
 async fn migrate_mysql(db: &DatabaseConnection, personal: bool) -> Result<()> {
@@ -143,33 +144,44 @@ async fn migrate_mysql(db: &DatabaseConnection, personal: bool) -> Result<()> {
             "SELECT version FROM schema_migrations WHERE version=1",
         ))
         .await?;
-    if applied.is_some() {
-        return Ok(());
-    }
-
-    db.execute_unprepared(include_str!("../migrations/mysql/001_init.sql"))
-        .await?;
-    // DDL is retryable. Publish the version and initial data together under the unique version key.
-    let txn = db.begin().await?;
-    if txn
-        .execute_unprepared("INSERT IGNORE INTO schema_migrations VALUES (1)")
-        .await?
-        .rows_affected()
-        == 1
-    {
-        txn.execute_unprepared(
-            "INSERT INTO settings (id) VALUES (1);
-            INSERT INTO fx_rates (currency,rate) VALUES ('KRW',1);
-            INSERT INTO asset_classes (code,name,sort_order) VALUES
-            ('equity','주식 위험자산',1),('cash','현금',2),('bond','채권',4)",
-        )
-        .await?;
-        if !personal {
-            txn.execute_unprepared("INSERT INTO asset_classes (code,name,sort_order) VALUES ('gold','금',3)")
-                .await?;
+    if applied.is_none() {
+        db.execute_unprepared(include_str!("../migrations/mysql/001_init.sql"))
+            .await?;
+        // 초기 데이터와 버전은 같은 트랜잭션으로 기록한다.
+        let txn = db.begin().await?;
+        if txn
+            .execute_unprepared("INSERT IGNORE INTO schema_migrations VALUES (1)")
+            .await?
+            .rows_affected()
+            == 1
+        {
+            txn.execute_unprepared(
+                "INSERT INTO settings (id) VALUES (1);
+                INSERT INTO fx_rates (currency,rate) VALUES ('KRW',1);
+                INSERT INTO asset_classes (code,name,sort_order) VALUES
+                ('equity','주식 위험자산',1),('cash','현금',2),('bond','채권',4)",
+            )
+            .await?;
+            if !personal {
+                txn.execute_unprepared("INSERT INTO asset_classes (code,name,sort_order) VALUES ('gold','금',3)")
+                    .await?;
+            }
         }
+        txn.commit().await?;
     }
-    txn.commit().await?;
+    if !personal
+        && db.query_one_raw(Statement::from_string(
+            DbBackend::MySql,
+            "SELECT version FROM schema_migrations WHERE version=2",
+        ))
+        .await?
+        .is_none()
+    {
+        db.execute_unprepared(include_str!("../migrations/mysql/002_mcp_oauth.sql"))
+            .await?;
+        db.execute_unprepared("INSERT IGNORE INTO schema_migrations VALUES (2)")
+            .await?;
+    }
     Ok(())
 }
 

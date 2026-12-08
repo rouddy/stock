@@ -17,6 +17,7 @@ mod db;
 mod entity;
 mod graphql;
 mod mcp;
+mod mcp_oauth;
 mod model;
 mod ops;
 mod seed;

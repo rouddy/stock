@@ -52,7 +52,8 @@ async fn mysql_family_and_tokens() {
     check_family(client, owner).await;
     // Reconnect to verify migration replay and persistent member routing.
     let (client, owner) = super::tests::client_for(target, dir.path(), false).await;
-    super::tests::check_token_lifecycle(&client, owner).await;
+    super::tests::check_token_lifecycle(&client, owner.clone()).await;
+    super::mcp_oauth_tests::check_oauth(&client, owner).await;
 }
 
 async fn check_family(client: Client, parent: Session) {
