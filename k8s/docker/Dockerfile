@@ -1,15 +1,5 @@
 # syntax=docker/dockerfile:1
 ARG RUST_BUILD_PLATFORM=$TARGETPLATFORM
-FROM --platform=$BUILDPLATFORM node:24-bookworm-slim AS web-build
-WORKDIR /build
-COPY web/package.json web/package-lock.json ./
-RUN --mount=type=cache,target=/root/.npm npm ci
-COPY web/ ./
-RUN npm run build
-
-FROM scratch AS web-dist
-COPY --from=web-build /build/dist/ /
-
 FROM --platform=$RUST_BUILD_PLATFORM rust:1.95-trixie AS server-build
 ARG RUST_BUILD_PLATFORM
 ARG TARGETARCH
