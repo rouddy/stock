@@ -24,7 +24,7 @@ use crate::graphql::{self, AppSchema};
 use crate::{
     auth,
     family::{Editable, Portfolios, Scope},
-    mcp, ops, summary,
+    mcp, mcp_oauth, ops, summary,
 };
 
 #[derive(Clone, Deserialize)]
@@ -47,6 +47,8 @@ pub struct AppConfig {
     pub legacy_owner_email: Option<String>,
     #[serde(default)]
     pub mcp_allowed_origins: Vec<String>,
+    #[serde(default)]
+    pub mcp_oauth_redirect_uris: Vec<String>,
 }
 
 fn default_public_url() -> String {
@@ -418,7 +420,9 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 }
 
 fn bearer<'r>(req: &'r Request<'_>) -> Option<&'r str> {
-    req.headers().get_one("Authorization")?.strip_prefix("Bearer ").filter(|token| !token.is_empty())
+    let (scheme, token) = req.headers().get_one("Authorization")?.split_once(' ')?;
+    let token = token.trim_start_matches(' ');
+    (scheme.eq_ignore_ascii_case("Bearer") && !token.is_empty()).then_some(token)
 }
 
 #[rocket::async_trait]
@@ -453,7 +457,12 @@ impl<'r> FromRequest<'r> for McpAccess {
             return Outcome::Error((Status::Unauthorized, "HTTP MCP 토큰이 필요합니다".into()));
         };
         let db = req.rocket().state::<DatabaseConnection>().unwrap();
-        match auth::mcp_user(db, token).await {
+        let user = if token.strip_prefix("stock_at_").is_some_and(|value| value.len() == 43) {
+            mcp_oauth::user(cfg, db, token).await
+        } else {
+            auth::mcp_user(db, token).await
+        };
+        match user {
             Ok(Some(user)) => Outcome::Success(Self(user)),
             Ok(None) => Outcome::Error((Status::Unauthorized, "토큰을 확인하세요".into())),
             Err(error) => Outcome::Error(auth::internal(error)),
@@ -539,6 +548,7 @@ impl<'r> Responder<'r, 'static> for McpResponse {
 #[post("/mcp", data = "<data>")]
 async fn mcp_post(
     access: McpAccess,
+    cfg: &State<AppConfig>,
     stores: &State<Portfolios>,
     data: Data<'_>,
 ) -> McpResponse {
@@ -554,7 +564,8 @@ async fn mcp_post(
             return McpResponse::Error(status, message);
         }
     };
-    match mcp::handle_raw(&store.db, Some(&store.kb), &body, mcp::Transport::Http).await {
+    let transport = mcp::Transport::Http { oauth: mcp_oauth::issuer(cfg).is_some() };
+    match mcp::handle_raw(&store.db, Some(&store.kb), &body, transport).await {
         Some(json) => McpResponse::Json(json),
         None => McpResponse::Accepted,
     }
@@ -596,9 +607,19 @@ pub fn build(figment: Figment, config: AppConfig, db: DatabaseConnection) -> Roc
             "개인 데이터 캐시 제한",
             |req, res| {
                 Box::pin(async move {
-                    if req.uri().path().starts_with("/api/") {
+                    let path = req.uri().path().as_str();
+                    let mcp = path.trim_end_matches('/') == "/mcp";
+                    if path.starts_with("/api/") || path.starts_with("/oauth/") || mcp {
                         res.set_raw_header("Cache-Control", "no-store");
                         res.set_raw_header("Referrer-Policy", "no-referrer");
+                    }
+                    if path.starts_with("/oauth/") {
+                        res.set_raw_header("Pragma", "no-cache");
+                        res.set_raw_header("Content-Security-Policy", "default-src 'none'; frame-ancestors 'none'; base-uri 'none'");
+                    }
+                    if mcp && res.status() == Status::Unauthorized {
+                        let cfg = req.rocket().state::<AppConfig>().unwrap();
+                        res.set_raw_header("WWW-Authenticate", mcp_oauth::challenge(cfg, bearer(req).is_some()));
                     }
                 })
             },
@@ -632,7 +653,8 @@ pub fn build(figment: Figment, config: AppConfig, db: DatabaseConnection) -> Roc
                 save_stocks_allocation
             ],
         )
-        .mount("/", routes![mcp_post, mcp_get, mcp_delete]);
+        .mount("/", routes![mcp_post, mcp_get, mcp_delete])
+        .mount("/", mcp_oauth::routes());
 
     if static_dir.join("index.html").is_file() {
         rocket.mount("/", FileServer::from(static_dir))
@@ -685,6 +707,7 @@ mod tests {
             static_dir: PathBuf::from("../web/dist"),
             xlsx_path_import_token: None,
             mcp_allowed_origins: Vec::new(),
+            mcp_oauth_redirect_uris: Vec::new(),
             legacy_owner_email: Some("owner@example.com".into()),
             google_client_id: "test-client".into(),
             google_client_secret: "test-secret".into(),
@@ -1117,3 +1140,7 @@ mod tests {
 #[cfg(test)]
 #[path = "family_tests.rs"]
 mod family_tests;
+
+#[cfg(test)]
+#[path = "mcp_oauth_tests.rs"]
+mod mcp_oauth_tests;

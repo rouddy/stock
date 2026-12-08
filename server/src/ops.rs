@@ -2107,7 +2107,7 @@ mod tests {
             .unwrap()
             .try_get_by_index(0)
             .unwrap();
-        assert_eq!(ver, 7);
+        assert_eq!(ver, 8);
 
         let stocks = model::load_stocks(&db).await.unwrap();
         let holdings = model::load_holdings(&db).await.unwrap();

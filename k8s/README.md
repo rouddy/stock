@@ -48,7 +48,15 @@ kubectl -n stock get pods,pvc,ingress,certificate
 kubectl -n stock logs deployment/stock
 ```
 
-배포 후 Google로 로그인하고 **설정 → MCP 토큰**에서 계정별 HTTP MCP 토큰을 발급합니다. 토큰 해시는 선택한 기본 데이터베이스에 저장됩니다. 기존 공용 MCP 토큰을 사용하던 클라이언트에는 새 계정 토큰을 등록합니다.
+OAuth를 포함한 서버 이미지를 배포한 뒤 ChatGPT에서 `https://stock.ster.pe.kr/mcp`를 **OAuth**로 연결합니다. stock의 Google 계정으로 로그인한 뒤 연결을 승인합니다. 클라이언트 등록 방식이 표시되면 **동적 클라이언트 등록(DCR)**을 선택합니다. [MCP 연결 안내](../docs/mcp.md#chatgpt-커스텀-mcp-앱)
+
+```bash
+curl -fsS https://stock.ster.pe.kr/.well-known/oauth-protected-resource/mcp
+curl -fsS https://stock.ster.pe.kr/.well-known/oauth-authorization-server
+curl -sSI https://stock.ster.pe.kr/mcp
+```
+
+마지막 요청의 `401` 응답에 `WWW-Authenticate` 헤더와 OAuth 리소스 메타데이터 주소가 표시됩니다. 수동 토큰을 사용하는 클라이언트는 **설정 → MCP 토큰**에서 계정별 토큰을 발급받습니다.
 
 ## DB 선택 및 기존 배포 업데이트
 

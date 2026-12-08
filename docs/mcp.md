@@ -46,6 +46,12 @@ claude mcp add portfolio -- /절대경로/stock/server/target/release/stock-port
 
 등록 후 Claude Code에서 `/mcp`로 연결 상태와 도구 목록을 확인할 수 있습니다.
 
+### ChatGPT 커스텀 MCP 앱
+
+ChatGPT에서 커스텀 MCP 서버를 추가할 때 서버 URL을 `https://stock.ster.pe.kr/mcp`로 지정하고 인증 방식으로 **OAuth**를 선택합니다. 클라이언트 등록 방식이 표시되면 **동적 클라이언트 등록(DCR)**을 선택하세요. 클라이언트 ID와 시크릿은 비워 둡니다. 연결 과정에서 stock의 Google 계정으로 로그인하고, 연결 승인 화면에 표시된 계정을 확인한 다음 도구를 검색합니다.
+
+운영에서는 `ROCKET_PUBLIC_URL`을 사용자가 접속하는 HTTPS 주소로 설정합니다. 기존 Google 로그인 콜백은 `<public_url>/api/auth/google/callback`입니다. [ChatGPT 커스텀 MCP 설정 안내](https://developers.openai.com/api/docs/guides/custom-mcp-server)
+
 ### 2.2 Claude Desktop
 
 `claude_desktop_config.json`:
@@ -112,10 +118,12 @@ curl -s -H "Authorization: Bearer <token>" -X POST http://127.0.0.1:8000/mcp \
 | 설정 ([server/Rocket.toml](../server/Rocket.toml)) | 환경 변수 | 동작 |
 |---|---|---|
 | `mcp_allowed_origins = ["https://..."]` | `ROCKET_MCP_ALLOWED_ORIGINS='["https://..."]'` | localhost 외에 허용할 브라우저 Origin (정확히 일치) |
+| `mcp_oauth_redirect_uris = ["https://.../callback"]` | `ROCKET_MCP_OAUTH_REDIRECT_URIS='["https://.../callback"]'` | 추가 MCP OAuth 클라이언트의 콜백 주소 (정확히 일치). ChatGPT 콜백은 기본 허용 |
 
 - **Origin 검사**(DNS rebinding 방지): `Origin` 헤더가 있는 요청은 호스트가 `localhost`, `127.0.0.1`, `[::1]`(포트 무관)이거나
   `mcp_allowed_origins`에 있을 때만 받고, 아니면 `403`을 응답합니다. CLI 클라이언트처럼 `Origin`을 보내지 않으면 검사하지 않습니다.
-- Google 로그인 후 **설정 → MCP 토큰**에서 발급하고 `Authorization: Bearer <token>`으로 전달합니다. 토큰은 발급 시 한 번 표시되고, 서버에는 해시만 저장합니다. 계정마다 활성 토큰은 하나이며 재발급이나 폐기 후 기존 토큰으로 요청하면 `401`을 반환합니다.
+- **OAuth 2.1**은 Google 로그인과 계정별 연결 승인을 거쳐 토큰을 발급합니다. 서버는 `/.well-known/oauth-protected-resource/mcp`와 `/.well-known/oauth-authorization-server`에서 탐색 정보를 제공하고, 인가 코드 교환 시 PKCE S256과 `/mcp` 리소스 일치를 확인합니다. 액세스 토큰은 최대 1시간, 갱신 토큰은 최초 발급부터 최대 30일 유효합니다. OAuth 클라이언트에서 `/oauth/revoke`로 연결 토큰을 폐기할 수 있습니다.
+- **직접 발급 토큰**은 Google 로그인 후 **설정 → MCP 토큰**에서 발급하고 `Authorization: Bearer <token>`으로 전달합니다. 토큰은 발급 시 한 번 표시되고, 서버에는 해시만 저장합니다. 계정마다 활성 수동 토큰은 하나이며 재발급이나 폐기 후 기존 토큰으로 요청하면 `401`을 반환합니다.
 - HTTP MCP는 토큰 소유자의 원장과 KB 연결을 사용합니다. 가족 통합 화면에서 다른 구성원의 원장을 볼 수 있는 계정도 HTTP MCP에서는 자기 원장만 사용합니다. 기존 공용 토큰을 쓰던 클라이언트는 계정별 토큰으로 교체합니다. 외부망에서 연결할 때는 HTTPS를 사용하세요.
 
 ### 3.3 stdio

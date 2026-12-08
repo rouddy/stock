@@ -6,3 +6,4 @@
 
 *.kb-key
 /server/data/*.members/
+/example
