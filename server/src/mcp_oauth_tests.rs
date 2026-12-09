@@ -91,6 +91,10 @@ async fn authorize_code(
         .dispatch()
         .await;
     assert_eq!(prompt.status(), Status::Ok);
+    assert_eq!(
+        prompt.headers().get_one("Referrer-Policy"),
+        Some("same-origin")
+    );
     let prompt = prompt.into_string().await.unwrap();
     assert!(prompt.contains("mcp-member@example.com"));
     assert!(prompt.contains(&callback.replace('&', "&amp;")));
@@ -98,14 +102,25 @@ async fn authorize_code(
         .post("/oauth/consent")
         .cookie(member.clone())
         .header(ContentType::Form)
+        .header(Header::new("Origin", ISSUER))
         .body("csrf=wrong&approve=true")
         .dispatch()
         .await;
     assert_eq!(invalid_consent.status(), Status::Forbidden);
+    let invalid_origin = client
+        .post("/oauth/consent")
+        .cookie(member.clone())
+        .header(ContentType::Form)
+        .header(Header::new("Origin", "null"))
+        .body(form(&[("csrf", &csrf), ("approve", "true")]))
+        .dispatch()
+        .await;
+    assert_eq!(invalid_origin.status(), Status::Forbidden);
     let approval = client
         .post("/oauth/consent")
         .cookie(member.clone())
         .header(ContentType::Form)
+        .header(Header::new("Origin", ISSUER))
         .body(form(&[
             ("csrf", &csrf),
             ("approve", if approve { "true" } else { "false" }),
@@ -113,6 +128,10 @@ async fn authorize_code(
         .dispatch()
         .await;
     assert_eq!(approval.status(), Status::SeeOther);
+    assert_eq!(
+        approval.headers().get_one("Referrer-Policy"),
+        Some("no-referrer")
+    );
     let redirect = Url::parse(approval.headers().get_one("Location").unwrap()).unwrap();
     let params: std::collections::HashMap<_, _> = redirect.query_pairs().collect();
     assert_eq!(params["state"], "test&state");
