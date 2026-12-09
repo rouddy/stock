@@ -557,13 +557,7 @@ async fn mcp_post(
         Ok(_) => return McpResponse::Error(Status::PayloadTooLarge, "request body too large".into()),
         Err(e) => return McpResponse::Error(Status::BadRequest, e.to_string()),
     };
-    let store = match stores.open(&access.0).await {
-        Ok(store) => store,
-        Err(error) => {
-            let (status, message) = auth::internal(error);
-            return McpResponse::Error(status, message);
-        }
-    };
+    let store = stores.open(&access.0).await;
     let transport = mcp::Transport::Http { oauth: mcp_oauth::issuer(cfg).is_some() };
     match mcp::handle_raw(&store.db, Some(&store.kb), &body, transport).await {
         Some(json) => McpResponse::Json(json),
@@ -678,7 +672,6 @@ mod tests {
         let token = auth::sign_in(
             app.state().unwrap(),
             app.state().unwrap(),
-            app.state().unwrap(),
             sub,
             email,
         )
@@ -699,7 +692,7 @@ mod tests {
     {
         let db = target.connect().await.expect("임시 DB 열기");
         if seed {
-            crate::seed::seed_example(&db, true).await.expect("시드 입력");
+            crate::seed::seed_example(&crate::portfolio_db::PortfolioDb::default_portfolio(db.clone()), true).await.expect("시드 입력");
         }
         let cfg = AppConfig {
             database_path: target,
@@ -848,7 +841,7 @@ mod tests {
         let path = dir.path().join("kb.db");
         let (figment, cfg) = crate::load_config(Some(path.clone())).unwrap();
         let db = crate::db::connect(&path).await.unwrap();
-        let client = Client::tracked(build(figment, cfg, db)).await.unwrap();
+        let client = Client::tracked(build(figment, cfg, db.conn)).await.unwrap();
         let session = login(&client, "member", "test@example.com").await;
         let token = issue_token(&client, &session).await;
         assert_eq!(

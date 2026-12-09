@@ -9,11 +9,11 @@ use anyhow::{Context, Result, anyhow, bail};
 use async_graphql::SimpleObject;
 use sea_orm::ActiveValue::{NotSet, Set};
 use sea_orm::{
-    ActiveModelTrait, ColumnTrait, ConnectionTrait, DatabaseConnection, EntityTrait, QueryFilter, QueryOrder,
-    TransactionTrait,
+    ActiveModelTrait, ColumnTrait, ConnectionTrait, DatabaseTransaction, EntityTrait, QueryFilter, QueryOrder,
 };
 use serde::{Deserialize, Deserializer, Serialize};
 
+use crate::portfolio_db::{LocalId, PortfolioDb};
 use crate::entity::{
     account, asset_class, fx_rate, holding, sector, sector_change, sector_group, sector_group_member, settings, stock,
 };
@@ -90,11 +90,11 @@ fn opt_text(s: Option<String>) -> Option<String> {
     s.map(|v| v.trim().to_string()).filter(|v| !v.is_empty())
 }
 
-async fn find_sector<C: ConnectionTrait>(db: &C, name: &str) -> Result<Option<Sector>> {
+async fn find_sector<C: ConnectionTrait>(db: &PortfolioDb<C>, name: &str) -> Result<Option<Sector>> {
     Ok(model::load_sectors(db).await?.into_iter().find(|s| s.name.eq_ignore_ascii_case(name.trim())))
 }
 
-async fn require_sector<C: ConnectionTrait>(db: &C, name: &str) -> Result<Sector> {
+async fn require_sector<C: ConnectionTrait>(db: &PortfolioDb<C>, name: &str) -> Result<Sector> {
     let sectors = model::load_sectors(db).await?;
     sectors.iter().find(|s| s.name.eq_ignore_ascii_case(name.trim())).cloned().ok_or_else(|| {
         anyhow!(
@@ -104,8 +104,8 @@ async fn require_sector<C: ConnectionTrait>(db: &C, name: &str) -> Result<Sector
     })
 }
 
-async fn stock_names_where<C: ConnectionTrait>(db: &C, filter: sea_orm::Condition) -> Result<Vec<String>> {
-    Ok(stock::Entity::find().filter(filter).all(db).await?.into_iter().map(|s| s.name).collect())
+async fn stock_names_where<C: ConnectionTrait>(db: &PortfolioDb<C>, filter: sea_orm::Condition) -> Result<Vec<String>> {
+    Ok(stock::Entity::find().filter(stock::Column::PortfolioId.eq(db.id)).filter(filter).all(&db.conn).await?.into_iter().map(|s| s.name).collect())
 }
 
 #[derive(Debug, Serialize)]
@@ -134,11 +134,11 @@ pub struct StockInput {
     pub sector_change_reason: Option<String>,
 }
 
-pub async fn upsert_stocks(db: &DatabaseConnection, items: Vec<StockInput>) -> Result<WriteResult> {
+pub async fn upsert_stocks(db: &PortfolioDb, items: Vec<StockInput>) -> Result<WriteResult> {
     if items.is_empty() {
         bail!("stocks 배열이 비어 있습니다");
     }
-    let txn = db.begin().await?;
+    let txn = db.begin_write().await?;
     let mut ids = Vec::new();
     let mut warnings = Vec::new();
     for (idx, item) in items.into_iter().enumerate() {
@@ -157,7 +157,7 @@ pub async fn upsert_stocks(db: &DatabaseConnection, items: Vec<StockInput>) -> R
     Ok(WriteResult { ids, warnings })
 }
 
-pub(crate) async fn upsert_stock_in_txn<C: ConnectionTrait>(db: &C, input: StockInput, warnings: &mut Vec<String>) -> Result<i64> {
+pub(crate) async fn upsert_stock_in_txn(db: &PortfolioDb<DatabaseTransaction>, input: StockInput, warnings: &mut Vec<String>) -> Result<i64> {
     let all_stocks = model::load_stocks(db).await?;
     let req_symbol = input
         .symbol
@@ -288,6 +288,7 @@ pub(crate) async fn upsert_stock_in_txn<C: ConnectionTrait>(db: &C, input: Stock
 
     let ts = now();
     let mut active = stock::ActiveModel {
+        portfolio_id: Set(db.id),
         id: NotSet,
         name: Set(s.name.clone()),
         symbol: Set(s.symbol.clone()),
@@ -303,8 +304,9 @@ pub(crate) async fn upsert_stock_in_txn<C: ConnectionTrait>(db: &C, input: Stock
 
     match existing {
         None => {
+            active.id = Set(db.next_id(LocalId::Stock).await?);
             active.created_at = Set(ts);
-            Ok(active.insert(db).await?.id)
+            Ok(active.insert(&db.conn).await?.id)
         }
         Some(old) => {
             // 주 섹터 변경은 사유와 함께 이력에 남긴다 (전략 문서 3.4)
@@ -315,7 +317,8 @@ pub(crate) async fn upsert_stock_in_txn<C: ConnectionTrait>(db: &C, input: Stock
                 let sectors = model::load_sectors(db).await?;
                 let name_of = |id: Option<i64>| id.and_then(|id| sectors.iter().find(|x| x.id == id)).map(|x| x.name.clone());
                 sector_change::ActiveModel {
-                    id: NotSet,
+                    portfolio_id: Set(db.id),
+                    id: Set(db.next_id(LocalId::SectorChange).await?),
                     stock_id: Set(old.id),
                     stock_name: Set(s.name.clone()),
                     from_sector: Set(name_of(old.sector_id)),
@@ -323,26 +326,26 @@ pub(crate) async fn upsert_stock_in_txn<C: ConnectionTrait>(db: &C, input: Stock
                     reason: Set(reason),
                     changed_at: Set(ts),
                 }
-                .insert(db)
+                .insert(&db.conn)
                 .await?;
             }
             active.id = Set(old.id);
-            active.update(db).await?;
+            active.update(&db.conn).await?;
             Ok(old.id)
         }
     }
 }
 
 /// 종목을 삭제한다. 연결된 보유 잔고가 0일 때만 성공한다(보유 주식이 남아 있으면 거부).
-pub async fn delete_stocks(db: &DatabaseConnection, ids: &[i64]) -> Result<Vec<String>> {
+pub async fn delete_stocks(db: &PortfolioDb, ids: &[i64]) -> Result<Vec<String>> {
     if ids.is_empty() {
         bail!("ids 배열이 비어 있습니다");
     }
-    let txn = db.begin().await?;
+    let txn = db.begin_write().await?;
     let mut deleted = Vec::new();
     for &id in ids {
         let s = model::load_stock(&txn, id).await?.ok_or_else(|| anyhow!("id={id} 종목이 없습니다"))?;
-        let rows = holding::Entity::find().filter(holding::Column::StockId.eq(id)).all(&txn).await?;
+        let rows = holding::Entity::find().filter(holding::Column::PortfolioId.eq(txn.id)).filter(holding::Column::StockId.eq(id)).all(&txn.conn).await?;
         let nonzero: Vec<&holding::Model> = rows
             .iter()
             .filter(|h| h.market_value.abs() > 1e-9 || h.quantity.is_some_and(|q| q.abs() > 1e-9))
@@ -356,9 +359,9 @@ pub async fn delete_stocks(db: &DatabaseConnection, ids: &[i64]) -> Result<Vec<S
         }
         // 수량·평가액이 모두 0인 잔여 행이 있으면 함께 정리한 뒤 종목 삭제 (FK ON DELETE RESTRICT 충족)
         if !rows.is_empty() {
-            holding::Entity::delete_many().filter(holding::Column::StockId.eq(id)).exec(&txn).await?;
+            holding::Entity::delete_many().filter(holding::Column::PortfolioId.eq(txn.id)).filter(holding::Column::StockId.eq(id)).exec(&txn.conn).await?;
         }
-        stock::Entity::delete_by_id(id).exec(&txn).await?;
+        stock::Entity::delete_by_id((txn.id, id)).exec(&txn.conn).await?;
         deleted.push(format!("{} (id={id})", s.name));
     }
     txn.commit().await?;
@@ -382,8 +385,8 @@ pub struct StockAllocationInput {
 
 /// 종목의 자산군·주 섹터(·목표 비중) 배분만 일괄 변경한다.
 /// 보유 잔고(시세·수량·평가액)는 건드리지 않으며, 주 섹터 변경 시 사유 검증 및 변경 이력 기록 규칙을 지킨다.
-pub async fn update_stock_allocations(db: &DatabaseConnection, items: Vec<StockAllocationInput>) -> Result<WriteResult> {
-    let txn = db.begin().await?;
+pub async fn update_stock_allocations(db: &PortfolioDb, items: Vec<StockAllocationInput>) -> Result<WriteResult> {
+    let txn = db.begin_write().await?;
     let result = allocations_in_txn(&txn, items).await?;
     txn.commit().await?;
     Ok(result)
@@ -391,11 +394,11 @@ pub async fn update_stock_allocations(db: &DatabaseConnection, items: Vec<StockA
 
 /// 자녀 전용 종목의 통합 분류를 처음 저장할 때 부모 원장에 전략용 종목을 만든다.
 pub async fn update_combined_allocations(
-    db: &DatabaseConnection,
+    db: &PortfolioDb,
     mut items: Vec<StockAllocationInput>,
     combined: &model::Portfolio,
 ) -> Result<WriteResult> {
-    let txn = db.begin().await?;
+    let txn = db.begin_write().await?;
     for item in &mut items {
         if item.id >= 0 {
             continue;
@@ -416,13 +419,15 @@ pub async fn update_combined_allocations(
                 source.asset_class.clone()
             };
             let row = stock::ActiveModel {
+                portfolio_id: Set(txn.id),
+                id: Set(txn.next_id(LocalId::Stock).await?),
                 name: Set(source.name.clone()),
                 symbol: Set(source.symbol.clone()),
                 asset_class: Set(initial_class),
                 sector_id: Set(source.sector_id),
                 ..Default::default()
             }
-            .insert(&txn)
+            .insert(&txn.conn)
             .await?;
             item.id = row.id;
         }
@@ -432,7 +437,7 @@ pub async fn update_combined_allocations(
     Ok(result)
 }
 
-async fn allocations_in_txn(txn: &sea_orm::DatabaseTransaction, items: Vec<StockAllocationInput>) -> Result<WriteResult> {
+async fn allocations_in_txn(txn: &PortfolioDb<DatabaseTransaction>, items: Vec<StockAllocationInput>) -> Result<WriteResult> {
     if items.is_empty() {
         bail!("stocks 배열이 비어 있습니다");
     }
@@ -494,7 +499,8 @@ async fn allocations_in_txn(txn: &sea_orm::DatabaseTransaction, items: Vec<Stock
                 anyhow!("stocks[{idx}] ({}): 기존 종목의 주 섹터를 바꾸려면 sector_change_reason(변경 사유)이 필요합니다", old.name)
             })?;
             sector_change::ActiveModel {
-                id: NotSet,
+                portfolio_id: Set(txn.id),
+                id: Set(txn.next_id(LocalId::SectorChange).await?),
                 stock_id: Set(old.id),
                 stock_name: Set(old.name.clone()),
                 from_sector: Set(name_of_sector(old.sector_id)),
@@ -502,12 +508,13 @@ async fn allocations_in_txn(txn: &sea_orm::DatabaseTransaction, items: Vec<Stock
                 reason: Set(reason),
                 changed_at: Set(ts.clone()),
             }
-            .insert(txn)
+            .insert(&txn.conn)
             .await?;
         }
 
         if old.asset_class != ac || old.sector_id != new_sector_id || old.target_weight != new_target {
             stock::ActiveModel {
+                portfolio_id: Set(txn.id),
                 id: Set(old.id),
                 asset_class: Set(ac),
                 sector_id: Set(new_sector_id),
@@ -515,7 +522,7 @@ async fn allocations_in_txn(txn: &sea_orm::DatabaseTransaction, items: Vec<Stock
                 updated_at: Set(ts),
                 ..Default::default()
             }
-            .update(txn)
+            .update(&txn.conn)
             .await?;
         }
         ids.push(old.id);
@@ -562,11 +569,11 @@ pub struct HoldingInput {
     pub return_rate: Option<Option<f64>>,
 }
 
-pub async fn upsert_holdings(db: &DatabaseConnection, items: Vec<HoldingInput>) -> Result<WriteResult> {
+pub async fn upsert_holdings(db: &PortfolioDb, items: Vec<HoldingInput>) -> Result<WriteResult> {
     if items.is_empty() {
         bail!("holdings 배열이 비어 있습니다");
     }
-    let txn = db.begin().await?;
+    let txn = db.begin_write().await?;
     let mut ids = Vec::new();
     let mut warnings = Vec::new();
     for (idx, item) in items.into_iter().enumerate() {
@@ -586,7 +593,7 @@ pub async fn upsert_holdings(db: &DatabaseConnection, items: Vec<HoldingInput>) 
     Ok(WriteResult { ids, warnings })
 }
 
-async fn upsert_holding_in_txn<C: ConnectionTrait>(db: &C, input: HoldingInput, warnings: &mut Vec<String>) -> Result<i64> {
+async fn upsert_holding_in_txn(db: &PortfolioDb<DatabaseTransaction>, input: HoldingInput, warnings: &mut Vec<String>) -> Result<i64> {
     let existing = match input.id {
         Some(id) => Some(model::load_holding(db, id).await?.ok_or_else(|| anyhow!("id={id} 보유 내역이 없습니다"))?),
         None => None,
@@ -681,7 +688,7 @@ async fn upsert_holding_in_txn<C: ConnectionTrait>(db: &C, input: HoldingInput, 
     // 계좌
     if let Some(account_id) = input.account_id {
         if let Some(id) = account_id
-            && account::Entity::find_by_id(id).one(db).await?.is_none()
+            && account::Entity::find_by_id((db.id, id)).one(&db.conn).await?.is_none()
         {
             bail!("id={id} 계좌가 없습니다. 계좌 API(/api/accounts)로 먼저 등록하세요");
         }
@@ -692,7 +699,7 @@ async fn upsert_holding_in_txn<C: ConnectionTrait>(db: &C, input: HoldingInput, 
     if let Some(c) = &input.currency {
         h.currency = normalize_currency(c)?;
     }
-    if fx_rate::Entity::find_by_id(h.currency.clone()).one(db).await?.is_none() {
+    if fx_rate::Entity::find_by_id((db.id, h.currency.clone())).one(&db.conn).await?.is_none() {
         bail!("{} 환율이 등록되어 있지 않습니다. 먼저 시세·환율 API(/api/market-data)로 등록하세요", h.currency);
     }
 
@@ -743,6 +750,7 @@ async fn upsert_holding_in_txn<C: ConnectionTrait>(db: &C, input: HoldingInput, 
 
     let ts = now();
     let mut active = holding::ActiveModel {
+        portfolio_id: Set(db.id),
         id: NotSet,
         stock_id: Set(h.stock_id),
         owner: Set(h.owner.clone()),
@@ -761,19 +769,20 @@ async fn upsert_holding_in_txn<C: ConnectionTrait>(db: &C, input: HoldingInput, 
 
     match existing {
         None => {
+            active.id = Set(db.next_id(LocalId::Holding).await?);
             active.created_at = Set(ts);
-            Ok(active.insert(db).await?.id)
+            Ok(active.insert(&db.conn).await?.id)
         }
         Some(old) => {
             active.id = Set(old.id);
-            active.update(db).await?;
+            active.update(&db.conn).await?;
             Ok(old.id)
         }
     }
 }
 
 /// 같은 계좌에 같은 종목(stock_id)의 보유 행이 중복 등록된 경우 경고를 만든다.
-async fn same_account_holding_warnings<C: ConnectionTrait>(db: &C, saved: &[i64]) -> Result<Vec<String>> {
+async fn same_account_holding_warnings<C: ConnectionTrait>(db: &PortfolioDb<C>, saved: &[i64]) -> Result<Vec<String>> {
     let holdings = model::load_holdings(db).await?;
     let stocks = model::load_stocks(db).await?;
     let mut warnings = Vec::new();
@@ -798,16 +807,16 @@ async fn same_account_holding_warnings<C: ConnectionTrait>(db: &C, saved: &[i64]
 }
 
 /// 보유 잔고 행을 삭제한다. 소속 종목(stocks)은 유지되며 보유 0 상태의 모니터링 종목이 된다.
-pub async fn delete_holdings(db: &DatabaseConnection, ids: &[i64]) -> Result<Vec<String>> {
+pub async fn delete_holdings(db: &PortfolioDb, ids: &[i64]) -> Result<Vec<String>> {
     if ids.is_empty() {
         bail!("ids 배열이 비어 있습니다");
     }
-    let txn = db.begin().await?;
+    let txn = db.begin_write().await?;
     let stocks = model::load_stocks(&txn).await?;
     let mut names = Vec::new();
     for &id in ids {
         let h = model::load_holding(&txn, id).await?.ok_or_else(|| anyhow!("id={id} 보유 내역이 없습니다"))?;
-        holding::Entity::delete_by_id(id).exec(&txn).await?;
+        holding::Entity::delete_by_id((txn.id, id)).exec(&txn.conn).await?;
         let name = stocks.iter().find(|s| s.id == h.stock_id).map(|s| s.name.as_str()).unwrap_or("종목");
         names.push(format!("{name} (id={id})"));
     }
@@ -843,11 +852,11 @@ fn same_account(a: &Account, company: &str, number: &str) -> bool {
     a.company.eq_ignore_ascii_case(company) && account_number_key(&a.account_number) == account_number_key(number)
 }
 
-pub async fn upsert_accounts(db: &DatabaseConnection, items: Vec<AccountInput>) -> Result<Vec<i64>> {
+pub async fn upsert_accounts(db: &PortfolioDb, items: Vec<AccountInput>) -> Result<Vec<i64>> {
     if items.is_empty() {
         bail!("accounts 배열이 비어 있습니다");
     }
-    let txn = db.begin().await?;
+    let txn = db.begin_write().await?;
     let mut ids = Vec::new();
     for (idx, item) in items.into_iter().enumerate() {
         let id = upsert_account(&txn, item).await.with_context(|| format!("accounts[{idx}] 처리 실패"))?;
@@ -858,7 +867,7 @@ pub async fn upsert_accounts(db: &DatabaseConnection, items: Vec<AccountInput>) 
 }
 
 /// id가 있으면 그 계좌를, 없으면 (증권회사, 계좌번호)가 같은 계좌를 수정하고, 둘 다 없으면 새로 만든다.
-async fn upsert_account<C: ConnectionTrait>(db: &C, input: AccountInput) -> Result<i64> {
+async fn upsert_account(db: &PortfolioDb<DatabaseTransaction>, input: AccountInput) -> Result<i64> {
     let company = input.company.as_deref().map(|c| non_empty("company", c)).transpose()?;
     let number = input.account_number.as_deref().map(|n| non_empty("account_number", n)).transpose()?;
     if let Some(n) = &number
@@ -902,6 +911,7 @@ async fn upsert_account<C: ConnectionTrait>(db: &C, input: AccountInput) -> Resu
 
     let ts = now();
     let mut active = account::ActiveModel {
+        portfolio_id: Set(db.id),
         id: NotSet,
         company: Set(company),
         account_number: Set(number),
@@ -911,28 +921,29 @@ async fn upsert_account<C: ConnectionTrait>(db: &C, input: AccountInput) -> Resu
     };
     match existing_id {
         None => {
+            active.id = Set(db.next_id(LocalId::Account).await?);
             active.created_at = Set(ts);
-            Ok(active.insert(db).await?.id)
+            Ok(active.insert(&db.conn).await?.id)
         }
         Some(id) => {
             active.id = Set(id);
-            active.update(db).await?;
+            active.update(&db.conn).await?;
             Ok(id)
         }
     }
 }
 
 /// 보유 잔고가 남아 있는 계좌는 지울 수 없다 (먼저 보유 내역의 account_id를 바꾸거나 비운다)
-pub async fn delete_accounts(db: &DatabaseConnection, ids: &[i64]) -> Result<Vec<String>> {
+pub async fn delete_accounts(db: &PortfolioDb, ids: &[i64]) -> Result<Vec<String>> {
     if ids.is_empty() {
         bail!("ids 배열이 비어 있습니다");
     }
-    let txn = db.begin().await?;
+    let txn = db.begin_write().await?;
     let stocks = model::load_stocks(&txn).await?;
     let mut deleted = Vec::new();
     for &id in ids {
         let a = model::load_account(&txn, id).await?.ok_or_else(|| anyhow!("id={id} 계좌가 없습니다"))?;
-        let used_rows = holding::Entity::find().filter(holding::Column::AccountId.eq(id)).all(&txn).await?;
+        let used_rows = holding::Entity::find().filter(holding::Column::PortfolioId.eq(txn.id)).filter(holding::Column::AccountId.eq(id)).all(&txn.conn).await?;
         if !used_rows.is_empty() {
             let names: Vec<String> = used_rows
                 .iter()
@@ -950,7 +961,7 @@ pub async fn delete_accounts(db: &DatabaseConnection, ids: &[i64]) -> Result<Vec
                 names.join(", ")
             );
         }
-        account::Entity::delete_by_id(id).exec(&txn).await?;
+        account::Entity::delete_by_id((txn.id, id)).exec(&txn.conn).await?;
         deleted.push(format!("{} (id={id})", a.label()));
     }
     txn.commit().await?;
@@ -995,13 +1006,13 @@ pub struct MarketDataResult {
     pub prices: Vec<PriceUpdate>,
 }
 
-pub async fn update_market_data(db: &DatabaseConnection, input: MarketDataInput) -> Result<MarketDataResult> {
-    let txn = db.begin().await?;
+pub async fn update_market_data(db: &PortfolioDb, input: MarketDataInput) -> Result<MarketDataResult> {
+    let txn = db.begin_write().await?;
 
     if let Some(date) = &input.valuation_date {
         let date = check_date("valuation_date", date)?;
-        settings::ActiveModel { id: Set(1), valuation_date: Set(Some(date)), updated_at: Set(now()), ..Default::default() }
-            .update(&txn)
+        settings::ActiveModel { portfolio_id: Set(txn.id), valuation_date: Set(Some(date)), updated_at: Set(now()), ..Default::default() }
+            .update(&txn.conn)
             .await?;
     }
 
@@ -1016,12 +1027,12 @@ pub async fn update_market_data(db: &DatabaseConnection, input: MarketDataInput)
             }
             continue;
         }
-        let exists = fx_rate::Entity::find_by_id(currency.clone()).one(&txn).await?.is_some();
-        let active = fx_rate::ActiveModel { currency: Set(currency), rate: Set(rate), updated_at: Set(now()) };
+        let exists = fx_rate::Entity::find_by_id((txn.id, currency.clone())).one(&txn.conn).await?.is_some();
+        let active = fx_rate::ActiveModel { portfolio_id: Set(txn.id), currency: Set(currency), rate: Set(rate), updated_at: Set(now()) };
         if exists {
-            active.update(&txn).await?;
+            active.update(&txn.conn).await?;
         } else {
-            active.insert(&txn).await?;
+            active.insert(&txn.conn).await?;
         }
     }
 
@@ -1037,10 +1048,10 @@ pub async fn update_market_data(db: &DatabaseConnection, input: MarketDataInput)
                 if !stocks.iter().any(|s| s.id == sid) {
                     bail!("prices[{idx}]: stock_id={sid} 종목이 없습니다");
                 }
-                let rows: Vec<Holding> = holding::Entity::find()
+                let rows: Vec<Holding> = holding::Entity::find().filter(holding::Column::PortfolioId.eq(txn.id))
                     .filter(holding::Column::StockId.eq(sid))
                     .order_by_asc(holding::Column::Id)
-                    .all(&txn)
+                    .all(&txn.conn)
                     .await?
                     .into_iter()
                     .map(Into::into)
@@ -1056,10 +1067,10 @@ pub async fn update_market_data(db: &DatabaseConnection, input: MarketDataInput)
                     .iter()
                     .find(|s| s.symbol.as_deref().is_some_and(|x| x.eq_ignore_ascii_case(&upper)))
                     .ok_or_else(|| anyhow!("prices[{idx}]: symbol '{symbol}' 종목이 없습니다"))?;
-                let rows: Vec<Holding> = holding::Entity::find()
+                let rows: Vec<Holding> = holding::Entity::find().filter(holding::Column::PortfolioId.eq(txn.id))
                     .filter(holding::Column::StockId.eq(st.id))
                     .order_by_asc(holding::Column::Id)
-                    .all(&txn)
+                    .all(&txn.conn)
                     .await?
                     .into_iter()
                     .map(Into::into)
@@ -1081,13 +1092,14 @@ pub async fn update_market_data(db: &DatabaseConnection, input: MarketDataInput)
                 Some(q) => {
                     let mv = q * price;
                     holding::ActiveModel {
+                        portfolio_id: Set(txn.id),
                         id: Set(h.id),
                         price: Set(Some(price)),
                         market_value: Set(mv),
                         updated_at: Set(now()),
                         ..Default::default()
                     }
-                    .update(&txn)
+                    .update(&txn.conn)
                     .await?;
                     updates.push(PriceUpdate {
                         id: h.id,
@@ -1134,7 +1146,7 @@ pub struct Strategy {
     pub sector_groups: Vec<SectorGroup>,
 }
 
-pub async fn strategy<C: ConnectionTrait>(db: &C) -> Result<Strategy> {
+pub async fn strategy<C: ConnectionTrait>(db: &PortfolioDb<C>) -> Result<Strategy> {
     let asset_classes = model::load_asset_classes(db).await?;
     let sectors = model::load_sectors(db).await?;
     Ok(Strategy {
@@ -1149,7 +1161,7 @@ pub async fn strategy<C: ConnectionTrait>(db: &C) -> Result<Strategy> {
 }
 
 /// 목표 합계가 100%가 아니면 경고 문구를 돌려준다 (여러 번에 나눠 수정할 수 있도록 오류로 막지는 않는다)
-pub async fn target_sum_warnings<C: ConnectionTrait>(db: &C) -> Result<Vec<String>> {
+pub async fn target_sum_warnings<C: ConnectionTrait>(db: &PortfolioDb<C>) -> Result<Vec<String>> {
     let s = strategy(db).await?;
     let mut w = Vec::new();
     if (s.asset_class_target_sum - 100.0).abs() > 0.01 {
@@ -1171,12 +1183,12 @@ pub struct AssetClassInput {
     pub sort_order: Option<i64>,
 }
 
-async fn upsert_asset_class_in_txn<C: ConnectionTrait>(db: &C, item: AssetClassInput) -> Result<()> {
+async fn upsert_asset_class_in_txn<C: ConnectionTrait>(db: &PortfolioDb<C>, item: AssetClassInput) -> Result<()> {
     let code = item.code.trim().to_ascii_lowercase();
     if code.is_empty() || !code.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
         bail!("asset_class code는 영문 소문자/숫자/_ 만 사용할 수 있습니다 (입력: {})", item.code);
     }
-    let existing: Option<AssetClass> = asset_class::Entity::find_by_id(code.clone()).one(db).await?.map(Into::into);
+    let existing: Option<AssetClass> = asset_class::Entity::find_by_id((db.id, code.clone())).one(&db.conn).await?.map(Into::into);
     let is_new = existing.is_none();
     let mut a = match existing {
         Some(a) => a,
@@ -1185,9 +1197,9 @@ async fn upsert_asset_class_in_txn<C: ConnectionTrait>(db: &C, item: AssetClassI
             name: item.name.clone().ok_or_else(|| anyhow!("새 자산군 '{code}'에는 name이 필요합니다"))?,
             target_weight: 0.0,
             tolerance_pp: None,
-            sort_order: asset_class::Entity::find()
+            sort_order: asset_class::Entity::find().filter(asset_class::Column::PortfolioId.eq(db.id))
                 .order_by_desc(asset_class::Column::SortOrder)
-                .one(db)
+                .one(&db.conn)
                 .await?
                 .map_or(0, |m| m.sort_order)
                 + 1,
@@ -1206,6 +1218,7 @@ async fn upsert_asset_class_in_txn<C: ConnectionTrait>(db: &C, item: AssetClassI
         a.sort_order = o;
     }
     let active = asset_class::ActiveModel {
+        portfolio_id: Set(db.id),
         code: Set(a.code),
         name: Set(a.name),
         target_weight: Set(a.target_weight),
@@ -1213,14 +1226,14 @@ async fn upsert_asset_class_in_txn<C: ConnectionTrait>(db: &C, item: AssetClassI
         sort_order: Set(a.sort_order),
     };
     if is_new {
-        active.insert(db).await?;
+        active.insert(&db.conn).await?;
     } else {
-        active.update(db).await?;
+        active.update(&db.conn).await?;
     }
     Ok(())
 }
 
-async fn delete_asset_class_in_txn<C: ConnectionTrait>(db: &C, raw_code: &str) -> Result<String> {
+async fn delete_asset_class_in_txn<C: ConnectionTrait>(db: &PortfolioDb<C>, raw_code: &str) -> Result<String> {
     let code = raw_code.trim().to_ascii_lowercase();
     if code == EQUITY {
         bail!("equity(주식 위험자산)는 섹터 계산의 기준이라 삭제할 수 없습니다");
@@ -1229,16 +1242,16 @@ async fn delete_asset_class_in_txn<C: ConnectionTrait>(db: &C, raw_code: &str) -
     if !used.is_empty() {
         bail!("자산군 '{code}'에 종목이 있어 삭제할 수 없습니다: {}", used.join(", "));
     }
-    let res = asset_class::Entity::delete_by_id(code.clone()).exec(db).await?;
+    let res = asset_class::Entity::delete_by_id((db.id, code.clone())).exec(&db.conn).await?;
     if res.rows_affected == 0 {
         bail!("자산군 '{code}'이(가) 없습니다");
     }
     Ok(code)
 }
 
-async fn delete_sector_by_id_in_txn<C: ConnectionTrait>(db: &C, id: i64) -> Result<String> {
-    let sec = sector::Entity::find_by_id(id)
-        .one(db)
+async fn delete_sector_by_id_in_txn<C: ConnectionTrait>(db: &PortfolioDb<C>, id: i64) -> Result<String> {
+    let sec = sector::Entity::find_by_id((db.id, id))
+        .one(&db.conn)
         .await?
         .ok_or_else(|| anyhow!("id={id} 섹터가 없습니다"))?;
     let used = stock_names_where(db, stock::Column::SectorId.eq(sec.id).into()).await?;
@@ -1249,11 +1262,11 @@ async fn delete_sector_by_id_in_txn<C: ConnectionTrait>(db: &C, id: i64) -> Resu
             used.join(", ")
         );
     }
-    sector_group_member::Entity::delete_many()
+    sector_group_member::Entity::delete_many().filter(sector_group_member::Column::PortfolioId.eq(db.id))
         .filter(sector_group_member::Column::SectorId.eq(sec.id))
-        .exec(db)
+        .exec(&db.conn)
         .await?;
-    sector::Entity::delete_by_id(sec.id).exec(db).await?;
+    sector::Entity::delete_by_id((db.id, sec.id)).exec(&db.conn).await?;
     Ok(sec.name)
 }
 
@@ -1271,11 +1284,11 @@ pub struct SaveAssetClassesInput {
 }
 
 /// 자산군(대분류) 추가·수정·삭제를 하나의 트랜잭션으로 저장한다.
-pub async fn save_asset_classes(db: &DatabaseConnection, input: SaveAssetClassesInput) -> Result<SaveAllocationResult> {
+pub async fn save_asset_classes(db: &PortfolioDb, input: SaveAssetClassesInput) -> Result<SaveAllocationResult> {
     if input.upsert.is_empty() && input.delete.is_empty() {
         bail!("변경할 자산군 항목이 없습니다");
     }
-    let txn = db.begin().await?;
+    let txn = db.begin_write().await?;
 
     let mut deleted_codes = Vec::new();
     for raw in input.delete {
@@ -1302,11 +1315,11 @@ pub async fn save_asset_classes(db: &DatabaseConnection, input: SaveAssetClasses
     Ok(SaveAllocationResult { warnings })
 }
 
-pub async fn upsert_asset_classes(db: &DatabaseConnection, items: Vec<AssetClassInput>) -> Result<Vec<String>> {
+pub async fn upsert_asset_classes(db: &PortfolioDb, items: Vec<AssetClassInput>) -> Result<Vec<String>> {
     if items.is_empty() {
         bail!("asset_classes 배열이 비어 있습니다");
     }
-    let txn = db.begin().await?;
+    let txn = db.begin_write().await?;
     for item in items {
         upsert_asset_class_in_txn(&txn, item).await?;
     }
@@ -1352,11 +1365,11 @@ pub struct SaveSectorsInput {
 }
 
 /// 주 섹터 추가·수정(id 기준 이름 변경 포함)·삭제를 하나의 트랜잭션으로 저장한다.
-pub async fn save_sectors(db: &DatabaseConnection, input: SaveSectorsInput) -> Result<SaveAllocationResult> {
+pub async fn save_sectors(db: &PortfolioDb, input: SaveSectorsInput) -> Result<SaveAllocationResult> {
     if input.upsert.is_empty() && input.delete_ids.is_empty() {
         bail!("변경할 섹터 항목이 없습니다");
     }
-    let txn = db.begin().await?;
+    let txn = db.begin_write().await?;
 
     let mut deleted_ids = Vec::new();
     for id in input.delete_ids {
@@ -1464,16 +1477,18 @@ pub async fn save_sectors(db: &DatabaseConnection, input: SaveSectorsInput) -> R
     for (idx, (old, updated)) in updates.iter().enumerate() {
         if !old.name.eq_ignore_ascii_case(&updated.name) {
             sector::ActiveModel {
+                portfolio_id: Set(txn.id),
                 id: Set(updated.id),
                 name: Set(format!("__tmp_sector_rename_{}_{}", updated.id, idx)),
                 ..Default::default()
             }
-            .update(&txn)
+            .update(&txn.conn)
             .await?;
         }
     }
     for (_, s) in updates {
         sector::ActiveModel {
+            portfolio_id: Set(txn.id),
             id: Set(s.id),
             name: Set(s.name),
             description: Set(s.description),
@@ -1482,12 +1497,13 @@ pub async fn save_sectors(db: &DatabaseConnection, input: SaveSectorsInput) -> R
             tolerance_pp: Set(s.tolerance_pp),
             sort_order: Set(s.sort_order),
         }
-        .update(&txn)
+        .update(&txn.conn)
         .await?;
     }
     for s in inserts {
         sector::ActiveModel {
-            id: NotSet,
+            portfolio_id: Set(txn.id),
+            id: Set(txn.next_id(LocalId::Sector).await?),
             name: Set(s.name),
             description: Set(s.description),
             target_weight: Set(s.target_weight),
@@ -1495,7 +1511,7 @@ pub async fn save_sectors(db: &DatabaseConnection, input: SaveSectorsInput) -> R
             tolerance_pp: Set(s.tolerance_pp),
             sort_order: Set(s.sort_order),
         }
-        .insert(&txn)
+        .insert(&txn.conn)
         .await?;
     }
 
@@ -1504,11 +1520,11 @@ pub async fn save_sectors(db: &DatabaseConnection, input: SaveSectorsInput) -> R
     Ok(SaveAllocationResult { warnings })
 }
 
-pub async fn upsert_sectors(db: &DatabaseConnection, items: Vec<SectorInput>) -> Result<Vec<String>> {
+pub async fn upsert_sectors(db: &PortfolioDb, items: Vec<SectorInput>) -> Result<Vec<String>> {
     if items.is_empty() {
         bail!("sectors 배열이 비어 있습니다");
     }
-    let txn = db.begin().await?;
+    let txn = db.begin_write().await?;
     for item in items {
         let name = non_empty("name", &item.name)?;
         let existing = find_sector(&txn, &name).await?;
@@ -1522,9 +1538,9 @@ pub async fn upsert_sectors(db: &DatabaseConnection, items: Vec<SectorInput>) ->
                 target_weight: 0.0,
                 max_weight: None,
                 tolerance_pp: None,
-                sort_order: sector::Entity::find()
+                sort_order: sector::Entity::find().filter(sector::Column::PortfolioId.eq(txn.id))
                     .order_by_desc(sector::Column::SortOrder)
-                    .one(&txn)
+                    .one(&txn.conn)
                     .await?
                     .map_or(0, |m| m.sort_order)
                     + 1,
@@ -1555,6 +1571,7 @@ pub async fn upsert_sectors(db: &DatabaseConnection, items: Vec<SectorInput>) ->
             s.sort_order = o;
         }
         let mut active = sector::ActiveModel {
+            portfolio_id: Set(txn.id),
             id: NotSet,
             name: Set(s.name),
             description: Set(s.description),
@@ -1564,10 +1581,11 @@ pub async fn upsert_sectors(db: &DatabaseConnection, items: Vec<SectorInput>) ->
             sort_order: Set(s.sort_order),
         };
         if is_new {
-            active.insert(&txn).await?;
+            active.id = Set(txn.next_id(LocalId::Sector).await?);
+            active.insert(&txn.conn).await?;
         } else {
             active.id = Set(s.id);
-            active.update(&txn).await?;
+            active.update(&txn.conn).await?;
         }
     }
     let warnings = target_sum_warnings(&txn).await?;
@@ -1587,11 +1605,11 @@ pub struct SectorGroupInput {
     pub max_weight: Option<Option<f64>>,
 }
 
-pub async fn upsert_sector_groups(db: &DatabaseConnection, items: Vec<SectorGroupInput>) -> Result<()> {
+pub async fn upsert_sector_groups(db: &PortfolioDb, items: Vec<SectorGroupInput>) -> Result<()> {
     if items.is_empty() {
         bail!("sector_groups 배열이 비어 있습니다");
     }
-    let txn = db.begin().await?;
+    let txn = db.begin_write().await?;
     for item in items {
         let name = non_empty("name", &item.name)?;
         let groups = model::load_sector_groups(&txn).await?;
@@ -1625,6 +1643,7 @@ pub async fn upsert_sector_groups(db: &DatabaseConnection, items: Vec<SectorGrou
             g.max_weight = m.map(|v| check_weight("max_weight", v)).transpose()?;
         }
         let mut active = sector_group::ActiveModel {
+            portfolio_id: Set(txn.id),
             id: NotSet,
             name: Set(g.name),
             description: Set(g.description),
@@ -1632,15 +1651,16 @@ pub async fn upsert_sector_groups(db: &DatabaseConnection, items: Vec<SectorGrou
             max_weight: Set(g.max_weight),
         };
         let gid = if is_new {
-            active.insert(&txn).await?.id
+            active.id = Set(txn.next_id(LocalId::SectorGroup).await?);
+            active.insert(&txn.conn).await?.id
         } else {
             active.id = Set(g.id);
-            active.update(&txn).await?.id
+            active.update(&txn.conn).await?.id
         };
         if let Some(members) = item.sectors {
-            sector_group_member::Entity::delete_many()
+            sector_group_member::Entity::delete_many().filter(sector_group_member::Column::PortfolioId.eq(txn.id))
                 .filter(sector_group_member::Column::GroupId.eq(gid))
-                .exec(&txn)
+                .exec(&txn.conn)
                 .await?;
             let mut sector_ids: Vec<i64> = Vec::new();
             for m in members {
@@ -1650,7 +1670,7 @@ pub async fn upsert_sector_groups(db: &DatabaseConnection, items: Vec<SectorGrou
                 }
             }
             for sector_id in sector_ids {
-                sector_group_member::ActiveModel { group_id: Set(gid), sector_id: Set(sector_id) }.insert(&txn).await?;
+                sector_group_member::ActiveModel { portfolio_id: Set(txn.id), group_id: Set(gid), sector_id: Set(sector_id) }.insert(&txn.conn).await?;
             }
         }
     }
@@ -1668,8 +1688,8 @@ pub struct DeleteStrategyInput {
     pub sector_groups: Vec<String>,
 }
 
-pub async fn delete_strategy_items(db: &DatabaseConnection, input: DeleteStrategyInput) -> Result<Vec<String>> {
-    let txn = db.begin().await?;
+pub async fn delete_strategy_items(db: &PortfolioDb, input: DeleteStrategyInput) -> Result<Vec<String>> {
+    let txn = db.begin_write().await?;
     let mut deleted = Vec::new();
 
     for name in &input.sector_groups {
@@ -1678,11 +1698,11 @@ pub async fn delete_strategy_items(db: &DatabaseConnection, input: DeleteStrateg
             .into_iter()
             .find(|g| g.name.eq_ignore_ascii_case(name.trim()))
             .ok_or_else(|| anyhow!("섹터 그룹 '{name}'이(가) 없습니다"))?;
-        sector_group_member::Entity::delete_many()
+        sector_group_member::Entity::delete_many().filter(sector_group_member::Column::PortfolioId.eq(txn.id))
             .filter(sector_group_member::Column::GroupId.eq(group.id))
-            .exec(&txn)
+            .exec(&txn.conn)
             .await?;
-        sector_group::Entity::delete_by_id(group.id).exec(&txn).await?;
+        sector_group::Entity::delete_by_id((txn.id, group.id)).exec(&txn.conn).await?;
         deleted.push(format!("섹터 그룹: {}", group.name));
     }
     for name in &input.sectors {
@@ -1717,8 +1737,8 @@ pub struct SettingsInput {
     pub notes: Option<String>,
 }
 
-pub async fn update_settings(db: &DatabaseConnection, input: SettingsInput) -> Result<Settings> {
-    let txn = db.begin().await?;
+pub async fn update_settings(db: &PortfolioDb, input: SettingsInput) -> Result<Settings> {
+    let txn = db.begin_write().await?;
     let mut s = model::load_settings(&txn).await?;
     if let Some(t) = &input.title {
         s.title = non_empty("title", t)?;
@@ -1745,7 +1765,7 @@ pub async fn update_settings(db: &DatabaseConnection, input: SettingsInput) -> R
         s.notes = n;
     }
     let saved = settings::ActiveModel {
-        id: Set(1),
+        portfolio_id: Set(txn.id),
         title: Set(s.title),
         base_currency: Set(s.base_currency),
         valuation_date: Set(s.valuation_date),
@@ -1757,7 +1777,7 @@ pub async fn update_settings(db: &DatabaseConnection, input: SettingsInput) -> R
         notes: Set(s.notes),
         updated_at: Set(now()),
     }
-    .update(&txn)
+    .update(&txn.conn)
     .await?;
     txn.commit().await?;
     Ok(saved.into())
@@ -1771,7 +1791,7 @@ mod tests {
 
     struct TempDb {
         path: PathBuf,
-        db: DatabaseConnection,
+        db: PortfolioDb,
     }
 
     impl TempDb {
@@ -1905,8 +1925,10 @@ mod tests {
         .await
         .unwrap();
 
+        let txn = tmp.db.begin_write().await.unwrap();
         let st = stock::ActiveModel {
-            id: NotSet,
+            portfolio_id: Set(tmp.db.id),
+            id: Set(txn.next_id(LocalId::Stock).await.unwrap()),
             name: Set("테스트종목".into()),
             symbol: Set(Some("TEST".into())),
             asset_class: Set("equity".into()),
@@ -1918,12 +1940,13 @@ mod tests {
             created_at: Set(now()),
             updated_at: Set(now()),
         }
-        .insert(&tmp.db)
+        .insert(&txn.conn)
         .await
         .unwrap();
 
         let inserted = holding::ActiveModel {
-            id: NotSet,
+            portfolio_id: Set(tmp.db.id),
+            id: Set(txn.next_id(LocalId::Holding).await.unwrap()),
             stock_id: Set(st.id),
             owner: Set("가족".into()),
             account_id: Set(None),
@@ -1938,9 +1961,11 @@ mod tests {
             created_at: Set(now()),
             updated_at: Set(now()),
         }
-        .insert(&tmp.db)
+        .insert(&txn.conn)
         .await
         .unwrap();
+
+        txn.commit().await.unwrap();
 
         // 사유 누락 시 거부
         let err = update_stock_allocations(
@@ -2098,16 +2123,16 @@ mod tests {
             db.close().await.unwrap();
         }
 
-        // 2) db::connect로 v4 마이그레이션 실행
-        let db = crate::db::connect(&path).await.expect("v4 마이그레이션 성공");
-        let ver: i64 = db
+        // 2) db::connect로 종목 분리와 단일 DB 마이그레이션 실행
+        let db = crate::db::connect(&path).await.expect("마이그레이션 성공");
+        let ver: i64 = db.conn
             .query_one_raw(Statement::from_string(DbBackend::Sqlite, "PRAGMA user_version"))
             .await
             .unwrap()
             .unwrap()
             .try_get_by_index(0)
             .unwrap();
-        assert_eq!(ver, 8);
+        assert_eq!(ver, 9);
 
         let stocks = model::load_stocks(&db).await.unwrap();
         let holdings = model::load_holdings(&db).await.unwrap();

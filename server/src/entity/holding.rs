@@ -4,9 +4,11 @@
 use sea_orm::entity::prelude::*;
 
 #[derive(Clone, Debug, PartialEq, DeriveEntityModel)]
-#[sea_orm(table_name = "holdings")]
+#[sea_orm(table_name = "portfolio_holdings")]
 pub struct Model {
-    #[sea_orm(primary_key)]
+    #[sea_orm(primary_key, auto_increment = false)]
+    pub portfolio_id: i64,
+    #[sea_orm(primary_key, auto_increment = false)]
     pub id: i64,
     /// stocks.id (ON DELETE RESTRICT)
     pub stock_id: i64,

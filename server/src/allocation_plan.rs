@@ -1,7 +1,7 @@
 //! 섹터 내부 비중 변경안. 확정 시 같은 트랜잭션에서 미리보기의 전제와 합계를 재검증한다.
 use crate::{model, ops, research};
 use anyhow::{Context, Result, ensure};
-use sea_orm::{DatabaseConnection, TransactionTrait};
+use crate::portfolio_db::PortfolioDb;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::HashSet;
@@ -22,9 +22,9 @@ struct Item {
     weight_in_sector: f64,
 }
 
-pub async fn run(db: &DatabaseConnection, plan: Plan, apply: bool) -> Result<Value> {
+pub async fn run(db: &PortfolioDb, plan: Plan, apply: bool) -> Result<Value> {
     ensure!(!plan.stocks.is_empty() && plan.stocks.len() <= 200, "stocks는 1~200개입니다");
-    let txn = db.begin().await?;
+    let txn = if apply { db.begin_write().await? } else { db.begin().await? };
     let p = model::load_portfolio(&txn).await?;
     let sector = research::sector(&p, &plan.sector)?;
     let budget = research::sector_budget(&p, sector)?;

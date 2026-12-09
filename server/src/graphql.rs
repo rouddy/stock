@@ -2,7 +2,7 @@
 //! 데이터 변경은 REST API(/api/*)와 MCP 도구(/mcp)로 한다.
 
 use async_graphql::{Context, EmptyMutation, EmptySubscription, Object, Schema};
-use sea_orm::DatabaseConnection;
+use crate::portfolio_db::PortfolioDb;
 
 use crate::model::{self, AccountType, SectorChange};
 use crate::ops::{self, Strategy};
@@ -84,7 +84,7 @@ impl Query {
 
     /// 목표 설정: 자산군·주 섹터·섹터 그룹 목표, 환율, 한도 규칙, 전략 원칙 메모
     async fn strategy(&self, ctx: &Context<'_>) -> async_graphql::Result<Strategy> {
-        let db = ctx.data::<DatabaseConnection>()?;
+        let db = ctx.data::<PortfolioDb>()?;
         ops::strategy(db).await.map_err(gql_err)
     }
 
@@ -95,7 +95,7 @@ impl Query {
         stock_id: Option<i64>,
         #[graphql(default = 50, validator(minimum = 1, maximum = 500))] limit: i64,
     ) -> async_graphql::Result<Vec<SectorChange>> {
-        let db = ctx.data::<DatabaseConnection>()?;
+        let db = ctx.data::<PortfolioDb>()?;
         model::load_sector_changes(db, stock_id, limit as u64).await.map_err(gql_err)
     }
 }

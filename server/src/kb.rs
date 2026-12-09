@@ -5,7 +5,9 @@ use ring::{
     aead,
     rand::{SecureRandom, SystemRandom},
 };
-use sea_orm::{ConnectionTrait, DatabaseConnection, DbBackend, Statement};
+use sea_orm::{ConnectionTrait, DbBackend, Statement};
+
+use crate::portfolio_db::PortfolioDb;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
@@ -54,10 +56,6 @@ pub async fn limited_body(mut response: reqwest::Response, max: usize) -> Result
     Ok(bytes)
 }
 
-fn sql(db: &DatabaseConnection, query: &str) -> Statement {
-    Statement::from_string(db.get_database_backend(), query)
-}
-
 fn random<const N: usize>() -> Result<[u8; N]> {
     let mut bytes = [0; N];
     SystemRandom::new().fill(&mut bytes).map_err(|_| anyhow!("난수 생성 실패"))?;
@@ -94,17 +92,17 @@ impl Kb {
         Ok(aead::LessSafeKey::new(key))
     }
 
-    pub async fn status(db: &DatabaseConnection) -> Result<Value> {
-        let row = db
-            .query_one_raw(sql(db, "SELECT verified_at FROM kb_connection WHERE id=1"))
+    pub async fn status(db: &PortfolioDb) -> Result<Value> {
+        let row = db.conn
+            .query_one_raw(db.statement("SELECT verified_at FROM portfolio_kb_connection WHERE portfolio_id=?"))
             .await?;
         let last = row.map(|row| row.try_get_by_index::<String>(0)).transpose()?;
         Ok(json!({"configured":last.is_some(),"verified_at":last}))
     }
 
-    pub async fn test(&self, db: &DatabaseConnection) -> Result<Value> {
-        let row = db
-            .query_one_raw(sql(db, "SELECT sealed FROM kb_connection WHERE id=1"))
+    pub async fn test(&self, db: &PortfolioDb) -> Result<Value> {
+        let row = db.conn
+            .query_one_raw(db.statement("SELECT sealed FROM portfolio_kb_connection WHERE portfolio_id=?"))
             .await?
             .context("먼저 KB 키를 등록하세요")?;
         let sealed: Vec<u8> = row.try_get_by_index(0)?;
@@ -119,20 +117,20 @@ impl Kb {
         )
         .await?;
         let at = crate::ops::now();
-        let updated = db
+        let updated = db.conn
             .execute_raw(Statement::from_sql_and_values(
-                db.get_database_backend(),
-                "UPDATE kb_connection SET verified_at=? WHERE id=1 AND sealed=?",
-                [at.clone().into(), sealed.into()],
+                db.conn.get_database_backend(),
+                "UPDATE portfolio_kb_connection SET verified_at=? WHERE portfolio_id=? AND sealed=?",
+                [at.clone().into(), db.id.into(), sealed.into()],
             ))
             .await?;
         ensure!(updated.rows_affected() == 1, "연결 정보가 변경되었습니다. 다시 테스트하세요");
         Ok(json!({"configured":true,"verified_at":at}))
     }
 
-    pub async fn disconnect(&self, db: &DatabaseConnection) -> Result<Value> {
+    pub async fn disconnect(&self, db: &PortfolioDb) -> Result<Value> {
         let mut session = self.session.lock().await;
-        db.execute_raw(sql(db, "DELETE FROM kb_connection WHERE id=1")).await?;
+        db.conn.execute_raw(db.statement("DELETE FROM portfolio_kb_connection WHERE portfolio_id=?")).await?;
         *session = None;
         Ok(json!({"configured":false,"verified_at":null}))
     }
@@ -189,7 +187,7 @@ impl Kb {
         })
     }
 
-    pub async fn connect(&self, db: &DatabaseConnection, keys: Credentials) -> Result<Value> {
+    pub async fn connect(&self, db: &PortfolioDb, keys: Credentials) -> Result<Value> {
         for field in [&keys.app_key, &keys.app_secret] {
             ensure!(
                 !field.is_empty() && field.len() <= 512 && field.bytes().all(|b| b.is_ascii_graphic()),
@@ -205,24 +203,24 @@ impl Kb {
             .map_err(|_| anyhow!("자격증명 보호 실패"))?;
         let sealed = [nonce.as_slice(), &payload].concat();
         let at = crate::ops::now();
-        let upsert = if db.get_database_backend() == DbBackend::MySql {
-            "INSERT INTO kb_connection (id,sealed,verified_at) VALUES (1,?,?)
+        let upsert = if db.conn.get_database_backend() == DbBackend::MySql {
+            "INSERT INTO portfolio_kb_connection (portfolio_id,sealed,verified_at) VALUES (?,?,?)
              ON DUPLICATE KEY UPDATE sealed=VALUES(sealed),verified_at=VALUES(verified_at)"
         } else {
-            "INSERT INTO kb_connection (id,sealed,verified_at) VALUES (1,?,?)
-             ON CONFLICT(id) DO UPDATE SET sealed=excluded.sealed,verified_at=excluded.verified_at"
+            "INSERT INTO portfolio_kb_connection (portfolio_id,sealed,verified_at) VALUES (?,?,?)
+             ON CONFLICT(portfolio_id) DO UPDATE SET sealed=excluded.sealed,verified_at=excluded.verified_at"
         };
-        db.execute_raw(Statement::from_sql_and_values(db.get_database_backend(), upsert,
-            [sealed.clone().into(), at.clone().into()])).await?;
+        db.conn.execute_raw(Statement::from_sql_and_values(db.conn.get_database_backend(), upsert,
+            [db.id.into(), sealed.clone().into(), at.clone().into()])).await?;
         verified.sealed = sealed;
         *session = Some(verified);
         Ok(json!({"configured":true,"verified_at":at}))
     }
 
-    async fn auth(&self, db: &DatabaseConnection, rejected: Option<&str>) -> Result<(String, String)> {
+    async fn auth(&self, db: &PortfolioDb, rejected: Option<&str>) -> Result<(String, String)> {
         let mut session = self.session.lock().await;
-        let row = db
-            .query_one_raw(sql(db, "SELECT sealed FROM kb_connection WHERE id=1"))
+        let row = db.conn
+            .query_one_raw(db.statement("SELECT sealed FROM portfolio_kb_connection WHERE portfolio_id=?"))
             .await?
             .context("설정 → KB증권 연결에서 App Key와 App Secret을 등록하세요")?;
         let sealed: Vec<u8> = row.try_get_by_index(0)?;
@@ -250,7 +248,7 @@ impl Kb {
         Ok((keys.app_key, token))
     }
 
-    pub async fn query(&self, db: &DatabaseConnection, query: Inquiry) -> Result<Value> {
+    pub async fn query(&self, db: &PortfolioDb, query: Inquiry) -> Result<Value> {
         let (tr, body) = query.request()?;
         let (mut key, mut token) = self.auth(db, None).await?;
         let request = |key: &str, token: &str| {
@@ -403,8 +401,8 @@ mod tests {
             app_secret: secret.into(),
         };
         assert_eq!(kb.connect(&db, keys("fixture-secreT")).await.unwrap()["configured"], true);
-        let sealed: Vec<u8> = db
-            .query_one_raw(sql(&db, "SELECT sealed FROM kb_connection"))
+        let sealed: Vec<u8> = db.conn
+            .query_one_raw(db.statement("SELECT sealed FROM portfolio_kb_connection WHERE portfolio_id=?"))
             .await
             .unwrap()
             .unwrap()

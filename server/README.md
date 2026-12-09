@@ -75,13 +75,14 @@ stock-portfolio [명령] [옵션]
 | 옵션 | 설명 |
 |---|---|
 | `--db <path>` | SQLite 파일 경로 또는 MySQL URL. `database_path` 설정보다 우선 |
+| `--user <email>` | `mcp`, `seed`, `import`에 사용할 원장의 로그인 이메일. 생략하면 기본 원장 |
 | `--force` | `seed`에서 기존 데이터를 덮어씀 |
 | `--account <num>` | `import` 시 파일 내 계좌번호가 없거나 강제 지정할 계좌번호 |
 | `--company <name>` | `import` 시 파일 내 증권사명이 없거나 강제 지정할 증권사명 |
 
 - 성공하면 종료 코드 `0`, 실패하면 `오류: ...`를 stderr에 쓰고 `1`로 끝납니다.
 - 알 수 없는 명령·옵션, 인자 개수 초과도 오류(`1`)입니다.
-- `seed --force`는 설정(`settings`)의 제목·날짜·한도 규칙·전략 메모도 예제 값으로 되돌리고, SQLite에서는 id 번호(`sqlite_sequence`)도 1부터 다시 시작합니다.
+- `seed --force`는 설정(`settings`)의 제목·날짜·한도 규칙·전략 메모도 예제 값으로 되돌리고, SQLite에서는 선택한 원장의 id 번호도 1부터 다시 시작합니다.
 
 ## 4. 설정
 
@@ -118,7 +119,7 @@ stock-portfolio [명령] [옵션]
 
 인증·Origin 검사의 자세한 동작은 [docs/mcp.md 3.2](../docs/mcp.md#32-인증과-origin-검사)를 보세요.
 
-MySQL은 8.0.16 이상을 지원합니다. 기본 DB 준비, 개인 원장별 DB 권한, 백업 범위는 [Kubernetes DB 설정](../k8s/README.md#db-선택-및-기존-배포-업데이트)을 참조하세요. MySQL 스키마는 `migrations/mysql/`에서 관리합니다. 통합 테스트는 빈 테스트 전용 DB의 URL을 `STOCK_TEST_MYSQL_URL`에 지정하고 `cargo test mysql_family_and_tokens -- --ignored`로 실행합니다.
+MySQL은 8.0.16 이상을 지원합니다. DB 준비, 이관에 필요한 권한, 백업 범위는 [Kubernetes DB 설정](../k8s/README.md#db-선택-및-기존-배포-업데이트)을 참조하세요. MySQL 스키마는 `migrations/mysql/`에서 관리합니다. 통합 테스트는 빈 테스트 전용 DB의 URL을 `STOCK_TEST_MYSQL_URL`에 지정하고 `cargo test mysql_family_and_tokens -- --ignored`로 실행합니다.
 
 ### 4.3 경로 해석 주의
 
@@ -253,7 +254,7 @@ erDiagram
     stocks |o..o{ sector_changes : "stock_id (논리 참조, FK 없음)"
 
     settings {
-        INTEGER id PK "CHECK (id = 1), 단일 행"
+        INTEGER portfolio_id PK,FK "원장별 한 행"
         TEXT title "기본 '가족 포트폴리오'"
         TEXT base_currency "기본 'KRW'"
         TEXT valuation_date "YYYY-MM-DD, NULL 가능"
@@ -278,7 +279,7 @@ erDiagram
         INTEGER sort_order
     }
     sectors {
-        INTEGER id PK "AUTOINCREMENT"
+        INTEGER id PK "원장별 ID"
         TEXT name UK "COLLATE NOCASE"
         TEXT description
         REAL target_weight "위험자산 내 (%)"
@@ -287,7 +288,7 @@ erDiagram
         INTEGER sort_order
     }
     sector_groups {
-        INTEGER id PK "AUTOINCREMENT"
+        INTEGER id PK "원장별 ID"
         TEXT name UK "COLLATE NOCASE"
         TEXT description
         REAL target_weight "NULL 가능"
@@ -298,7 +299,7 @@ erDiagram
         INTEGER sector_id PK,FK "ON DELETE CASCADE"
     }
     accounts {
-        INTEGER id PK "AUTOINCREMENT"
+        INTEGER id PK "원장별 ID"
         TEXT company "증권회사, COLLATE NOCASE"
         TEXT account_number "UK (company, account_number)"
         TEXT account_type "general, isa, pension_savings, cma, gold"
@@ -306,7 +307,7 @@ erDiagram
         TEXT updated_at "UTC"
     }
     stocks {
-        INTEGER id PK "AUTOINCREMENT"
+        INTEGER id PK "원장별 ID"
         TEXT name
         TEXT symbol "대문자, NULL 가능 (부분 UNIQUE)"
         TEXT asset_class FK "ON UPDATE CASCADE"
@@ -319,7 +320,7 @@ erDiagram
         TEXT updated_at "UTC"
     }
     holdings {
-        INTEGER id PK "AUTOINCREMENT"
+        INTEGER id PK "원장별 ID"
         INTEGER stock_id FK "NOT NULL, ON DELETE RESTRICT"
         TEXT owner "기본 '가족'"
         INTEGER account_id FK "NULL 가능"
@@ -335,7 +336,7 @@ erDiagram
         TEXT updated_at "UTC"
     }
     sector_changes {
-        INTEGER id PK "AUTOINCREMENT"
+        INTEGER id PK "원장별 ID"
         INTEGER stock_id "stocks.id (FK 없음)"
         TEXT stock_name "변경 시점 종목명"
         TEXT from_sector "섹터 이름, NULL = 미분류"
@@ -347,20 +348,21 @@ erDiagram
 
 계층으로 보면 **자산군(Level 1) → 주 섹터(Level 2, `equity`만) → 종목 `stocks`(Level 3, 1종목 1행)** 이고, 섹터 그룹은 섹터 위에 겹쳐 놓은 점검선입니다.
 `holdings`는 각 `stocks` 항목을 **어느 증권 계좌에 얼마만큼 보유 중인지** 나타내는 계좌별 보유 잔고 원장(0..N행)입니다. 보유 행이 0건인 `stocks`는 미보유 모니터링 종목이며, 보유 주식이 0일 때만 삭제할 수 있습니다.
-`settings`는 다른 테이블과 연결되지 않는 단일 행입니다.
+`settings`는 원장별로 한 행을 가집니다.
 
 ### 6.2 테이블 상세
 
-`006_members.sql`은 기본 DB에 인증 및 가족 관계를 저장할 스키마를 추가합니다. `users.google_sub`는 Google의 고유 사용자 ID이고 `portfolio_key`는 개인 DB 파일의 고유 키입니다. `parent_id`는 수락한 초대의 부모를 가리킵니다. `sessions`에는 토큰의 SHA-256 해시와 만료 시각을, `family_invitations`에는 부모, 수신 이메일, 만료 시각을 저장합니다. 개인 DB는 기존 포트폴리오 스키마를 재사용합니다.
+인증과 원장 데이터는 한 DB에 저장합니다. `portfolios.user_id`는 `users.id`를 참조하며 사용자당 원장 하나를 연결합니다. `users.parent_id`는 수락한 초대의 부모를 가리킵니다. `sessions`는 세션 토큰 해시와 만료 시각을 저장합니다. `portfolio_key`는 기존 원장 이관 및 KB 키 파일 경로에 사용합니다.
 
+아래 스키마의 원장 테이블명은 원장 내부에서 쓰는 이름입니다. 실제 테이블은 `portfolio_` 접두사를 사용합니다. 각 테이블의 `portfolio_id`는 `portfolios.id`를 참조하고, 원장 안의 ID와 유일성 제약은 `portfolio_id`와 함께 적용됩니다. 잔고의 종목·계좌·환율도 같은 원장에 속하도록 복합 외래 키로 연결합니다.
 
 표의 `NULL` 열은 NULL 허용 여부(✓ = 허용)입니다. 타임스탬프 기본값 `datetime('now')`는 UTC입니다.
 
-#### settings — 전역 설정 (단일 행)
+#### settings — 원장별 설정
 
 | 컬럼 | 타입 | NULL | 기본값 | 설명 |
 |---|---|---|---|---|
-| `id` | INTEGER PK | | — | `CHECK (id = 1)`. 항상 1 |
+| `portfolio_id` | INTEGER PK, FK | | — | `portfolios.id`를 참조 |
 | `title` | TEXT | | `'가족 포트폴리오'` | 대시보드 제목 |
 | `base_currency` | TEXT | | `'KRW'` | 표시용. 계산은 항상 원화 기준이며 바꾸는 기능은 없음 |
 | `valuation_date` | TEXT | ✓ | | 평가 기준일 `YYYY-MM-DD` |
@@ -400,7 +402,7 @@ erDiagram
 
 | 컬럼 | 타입 | NULL | 기본값 | 설명 |
 |---|---|---|---|---|
-| `id` | INTEGER PK | | AUTOINCREMENT | |
+| `id` | INTEGER PK | | 원장별 ID | |
 | `name` | TEXT | | — | `UNIQUE COLLATE NOCASE` — 대소문자만 다른 이름 금지 |
 | `description` | TEXT | | `''` | 분류 기준 설명 |
 | `target_weight` | REAL | | `0` | **주식 위험자산 내** 목표(%) |
@@ -412,7 +414,7 @@ erDiagram
 
 | 컬럼 | 타입 | NULL | 기본값 | 설명 |
 |---|---|---|---|---|
-| `sector_groups.id` | INTEGER PK | | AUTOINCREMENT | |
+| `sector_groups.id` | INTEGER PK | | 원장별 ID | |
 | `sector_groups.name` | TEXT | | — | `UNIQUE COLLATE NOCASE` |
 | `sector_groups.description` | TEXT | | `''` | |
 | `sector_groups.target_weight` | REAL | ✓ | | 위험자산 내 합산 목표(%) |
@@ -424,13 +426,13 @@ erDiagram
 
 | 컬럼 | 타입 | NULL | 기본값 | 설명 |
 |---|---|---|---|---|
-| `id` | INTEGER PK | | AUTOINCREMENT | |
+| `id` | INTEGER PK | | 원장별 ID | |
 | `company` | TEXT | | — | 증권회사. `COLLATE NOCASE` |
 | `account_number` | TEXT | | — | 계좌번호. 입력한 형식 그대로 저장 |
 | `account_type` | TEXT | | — | 계좌 종류. `CHECK`로 아래 5개만 허용 |
 | `created_at`, `updated_at` | TEXT | | `datetime('now')` | 앱이 쓰기마다 `updated_at`을 갱신 |
 
-제약: `UNIQUE (company, account_number)`.
+제약: `UNIQUE (portfolio_id, company, account_number)`.
 
 | `account_type` | 이름 |
 |---|---|
@@ -446,7 +448,7 @@ erDiagram
 
 | 컬럼 | 타입 | NULL | 기본값 | 설명 |
 |---|---|---|---|---|
-| `id` | INTEGER PK | | AUTOINCREMENT | |
+| `id` | INTEGER PK | | 원장별 ID | |
 | `name` | TEXT | | — | 종목명 |
 | `symbol` | TEXT | ✓ | | 티커. 대문자 저장, 부분 UNIQUE(`WHERE symbol IS NOT NULL`) |
 | `asset_class` | TEXT | | — | FK → `asset_classes.code` `ON UPDATE CASCADE` |
@@ -463,7 +465,7 @@ erDiagram
 
 | 컬럼 | 타입 | NULL | 기본값 | 설명 |
 |---|---|---|---|---|
-| `id` | INTEGER PK | | AUTOINCREMENT | |
+| `id` | INTEGER PK | | 원장별 ID | |
 | `stock_id` | INTEGER | | — | FK → `stocks.id` `ON DELETE RESTRICT` |
 | `owner` | TEXT | | `'가족'` | 소유자 |
 | `account_id` | INTEGER | ✓ | | FK → `accounts.id`. NULL = 계좌 미지정(은행 예금·실물 금 등) |
@@ -483,7 +485,7 @@ erDiagram
 
 | 컬럼 | 타입 | NULL | 기본값 | 설명 |
 |---|---|---|---|---|
-| `id` | INTEGER PK | | AUTOINCREMENT | |
+| `id` | INTEGER PK | | 원장별 ID | |
 | `stock_id` | INTEGER | | — | 종목 id (`stocks.id`). **FK 없음** — 종목을 지워도 이력을 남기기 위해 |
 | `stock_name` | TEXT | | — | 변경 시점의 종목명 |
 | `from_sector`, `to_sector` | TEXT | ✓ | | 변경 시점의 **섹터 이름** 스냅샷. NULL = 미분류 |
@@ -496,7 +498,7 @@ erDiagram
 
 | 테이블 | 행 |
 |---|---|
-| `settings` | `id = 1` (나머지는 기본값) |
+| `settings` | 원장별 한 행 (나머지는 기본값) |
 | `fx_rates` | `KRW`, rate `1` |
 | `asset_classes` | `equity`(주식 위험자산, 1) · `cash`(현금, 2) · `gold`(금, 3) · `bond`(채권, 4) — 목표 비중은 모두 0 |
 
@@ -513,7 +515,7 @@ erDiagram
 | 종목이 있는 자산군·섹터·통화·계좌는 삭제 불가 | DB 외래키(NO ACTION) + 앱 사전 검사 |
 | 종목의 계좌가 존재 | DB 외래키 + 앱 사전 검사 |
 | 계좌 종류는 5개 코드 중 하나 | DB `CHECK` + 앱(코드 또는 한글 이름을 코드로 변환) |
-| 계좌 중복 금지 | DB `UNIQUE (company, account_number)` + 앱(증권회사 대소문자·계좌번호 하이픈/공백 무시) |
+| 계좌 중복 금지 | DB `UNIQUE (portfolio_id, company, account_number)` + 앱(증권회사 대소문자·계좌번호 하이픈/공백 무시) |
 | 같은 종목(티커, 없으면 이름)의 행끼리 계좌 중복 없음, 분류 일치 | 앱 — 강제하지 않고 `warnings`로만 알림 |
 | 그룹·섹터 삭제 시 그룹 구성 행 정리 | DB `ON DELETE CASCADE` (앱도 먼저 지움) |
 | 주 섹터는 `equity` 종목만 | 앱 |
@@ -535,11 +537,11 @@ erDiagram
 | 날짜 | `TEXT` `YYYY-MM-DD` |
 | 시각 | `TEXT` UTC `YYYY-MM-DD HH:MM:SS` (DB 기본값 `datetime('now')`와 앱의 `chrono::Utc::now()`가 같은 형식) |
 | 태그 | `TEXT`에 JSON 배열. 읽을 때 파싱에 실패하면 빈 배열로 취급 |
-| id | `INTEGER PRIMARY KEY AUTOINCREMENT` — 지운 id를 재사용하지 않음 (`seed --force`만 초기화) |
+| id | 원장별 정수 ID. SQLite의 `seed --force`는 선택한 원장의 ID 순번을 초기화 |
 
 ## 7. 연결과 트랜잭션
 
-MySQL은 원장별 연결 풀을 사용합니다. SQLite 연결은 [src/db.rs](src/db.rs)에서 다음과 같이 설정합니다.
+모든 원장은 프로세스의 DB 연결 풀 하나를 공유합니다. SQLite 연결은 [src/db.rs](src/db.rs)에서 다음과 같이 설정합니다.
 
 | 설정 | 값 | 이유 |
 |---|---|---|
@@ -550,27 +552,14 @@ MySQL은 원장별 연결 풀을 사용합니다. SQLite 연결은 [src/db.rs](s
 | `create_if_missing` | true | 파일이 없으면 생성 |
 | sqlx 쿼리 로그 | 끔 | Rocket 로그에 SQL이 섞이지 않게 |
 
-- **쓰기 도구 호출 하나 = 트랜잭션 하나**입니다(`db.begin()` → 작업 → `commit()`). 중간에 `?`로 빠져나가면 `DatabaseTransaction`이 drop되면서 롤백됩니다.
+- **쓰기 도구 호출 하나 = 트랜잭션 하나**입니다(`db.begin_write()` → 작업 → `commit()`). 중간에 `?`로 빠져나가면 `DatabaseTransaction`이 drop되면서 롤백됩니다.
 - 트랜잭션 안의 모든 조회·쓰기는 `&txn`을 씁니다. 연결이 하나뿐이라 트랜잭션 중에 `db`(풀)를 쓰면 연결을 기다리다 막힙니다.
-  그래서 `model.rs`, `ops.rs`의 함수는 `C: ConnectionTrait` 제네릭으로 어느 쪽이든 받게 되어 있습니다.
+  원장 ID를 담는 `PortfolioDb`를 사용해 트랜잭션과 연결 풀 모두에서 같은 원장 범위를 적용합니다.
 - 읽기 요청은 트랜잭션 없이 실행합니다. 요청이 몰리면 연결 하나를 순서대로 씁니다(요청당 수 ms 수준).
 
 ## 8. 스키마 변경 (마이그레이션)
 
-MySQL은 각 원장의 `schema_migrations`에 버전을 기록합니다. DDL은 실패 후 재실행할 수 있도록 작성하고, 초기 데이터와 버전 기록은 같은 트랜잭션에서 커밋합니다.
-
-SQLite는 시작할 때 `PRAGMA user_version`을 읽고, `db.rs`의 `MIGRATIONS` 배열에서 아직 적용하지 않은 SQL을 순서대로 실행합니다.
-각 마이그레이션은 SQL 실행과 `user_version` 갱신을 한 트랜잭션으로 하므로, 실패하면 그 버전은 적용되지 않고 서버가 시작하지 않습니다.
-
-```rust
-const MIGRATIONS: &[&str] = &[
-    include_str!("../migrations/001_init.sql"),            // user_version 1
-    include_str!("../migrations/002_accounts.sql"),        // user_version 2: 계좌 테이블, holdings.account_id
-    include_str!("../migrations/003_holding_details.sql"), // user_version 3: 매입단가, 매입금액, 평가손익, 수익률
-    include_str!("../migrations/004_stocks.sql"),          // user_version 4: stocks 마스터 테이블과 holdings 원장 분리
-    include_str!("../migrations/005_kb_connection.sql"),  // user_version 5: KB증권 연결
-];
-```
+MySQL은 `schema_migrations`, SQLite는 `PRAGMA user_version`에 스키마 버전을 기록합니다. SQLite 버전 9와 MySQL 버전 3에서 기존 기본 원장과 개인 원장을 `portfolio_*` 테이블로 복사합니다. 복사와 버전 기록은 한 트랜잭션에서 커밋하며, 이전 원장 ID와 로그인 정보를 보존합니다. 이관 원본도 보관됩니다. 개인 원장 파일 또는 스키마를 읽을 수 없으면 서버 시작에 실패하고 다음 시작에서 이관을 재시도합니다.
 
 | 버전 | 파일 | 내용 |
 |---|---|---|
@@ -579,6 +568,8 @@ const MIGRATIONS: &[&str] = &[
 | 3 | [003_holding_details.sql](migrations/003_holding_details.sql) | `holdings` 테이블에 `cost_basis`, `purchase_amount`, `unrealized_gain`, `return_rate` 컬럼 추가 |
 | 4 | [004_stocks.sql](migrations/004_stocks.sql) | `stocks` 마스터 테이블 신설, `holdings`를 계좌별 보유 잔고 원장(`stock_id` FK, `ON DELETE RESTRICT`)으로 분리, `sector_changes`를 `stock_id`/`stock_name` 기준으로 이관 |
 | 5 | [005_kb_connection.sql](migrations/005_kb_connection.sql) | KB 연결 정보와 확인 시각 |
+| 6–8 | [migrations/](migrations/) | 로그인, 가족 관계, MCP 토큰과 OAuth |
+| 9 | [009_portfolios.sql](migrations/009_portfolios.sql) | 단일 SQLite DB와 원장별 키·외래 키 |
 
 **규칙**
 
@@ -591,13 +582,13 @@ const MIGRATIONS: &[&str] = &[
 **예: 종목에 매입 단가 컬럼 추가**
 
 ```sql
--- migrations/003_add_holding_avg_cost.sql
-ALTER TABLE holdings ADD COLUMN avg_cost REAL;
+-- migrations/010_add_holding_avg_cost.sql
+ALTER TABLE portfolio_holdings ADD COLUMN avg_cost REAL;
 ```
 
 수정 체크리스트 (`002_accounts.sql`도 이 순서로 반영했습니다):
 
-1. `migrations/003_add_holding_avg_cost.sql` 작성, `db.rs`의 `MIGRATIONS`에 추가
+1. 새 스키마 SQL을 작성하고 `db.rs`에 스키마 버전 적용 단계를 추가
 2. `entity/holding.rs`의 `Model`에 `pub avg_cost: Option<f64>` 추가
 3. `model.rs`의 `Holding`과 `From<holding::Model>`에 필드 추가
 4. `ops.rs`: `HoldingInput`에 입력 필드, `upsert_one`에 병합 로직, `holding::ActiveModel { ... }` 리터럴에 컬럼 추가
@@ -613,7 +604,7 @@ ALTER TABLE holdings ADD COLUMN avg_cost REAL;
 
 ### 9.1 백업
 
-전체 가족 데이터를 복원하려면 기본 DB와 `<database_path>.members/`의 모든 `<portfolio_key>.db`, 각 원장에 대응하는 `.kb-key`를 함께 보관합니다. 일괄 파일 복사 시 서버 및 CLI 쓰기 작업을 먼저 종료합니다. 아래 명령은 원장 한 개를 온라인 백업하는 예입니다.
+전체 가족 데이터를 복원하려면 DB 하나와 각 원장의 `.kb-key` 파일을 보관합니다. SQLite의 개인 원장 키는 `<database_path>.members/` 아래에 있고, MySQL의 키는 `mysql_key_dir` 아래에 있습니다. 통합 전 백업에는 기존 SQLite 개인 원장 파일 또는 MySQL 개인 DB도 포함합니다. 일괄 파일 복사 시 서버와 CLI를 먼저 종료합니다.
 
 
 서버가 실행 중이어도 SQLite 온라인 백업으로 일관된 사본을 만들 수 있습니다(macOS 기본 `sqlite3` 사용).

@@ -1,9 +1,10 @@
 //! 개인 원장을 선택하고 부모의 전략으로 가족 보유분을 집계한다.
 use crate::{
     auth::{User, internal, sql},
-    db,
+    db::DatabaseTarget,
     kb::Kb,
     model::{self, AssetClass, Portfolio, Stock},
+    portfolio_db::{DEFAULT_PORTFOLIO_ID, PortfolioDb},
 };
 use anyhow::{Context, Result, ensure};
 use rocket::{
@@ -11,59 +12,78 @@ use rocket::{
     http::Status,
     request::{self, FromRequest, Outcome},
 };
-use sea_orm::{ConnectionTrait, DatabaseConnection, TransactionTrait};
+use sea_orm::{ConnectionTrait, DatabaseConnection};
 use std::{collections::HashMap, path::PathBuf, sync::Arc};
 use tokio::sync::Mutex;
 
 pub const UNASSIGNED: &str = ":unassigned";
 
 pub struct Store {
-    pub db: DatabaseConnection,
+    pub db: PortfolioDb,
     pub kb: Kb,
 }
 
 pub struct Portfolios {
-    legacy: Arc<Store>,
-    target: db::DatabaseTarget,
-    directory: PathBuf,
-    cache: Mutex<HashMap<String, Arc<Store>>>,
+    default: Arc<Store>,
+    target: DatabaseTarget,
+    mysql_key_dir: PathBuf,
+    cache: Mutex<HashMap<i64, Arc<Store>>>,
 }
 
 impl Portfolios {
     pub fn new(db: DatabaseConnection, config: &crate::web::AppConfig) -> Self {
         let path = config.database_path.key_anchor(&config.mysql_key_dir);
-        let mut directory = path.as_os_str().to_owned();
-        directory.push(".members");
         Self {
-            legacy: Arc::new(Store { db, kb: Kb::new(&path) }),
+            default: Arc::new(Store { db: PortfolioDb::default_portfolio(db), kb: Kb::new(&path) }),
             target: config.database_path.clone(),
-            directory: directory.into(),
+            mysql_key_dir: config.mysql_key_dir.clone(),
             cache: Mutex::default(),
         }
     }
 
-    pub async fn open(&self, user: &User) -> Result<Arc<Store>> {
-        if user.legacy {
-            return Ok(self.legacy.clone());
+    pub async fn open(&self, user: &User) -> Arc<Store> {
+        if user.portfolio_id == DEFAULT_PORTFOLIO_ID {
+            return self.default.clone();
         }
         let mut cache = self.cache.lock().await;
-        if let Some(store) = cache.get(&user.portfolio_key) {
-            return Ok(store.clone());
+        if let Some(store) = cache.get(&user.portfolio_id) {
+            return store.clone();
         }
-        let path = self.directory.join(format!("{}.db", user.portfolio_key));
-        let db = self.target.connect_member(&user.portfolio_key, &path).await?;
+        let path = self.target.member_key_anchor(&self.mysql_key_dir, &user.portfolio_key);
+        let db = PortfolioDb::new(self.default.db.conn.clone(), user.portfolio_id);
         let store = Arc::new(Store { db, kb: Kb::new(&path) });
         if cache.len() >= 32 {
             cache.retain(|_, store| Arc::strong_count(store) > 1);
         }
-        cache.insert(user.portfolio_key.clone(), store.clone());
-        Ok(store)
+        cache.insert(user.portfolio_id, store.clone());
+        store
     }
+}
+
+/// CLI requests are local. With no explicit email they keep using the default portfolio.
+pub async fn open_cli(config: &crate::web::AppConfig, db: DatabaseConnection, email: Option<&str>) -> Result<Store> {
+    let target = &config.database_path;
+    let dir = &config.mysql_key_dir;
+    let (id, key_path) = if let Some(email) = email {
+        let email = email.trim().to_ascii_lowercase();
+        let row = db.query_one_raw(sql(&db,
+            "SELECT p.id, u.portfolio_key FROM portfolios p JOIN users u ON u.id=p.user_id WHERE u.email=?",
+            [email.into()],
+        )).await?.context("해당 이메일의 원장이 없습니다")?;
+        let id = row.try_get("", "id")?;
+        let key: String = row.try_get("", "portfolio_key")?;
+        let path = if id == DEFAULT_PORTFOLIO_ID { target.key_anchor(dir) } else { target.member_key_anchor(dir, &key) };
+        (id, path)
+    } else {
+        (DEFAULT_PORTFOLIO_ID, target.key_anchor(dir))
+    };
+    Ok(Store { db: PortfolioDb::new(db, id), kb: Kb::new(&key_path) })
 }
 
 pub async fn members(db: &DatabaseConnection, parent: i64) -> Result<Vec<User>> {
     db.query_all_raw(sql(db,
-        "SELECT * FROM users WHERE id=? OR parent_id=? ORDER BY parent_id IS NOT NULL,id",
+        "SELECT u.*, p.id AS portfolio_id FROM users u JOIN portfolios p ON p.user_id=u.id
+         WHERE u.id=? OR u.parent_id=? ORDER BY u.parent_id IS NOT NULL,u.id",
         [parent.into(), parent.into()],
     ))
     .await?
@@ -109,7 +129,7 @@ impl<'r> FromRequest<'r> for Scope<'r> {
                 (family.next().context("가족 계정이 없습니다")?, family.collect())
             };
             Ok(Self {
-                store: stores.open(&root).await?,
+                store: stores.open(&root).await,
                 stores,
                 root,
                 children,
@@ -143,12 +163,12 @@ impl<'r> FromRequest<'r> for Editable<'r> {
 }
 
 impl Editable<'_> {
-    pub fn inner(&self) -> &DatabaseConnection {
+    pub fn inner(&self) -> &PortfolioDb {
         &self.0.store.db
     }
 }
 
-async fn snapshot(db: &DatabaseConnection) -> Result<Portfolio> {
+async fn snapshot(db: &PortfolioDb) -> Result<Portfolio> {
     let txn = db.begin().await?;
     let p = model::load_portfolio(&txn).await?;
     txn.commit().await?;
@@ -167,7 +187,7 @@ impl Scope<'_> {
             }
         }
         for child in &self.children {
-            let store = self.stores.open(child).await?;
+            let store = self.stores.open(child).await;
             append_member(&mut combined, child, snapshot(&store.db).await?)?;
         }
         Ok(combined)

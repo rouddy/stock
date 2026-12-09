@@ -132,7 +132,8 @@ curl -s -H "Authorization: Bearer <token>" -X POST http://127.0.0.1:8000/mcp \
 - 로그는 모두 표준 에러로 나갑니다(stdout에는 MCP 메시지만 나감).
 - 표준 입력이 닫히면(EOF) 프로세스가 끝납니다.
 - `Rocket.toml`을 현재 디렉터리와 상위 디렉터리에서 찾고, `database_path`는 실행 위치 기준 상대 경로입니다. 클라이언트가 띄우는 프로세스는 작업 디렉터리가 정해져 있지 않으므로 **`--db`에 절대 경로를 주세요.**
-- 웹 서버와 stdio 프로세스가 같은 DB 파일을 동시에 열어도 됩니다. SQLite WAL 모드와 busy_timeout(5초)으로 동시 접근을 처리합니다. 대시보드는 30초마다 다시 읽으므로 stdio로 바꾼 내용도 곧 화면에 반영됩니다.
+- 모든 원장은 같은 DB를 씁니다. stdio는 기본 원장을 사용하며, `mcp --db <경로 또는 URL> --user <이메일>`로 해당 Google 계정의 원장을 선택할 수 있습니다.
+- 웹 서버와 stdio 프로세스가 같은 SQLite 파일을 동시에 열어도 됩니다. SQLite WAL 모드와 busy_timeout(5초)으로 동시 접근을 처리합니다. 대시보드는 30초마다 다시 읽으므로 stdio로 바꾼 내용도 곧 화면에 반영됩니다.
 
 ## 4. JSON-RPC 처리 규칙
 
