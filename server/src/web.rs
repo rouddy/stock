@@ -10,7 +10,7 @@ use rocket::data::{Data, ToByteUnit};
 use rocket::figment::Figment;
 use rocket::form::{Form, FromForm};
 use rocket::fs::{FileServer, TempFile};
-use rocket::http::{ContentType, Status};
+use rocket::http::{ContentType, Method, Status};
 use rocket::request::{self, FromRequest, Outcome, Request};
 use rocket::response::{self, Responder, Response, content::RawHtml};
 use rocket::{Build, Rocket, State, delete, get, post, routes};
@@ -607,7 +607,11 @@ pub fn build(figment: Figment, config: AppConfig, db: DatabaseConnection) -> Roc
                     let mcp = path.trim_end_matches('/') == "/mcp";
                     if path.starts_with("/api/") || path.starts_with("/oauth/") || mcp {
                         res.set_raw_header("Cache-Control", "no-store");
-                        res.set_raw_header("Referrer-Policy", "no-referrer");
+                        // 승인 폼의 POST에는 브라우저의 같은 출처 Origin 헤더가 필요하다.
+                        let consent_page = path.trim_end_matches('/') == "/oauth/consent"
+                            && req.method() == Method::Get && res.status() == Status::Ok;
+                        let policy = if consent_page { "same-origin" } else { "no-referrer" };
+                        res.set_raw_header("Referrer-Policy", policy);
                     }
                     if path.starts_with("/oauth/") {
                         res.set_raw_header("Pragma", "no-cache");
