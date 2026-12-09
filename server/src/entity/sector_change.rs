@@ -3,9 +3,11 @@
 use sea_orm::entity::prelude::*;
 
 #[derive(Clone, Debug, PartialEq, Eq, DeriveEntityModel)]
-#[sea_orm(table_name = "sector_changes")]
+#[sea_orm(table_name = "portfolio_sector_changes")]
 pub struct Model {
-    #[sea_orm(primary_key)]
+    #[sea_orm(primary_key, auto_increment = false)]
+    pub portfolio_id: i64,
+    #[sea_orm(primary_key, auto_increment = false)]
     pub id: i64,
     pub stock_id: i64,
     pub stock_name: String,

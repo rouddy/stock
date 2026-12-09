@@ -9,15 +9,20 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
 use reqwest::Url;
+
+use crate::db_merge;
 use sea_orm::sqlx::sqlite::SqliteJournalMode;
-use sea_orm::{ConnectOptions, ConnectionTrait, Database, DatabaseConnection, DbBackend, Statement, TransactionTrait};
+use sea_orm::{
+    ConnectOptions, ConnectionTrait, Database, DatabaseConnection, DbBackend, Statement,
+    TransactionTrait,
+};
 
 /// 스키마 버전은 PRAGMA user_version에 기록한다. 변경 시 SQL 파일을 추가하고 여기에 등록한다.
-const MIGRATIONS: &[&str] = &[
-    include_str!("../migrations/001_init.sql"),            // user_version 1
-    include_str!("../migrations/002_accounts.sql"),        // user_version 2: 계좌 테이블, holdings.account_id
+const LEGACY_SQLITE_MIGRATIONS: &[&str] = &[
+    include_str!("../migrations/001_init.sql"), // user_version 1
+    include_str!("../migrations/002_accounts.sql"), // user_version 2: 계좌 테이블, holdings.account_id
     include_str!("../migrations/003_holding_details.sql"), // user_version 3: 매입단가, 매입금액, 평가손익, 수익률
-    include_str!("../migrations/004_stocks.sql"),          // user_version 4: stocks 마스터 테이블과 holdings 원장 분리
+    include_str!("../migrations/004_stocks.sql"), // user_version 4: stocks 마스터 테이블과 holdings 원장 분리
     include_str!("../migrations/005_kb_connection.sql"),
     include_str!("../migrations/006_members.sql"),
     include_str!("../migrations/007_mcp_tokens.sql"),
@@ -38,16 +43,15 @@ impl TryFrom<String> for DatabaseTarget {
         if value.starts_with("mysql://") {
             let url = Url::parse(&value).context("MySQL URL 형식 오류")?;
             let name = url.path().trim_start_matches('/');
-            // MySQL identifiers are limited to 64 characters; reserve 35 for "_p_" and the key.
             ensure!(
                 url.host().is_some()
                     && !name.is_empty()
-                    && name.len() <= 29
+                    && name.len() <= 64
                     && name
                         .bytes()
                         .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-'))
                     && url.path() == format!("/{name}"),
-                "MySQL DB 이름은 영문, 숫자, 밑줄, 하이픈 1~29자로 지정하세요"
+                "MySQL DB 이름은 영문, 숫자, 밑줄, 하이픈 1~64자로 지정하세요"
             );
             Ok(Self::Mysql(url))
         } else {
@@ -77,39 +81,41 @@ impl DatabaseTarget {
         }
     }
 
+    /// KB key files keep their original paths across the database migration.
+    pub fn member_key_anchor(&self, mysql_key_dir: &Path, key: &str) -> PathBuf {
+        let mut path = self.key_anchor(mysql_key_dir).into_os_string();
+        path.push(".members");
+        PathBuf::from(path).join(format!("{key}.db"))
+    }
+
     pub async fn connect(&self) -> Result<DatabaseConnection> {
         match self {
-            Self::Sqlite(path) => connect(path).await,
+            Self::Sqlite(path) => {
+                let db = sqlite_pool(path, true).await?;
+                migrate_sqlite(&db, self).await?;
+                Ok(db)
+            }
             Self::Mysql(url) => {
                 let db = mysql_pool(url).await?;
-                migrate_mysql(&db, false).await?;
+                migrate_mysql(&db, self).await?;
                 Ok(db)
             }
         }
     }
 
-    pub async fn connect_member(&self, key: &str, local_path: &Path) -> Result<DatabaseConnection> {
+    pub(crate) async fn open_legacy_member(&self, key: &str) -> Result<DatabaseConnection> {
         ensure!(
             key.len() == 32 && key.bytes().all(|c| c.is_ascii_hexdigit()),
             "개인 원장 키 형식 오류"
         );
         match self {
-            Self::Sqlite(_) => connect_portfolio(local_path, true).await,
+            Self::Sqlite(_) => {
+                sqlite_pool(&self.member_key_anchor(Path::new(""), key), false).await
+            }
             Self::Mysql(url) => {
-                let schema = format!("{}_p_{key}", &url.path()[1..]);
-                // Use a separate connection: CREATE DATABASE would commit the login transaction.
-                let admin = mysql_pool(url).await?;
-                admin
-                    .execute_unprepared(&format!(
-                        "CREATE DATABASE IF NOT EXISTS `{schema}` CHARACTER SET utf8mb4"
-                    ))
-                    .await?;
-                admin.close().await?;
                 let mut member_url = url.clone();
-                member_url.set_path(&schema);
-                let db = mysql_pool(&member_url).await?;
-                migrate_mysql(&db, true).await?;
-                Ok(db)
+                member_url.set_path(&format!("{}_p_{key}", &url.path()[1..]));
+                mysql_pool(&member_url).await
             }
         }
     }
@@ -135,103 +141,243 @@ async fn mysql_pool(url: &Url) -> Result<DatabaseConnection> {
     Database::connect(options).await.context("MySQL 연결 실패")
 }
 
-async fn migrate_mysql(db: &DatabaseConnection, personal: bool) -> Result<()> {
-    db.execute_unprepared("CREATE TABLE IF NOT EXISTS schema_migrations (version INT PRIMARY KEY) ENGINE=InnoDB")
-        .await?;
-    let applied = db
+async fn mysql_version(db: &impl ConnectionTrait) -> Result<i32> {
+    let version = db
         .query_one_raw(Statement::from_string(
             DbBackend::MySql,
-            "SELECT version FROM schema_migrations WHERE version=1",
-        ))
-        .await?;
-    if applied.is_none() {
-        db.execute_unprepared(include_str!("../migrations/mysql/001_init.sql"))
-            .await?;
-        // 초기 데이터와 버전은 같은 트랜잭션으로 기록한다.
-        let txn = db.begin().await?;
-        if txn
-            .execute_unprepared("INSERT IGNORE INTO schema_migrations VALUES (1)")
-            .await?
-            .rows_affected()
-            == 1
-        {
-            txn.execute_unprepared(
-                "INSERT INTO settings (id) VALUES (1);
-                INSERT INTO fx_rates (currency,rate) VALUES ('KRW',1);
-                INSERT INTO asset_classes (code,name,sort_order) VALUES
-                ('equity','주식 위험자산',1),('cash','현금',2),('bond','채권',4)",
-            )
-            .await?;
-            if !personal {
-                txn.execute_unprepared("INSERT INTO asset_classes (code,name,sort_order) VALUES ('gold','금',3)")
-                    .await?;
-            }
-        }
-        txn.commit().await?;
-    }
-    if !personal
-        && db.query_one_raw(Statement::from_string(
-            DbBackend::MySql,
-            "SELECT version FROM schema_migrations WHERE version=2",
+            "SELECT COALESCE(MAX(version),0) FROM schema_migrations",
         ))
         .await?
-        .is_none()
-    {
-        db.execute_unprepared(include_str!("../migrations/mysql/002_mcp_oauth.sql"))
-            .await?;
-        db.execute_unprepared("INSERT IGNORE INTO schema_migrations VALUES (2)")
+        .context("MySQL 스키마 버전을 읽을 수 없습니다")?;
+    Ok(version.try_get_by_index(0)?)
+}
+
+async fn migrate_mysql(db: &DatabaseConnection, target: &DatabaseTarget) -> Result<()> {
+    db.execute_unprepared(
+        "CREATE TABLE IF NOT EXISTS schema_migrations (version INT PRIMARY KEY) ENGINE=InnoDB",
+    )
+    .await?;
+    let version = mysql_version(db).await?;
+    if version >= 3 {
+        return Ok(());
+    }
+    if version == 0 {
+        db.execute_unprepared(include_str!("../migrations/mysql/bootstrap_users.sql"))
             .await?;
     }
+    if version < 2 {
+        db.execute_unprepared(include_str!("../migrations/mysql/002_mcp_oauth.sql"))
+            .await?;
+    }
+    db.execute_unprepared(include_str!("../migrations/mysql/003_portfolios.sql"))
+        .await?;
+    let txn = db.begin().await?;
+    // Existing installations have a settings row in the original database.
+    // Schema version 3 and all copied data are committed together.
+    db_merge::migrate(&txn, target, version != 0).await?;
+    txn.execute_unprepared("INSERT IGNORE INTO schema_migrations VALUES (3)")
+        .await?;
+    txn.commit().await?;
     Ok(())
 }
 
-pub async fn connect(path: &Path) -> Result<DatabaseConnection> {
-    connect_portfolio(path, false).await
+#[cfg(test)]
+pub async fn connect(path: &Path) -> Result<crate::portfolio_db::PortfolioDb> {
+    let db = DatabaseTarget::Sqlite(path.into()).connect().await?;
+    Ok(crate::portfolio_db::PortfolioDb::default_portfolio(db))
 }
 
-pub async fn connect_portfolio(path: &Path, personal: bool) -> Result<DatabaseConnection> {
-    if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
-        std::fs::create_dir_all(dir).with_context(|| format!("DB 디렉터리 생성 실패: {}", dir.display()))?;
+async fn sqlite_pool(path: &Path, create: bool) -> Result<DatabaseConnection> {
+    if create {
+        if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
+            std::fs::create_dir_all(dir)
+                .with_context(|| format!("DB 디렉터리 생성 실패: {}", dir.display()))?;
+        }
     }
     let file = path.to_path_buf();
-    let mut options = ConnectOptions::new(format!("sqlite://{}", path.display()));
+    let mut options = ConnectOptions::new("sqlite://unused");
     options
         .max_connections(1)
         .min_connections(1)
         .sqlx_logging(false)
         .map_sqlx_sqlite_opts(move |o| {
-            o.filename(&file)
-                .create_if_missing(true)
-                .journal_mode(SqliteJournalMode::Wal)
+            let o = o
+                .filename(&file)
+                .create_if_missing(create)
                 .foreign_keys(true)
-                .busy_timeout(Duration::from_secs(5))
+                .busy_timeout(Duration::from_secs(5));
+            if create {
+                o.journal_mode(SqliteJournalMode::Wal)
+            } else {
+                o.read_only(true)
+            }
         });
-    let db = Database::connect(options)
+    Database::connect(options)
         .await
-        .with_context(|| format!("DB 열기 실패: {}", path.display()))?;
-    migrate(&db, personal).await?;
-    Ok(db)
+        .with_context(|| format!("DB 열기 실패: {}", path.display()))
 }
 
-async fn migrate(db: &DatabaseConnection, personal: bool) -> Result<()> {
+async fn sqlite_version(db: &impl ConnectionTrait) -> Result<i64> {
     let row = db
-        .query_one_raw(Statement::from_string(DbBackend::Sqlite, "PRAGMA user_version"))
+        .query_one_raw(Statement::from_string(
+            DbBackend::Sqlite,
+            "PRAGMA user_version",
+        ))
         .await?
         .context("PRAGMA user_version 조회 실패")?;
-    let current: i64 = row.try_get_by_index(0)?;
-    for (idx, sql) in MIGRATIONS.iter().enumerate().skip(current.max(0) as usize) {
-        let version = idx + 1;
-        let txn = db.begin().await?;
-        txn.execute_unprepared(sql)
-            .await
-            .with_context(|| format!("스키마 마이그레이션 v{version} 실패"))?;
-        if version == 1 && personal {
-            txn.execute_unprepared("DELETE FROM asset_classes WHERE code='gold'")
-                .await?;
-        }
-        txn.execute_unprepared(&format!("PRAGMA user_version = {version}"))
-            .await?;
-        txn.commit().await?;
+    Ok(row.try_get_by_index(0)?)
+}
+
+async fn migrate_sqlite(db: &DatabaseConnection, target: &DatabaseTarget) -> Result<()> {
+    if sqlite_version(db).await? >= 9 {
+        return Ok(());
     }
+    let txn = db.begin().await?;
+    txn.execute_unprepared(include_str!("../migrations/009_portfolios.sql"))
+        .await?;
+    let version = sqlite_version(&txn).await?;
+    if version < 9 {
+        // Fresh databases need the auth tables only. Older databases first upgrade
+        // their original portfolio schema so all source columns can be copied.
+        let start = if version == 0 { 5 } else { version as usize };
+        for (idx, sql) in LEGACY_SQLITE_MIGRATIONS.iter().enumerate().skip(start) {
+            txn.execute_unprepared(sql)
+                .await
+                .with_context(|| format!("스키마 마이그레이션 v{} 실패", idx + 1))?;
+        }
+        db_merge::migrate(&txn, target, version != 0).await?;
+        txn.execute_unprepared("PRAGMA user_version = 9").await?;
+    }
+    txn.commit().await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        model,
+        ops::{self, StockInput},
+        portfolio_db::PortfolioDb,
+    };
+
+    async fn legacy_sqlite(path: &Path, rows: &str) {
+        let db = sqlite_pool(path, true).await.unwrap();
+        for sql in LEGACY_SQLITE_MIGRATIONS {
+            db.execute_unprepared(sql).await.unwrap();
+        }
+        db.execute_unprepared("PRAGMA user_version = 8")
+            .await
+            .unwrap();
+        db.execute_unprepared(rows).await.unwrap();
+        db.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn sqlite_merges_personal_portfolio_and_retries_missing_source() {
+        let dir = tempfile::tempdir().unwrap();
+        let main = dir.path().join("stock.db");
+        let target = DatabaseTarget::Sqlite(main.clone());
+        let member_key = "0123456789abcdef0123456789abcdef";
+        let member = target.member_key_anchor(dir.path(), member_key);
+        legacy_sqlite(
+            &main,
+            &format!(
+                "UPDATE settings SET title='Default';
+                 INSERT INTO users (id,google_sub,email,legacy) VALUES (1,'owner','owner@example.com',1);
+                 INSERT INTO users (id,google_sub,email,portfolio_key,parent_id) VALUES (2,'member','member@example.com','{member_key}',1);
+                 INSERT INTO sessions (token_hash,user_id,expires) VALUES ('legacy-session',2,2000000000);
+                 INSERT INTO stocks (id,name,symbol,asset_class) VALUES (1,'Owner stock','SAME','equity');"
+            ),
+        ).await;
+
+        let error = target.connect().await.unwrap_err();
+        assert!(error.to_string().contains("사용자 2"));
+        let original = sqlite_pool(&main, false).await.unwrap();
+        assert_eq!(sqlite_version(&original).await.unwrap(), 8);
+        original.close().await.unwrap();
+
+        legacy_sqlite(
+            &member,
+            "UPDATE settings SET title='Member';
+             INSERT INTO accounts (id,company,account_number,account_type) VALUES (1,'Broker','123','isa');
+             INSERT INTO stocks (id,name,symbol,asset_class) VALUES (1,'Member stock','SAME','equity');
+             INSERT INTO stocks (id,name,symbol,asset_class) VALUES (7,'Deleted stock','OLD','equity');
+             DELETE FROM stocks WHERE id=7;
+             INSERT INTO holdings (id,stock_id,account_id,currency,market_value) VALUES (1,1,1,'KRW',123);
+             INSERT INTO sector_changes (stock_id,stock_name,reason) VALUES (7,'Deleted stock','History');
+             INSERT INTO kb_connection (id,sealed,verified_at) VALUES (1,x'1234','2026-12-09');",
+        ).await;
+
+        let db = target.connect().await.unwrap();
+        let default = PortfolioDb::default_portfolio(db.clone());
+        let personal = PortfolioDb::new(db.clone(), 2);
+        assert_eq!(
+            model::load_settings(&default).await.unwrap().title,
+            "Default"
+        );
+        assert_eq!(
+            model::load_settings(&personal).await.unwrap().title,
+            "Member"
+        );
+        assert_eq!(
+            model::load_stock(&default, 1).await.unwrap().unwrap().name,
+            "Owner stock"
+        );
+        assert_eq!(
+            model::load_stock(&personal, 1).await.unwrap().unwrap().name,
+            "Member stock"
+        );
+        assert!(model::load_holdings(&default).await.unwrap().is_empty());
+        assert_eq!(
+            model::load_holding(&personal, 1)
+                .await
+                .unwrap()
+                .unwrap()
+                .account_id,
+            Some(1)
+        );
+        assert_eq!(
+            model::load_sector_changes(&personal, Some(7), 10)
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+
+        let session = db.query_one_raw(Statement::from_string(DbBackend::Sqlite,
+            "SELECT p.id FROM sessions s JOIN portfolios p ON p.user_id=s.user_id WHERE s.token_hash='legacy-session'"
+        )).await.unwrap().unwrap();
+        assert_eq!(session.try_get_by_index::<i64>(0).unwrap(), 2);
+        let kb = db
+            .query_one_raw(
+                personal
+                    .statement("SELECT sealed FROM portfolio_kb_connection WHERE portfolio_id=?"),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(kb.try_get_by_index::<Vec<u8>>(0).unwrap(), [0x12, 0x34]);
+        assert!(db.execute_unprepared(
+            "INSERT INTO portfolio_holdings (portfolio_id,id,stock_id,account_id,currency,market_value) VALUES (0,9,1,1,'KRW',1)"
+        ).await.is_err());
+
+        let new_stock = ops::upsert_stocks(
+            &personal,
+            vec![StockInput {
+                name: Some("New stock".into()),
+                asset_class: Some("equity".into()),
+                ..Default::default()
+            }],
+        )
+        .await
+        .unwrap();
+        assert_eq!(new_stock.ids, [8]);
+        db.close().await.unwrap();
+
+        std::fs::remove_file(member).unwrap();
+        let reopened = target.connect().await.unwrap();
+        let personal = PortfolioDb::new(reopened, 2);
+        assert_eq!(model::load_stocks(&personal).await.unwrap().len(), 2);
+    }
 }
