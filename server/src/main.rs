@@ -10,16 +10,18 @@
 
 mod allocation_plan;
 mod auth;
-mod family;
-mod kb;
-mod research;
 mod db;
+mod db_merge;
 mod entity;
+mod family;
 mod graphql;
+mod kb;
 mod mcp;
 mod mcp_oauth;
 mod model;
 mod ops;
+mod portfolio_db;
+mod research;
 mod seed;
 mod summary;
 mod web;
@@ -30,9 +32,10 @@ use std::process::ExitCode;
 
 use anyhow::{Result, anyhow, bail};
 use rocket::figment::Figment;
-use sea_orm::{DatabaseConnection, EntityTrait, PaginatorTrait};
+use sea_orm::{ColumnTrait, EntityTrait, PaginatorTrait, QueryFilter};
 
 use crate::entity::holding;
+use crate::portfolio_db::PortfolioDb;
 use crate::web::AppConfig;
 
 const USAGE: &str = "\
@@ -47,6 +50,7 @@ stock-portfolio — 가족 포트폴리오 비중/목표 관리 서버
 
 옵션:
   --db <path>       SQLite 파일 경로 또는 MySQL URL (기본: Rocket.toml의 database_path)
+  --user <email>    mcp·seed·import에 사용할 개인 원장 (생략 시 기본 원장)
   --force           seed 시 기존 데이터를 지우고 다시 입력
   --account <num>   계좌번호 지정 (엑셀 내에 계좌번호가 없을 때 사용)
   --company <name>  증권회사 이름 지정 (자동 인식 대신 지정할 때 사용)
@@ -55,6 +59,7 @@ stock-portfolio — 가족 포트폴리오 비중/목표 관리 서버
 struct Cli {
     command: String,
     db: Option<PathBuf>,
+    user: Option<String>,
     force: bool,
     paths: Vec<PathBuf>,
     account: Option<String>,
@@ -64,6 +69,7 @@ struct Cli {
 fn parse_cli() -> Result<Cli> {
     let mut command = None;
     let mut db = None;
+    let mut user = None;
     let mut force = false;
     let mut paths = Vec::new();
     let mut account = None;
@@ -72,6 +78,7 @@ fn parse_cli() -> Result<Cli> {
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--db" => db = Some(PathBuf::from(args.next().ok_or_else(|| anyhow!("--db 뒤에 경로가 필요합니다"))?)),
+            "--user" => user = Some(args.next().ok_or_else(|| anyhow!("--user 뒤에 이메일이 필요합니다"))?),
             "--force" => force = true,
             "--account" => account = Some(args.next().ok_or_else(|| anyhow!("--account 뒤에 계좌번호가 필요합니다"))?),
             "--company" => company = Some(args.next().ok_or_else(|| anyhow!("--company 뒤에 회사명이 필요합니다"))?),
@@ -84,6 +91,7 @@ fn parse_cli() -> Result<Cli> {
     Ok(Cli {
         command: command.unwrap_or_else(|| "serve".into()),
         db,
+        user,
         force,
         paths,
         account,
@@ -100,11 +108,14 @@ fn load_config(db_override: Option<PathBuf>) -> Result<(Figment, AppConfig)> {
     Ok((figment, config))
 }
 
-async fn holding_count(db: &DatabaseConnection) -> Result<u64> {
-    Ok(holding::Entity::find().count(db).await?)
+async fn holding_count(db: &PortfolioDb) -> Result<u64> {
+    Ok(holding::Entity::find().filter(holding::Column::PortfolioId.eq(db.id)).count(&db.conn).await?)
 }
 
 async fn run(cli: Cli) -> Result<()> {
+    if cli.user.is_some() && !matches!(cli.command.as_str(), "mcp" | "seed" | "import" | "import-xlsx") {
+        bail!("--user는 mcp, seed, import에서 사용할 수 있습니다");
+    }
     match cli.command.as_str() {
         "help" => {
             print!("{USAGE}");
@@ -118,7 +129,7 @@ async fn run(cli: Cli) -> Result<()> {
             let (figment, config) = load_config(cli.db)?;
             let db = config.database_path.connect().await?;
             eprintln!("[db] {}", config.database_path);
-            if holding_count(&db).await? == 0 {
+            if holding_count(&PortfolioDb::default_portfolio(db.clone())).await? == 0 {
                 eprintln!("[db] 종목이 없습니다. `stock-portfolio seed` 로 예제 데이터를 넣을 수 있습니다.");
             }
             web::build(figment, config, db)
@@ -131,22 +142,25 @@ async fn run(cli: Cli) -> Result<()> {
             let (_, config) = load_config(cli.db)?;
             let db = config.database_path.connect().await?;
             eprintln!("[db] {}", config.database_path);
-            mcp::run_stdio(&db, &kb::Kb::new(&config.database_path.key_anchor(&config.mysql_key_dir))).await
+            let store = family::open_cli(&config, db, cli.user.as_deref()).await?;
+            mcp::run_stdio(&store.db, &store.kb).await
         }
         "seed" => {
             let (_, config) = load_config(cli.db)?;
             let db = config.database_path.connect().await?;
-            seed::seed_example(&db, cli.force).await?;
+            let store = family::open_cli(&config, db, cli.user.as_deref()).await?;
+            seed::seed_example(&store.db, cli.force).await?;
             println!(
                 "예제 데이터 입력 완료: {} ({}개 종목)",
                 config.database_path,
-                holding_count(&db).await?
+                holding_count(&store.db).await?
             );
             Ok(())
         }
         "import" | "import-xlsx" => {
             let (_, config) = load_config(cli.db)?;
             let db = config.database_path.connect().await?;
+            let store = family::open_cli(&config, db, cli.user.as_deref()).await?;
             if cli.paths.is_empty() {
                 bail!("가져올 엑셀(.xlsx) 파일 경로를 지정하세요.\n예: stock-portfolio import example/KB증권.xlsx\n또는 stock-portfolio import example/*.xlsx");
             }
@@ -182,7 +196,7 @@ async fn run(cli: Cli) -> Result<()> {
                     valuation_date: None,
                     fx_rates: None,
                 };
-                let res = xlsx_import::import_file(&db, &file, &opts).await?;
+                let res = xlsx_import::import_file(&store.db, &file, &opts).await?;
 
                 println!("  [서식: {}]", res.broker_format);
                 for acc in res.accounts {
@@ -198,7 +212,7 @@ async fn run(cli: Cli) -> Result<()> {
                     eprintln!("  [주의] {w}");
                 }
             }
-            println!("가져오기 완료! 총 보유 종목 수: {}", holding_count(&db).await?);
+            println!("가져오기 완료! 총 보유 종목 수: {}", holding_count(&store.db).await?);
             Ok(())
         }
         other => bail!("알 수 없는 명령: {other}\n\n{USAGE}"),

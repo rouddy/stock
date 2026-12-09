@@ -1,12 +1,12 @@
-//! 포트폴리오 전역 설정 (id = 1 단일 행)
+//! 원장별 설정 (portfolio_id당 한 행)
 
 use sea_orm::entity::prelude::*;
 
 #[derive(Clone, Debug, PartialEq, DeriveEntityModel)]
-#[sea_orm(table_name = "settings")]
+#[sea_orm(table_name = "portfolio_settings")]
 pub struct Model {
     #[sea_orm(primary_key, auto_increment = false)]
-    pub id: i32,
+    pub portfolio_id: i64,
     pub title: String,
     pub base_currency: String,
     pub valuation_date: Option<String>,

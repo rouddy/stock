@@ -1,7 +1,7 @@
 //! 운용사 공개 보유내역과 로컬 섹터 목표를 같은 분모로 비교한다.
 use crate::{kb, model, summary};
 use anyhow::{Context, Result, ensure};
-use sea_orm::DatabaseConnection;
+use crate::portfolio_db::PortfolioDb;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -184,7 +184,7 @@ fn benchmark(input: &str) -> Result<(String, Value)> {
     Ok((url.clone(), json!({"product_url":product_url,"holdings_url":url})))
 }
 
-pub async fn compare(db: &DatabaseConnection, args: Comparison) -> Result<Value> {
+pub async fn compare(db: &PortfolioDb, args: Comparison) -> Result<Value> {
     let (url, fund) = benchmark(&args.etf)?;
     let limit = args.limit.unwrap_or(50);
     ensure!((1..=200).contains(&limit), "limit은 1~200입니다");

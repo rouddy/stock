@@ -67,19 +67,16 @@ curl -sSI https://stock.ster.pe.kr/mcp
 | SQLite | `/data/portfolio.db` | 기존 `stock-data` PVC |
 | MySQL 8.0.16 이상 | `mysql://stock_app:PASSWORD@mysql.example:3306/stock?ssl-mode=VERIFY_IDENTITY` | 외부 MySQL 서버 |
 
-MySQL에서는 기본 데이터베이스(예: `stock`)를 먼저 만들고 앱 계정에 해당 DB의 테이블 생성과 읽기·쓰기 권한을 부여합니다. 개인 원장은 첫 로그인 시 `stock_p_<32자리 원장 키>` 데이터베이스로 생성됩니다. 앱 계정에는 이 이름 패턴의 DB 생성 및 테이블 생성·읽기·쓰기 권한도 필요합니다. 두 범위에 필요한 권한은 `CREATE, REFERENCES, SELECT, INSERT, UPDATE, DELETE`입니다. 기본 DB 이름은 영문·숫자·밑줄·하이픈 1~29자이며 URL의 사용자명과 비밀번호에 쓰이는 특수문자는 퍼센트 인코딩합니다. 사설 CA를 쓰면 인증서를 Pod에 마운트하고 URL의 `ssl-ca`로 경로를 지정합니다.
-
-기본 DB가 `stock`이고 앱 계정 `stock_app`이 이미 있는 경우, 관리자가 실행할 SQL 예시는 다음과 같습니다. 계정의 호스트 부분은 설치 환경에 맞춥니다.
+앱은 인증 정보와 모든 원장을 지정된 DB 하나에 저장합니다. MySQL은 DB(예: `stock`)를 먼저 만들어 앱 계정에 다음 권한을 부여합니다. DB 이름은 영문·숫자·밑줄·하이픈 1~64자입니다. URL의 사용자명과 비밀번호에 쓰이는 특수문자는 퍼센트 인코딩합니다. 사설 CA를 쓰면 인증서를 Pod에 마운트하고 URL의 `ssl-ca`로 경로를 지정합니다.
 
 ```sql
 CREATE DATABASE IF NOT EXISTS stock CHARACTER SET utf8mb4;
 GRANT CREATE, REFERENCES, SELECT, INSERT, UPDATE, DELETE ON stock.* TO 'stock_app'@'%';
-GRANT CREATE, REFERENCES, SELECT, INSERT, UPDATE, DELETE ON `stock\_p\_%`.* TO 'stock_app'@'%';
 ```
 
-기존 SQLite 배포를 업데이트할 때도 Secret 파일에 `ROCKET_DATABASE_PATH=/data/portfolio.db`를 추가하고 `k8s/scripts/configure-secret.sh`를 먼저 실행합니다. MySQL을 선택하면 새 원장이 초기화됩니다. 기존 SQLite 데이터를 이어 쓰려면 별도 데이터 이관이 필요합니다. 이 버전의 서버 이미지를 게시한 뒤 `k8s/scripts/deploy.sh`로 적용하고, 이후 Secret 값만 바꿀 때는 Deployment를 재시작합니다.
+기존 배포는 **같은 `ROCKET_DATABASE_PATH`로 업데이트**합니다. 업데이트 전에 서버와 CLI 쓰기를 중지하고 기존 DB 전체와 KB 키를 백업합니다. 새 서버의 첫 시작에서 기본 원장과 기존 개인 원장을 자동으로 합칩니다. SQLite는 `portfolio.db.members/`의 개인 원장 파일을 읽고, MySQL은 `stock_p_<원장 키>` DB를 읽습니다. MySQL 앱 계정에는 이관이 끝날 때까지 기존 개인 DB의 `SELECT` 권한이 필요합니다. 이관 중 오류가 나면 시작에 실패하며, 원본 DB를 복구한 뒤 다시 시작하면 이관을 재시도합니다.
 
-MySQL 백업에는 기본 DB와 개인 DB를 모두 포함합니다. KB 연결을 사용하면 복호화 키가 있는 `stock-data` PVC의 `/data/mysql-keys/`도 함께 백업·복구합니다. 아래의 `backup-data.sh`는 기본 SQLite 배포용입니다.
+업데이트 후 MySQL은 지정한 DB 하나를 백업합니다. KB 연결을 사용하면 `stock-data` PVC의 `/data/mysql-keys/`도 함께 백업합니다. 아래의 `backup-data.sh`는 SQLite 배포용입니다. SQLite에서 MySQL로 저장소 종류를 바꿀 때는 별도 데이터 이관이 필요합니다.
 
 ## 웹 ZIP 업데이트와 롤백
 
@@ -103,7 +100,7 @@ Docker Hub에는 `linux/amd64`와 `linux/arm64` 이미지를 `rouddy/stock:<vers
 
 ## 데이터 보관과 백업
 
-`stock-data` PVC의 `/data`에 기본 SQLite 원장, 개인 원장이 있는 `portfolio.db.members/`, KB 연결 암호화 키를 함께 저장합니다. Deployment는 `replicas: 1`과 `Recreate`로 동작하므로 새 버전을 시작할 때 짧게 접속이 끊깁니다. PVC는 `app/`과 별도로 관리되어 앱을 삭제한 뒤에도 남습니다. 현재 클러스터의 `longhorn` StorageClass는 `Retain` 정책을 사용합니다.
+`stock-data` PVC의 `/data`에 SQLite DB `portfolio.db`와 KB 연결 암호화 키를 저장합니다. 개인 원장의 KB 키는 `portfolio.db.members/` 아래에 있습니다. Deployment는 `replicas: 1`과 `Recreate`로 동작하므로 새 버전을 시작할 때 짧게 접속이 끊깁니다. PVC는 `app/`과 별도로 관리되어 앱을 삭제한 뒤에도 남습니다. 현재 클러스터의 `longhorn` StorageClass는 `Retain` 정책을 사용합니다.
 
 전체 데이터를 한 시점으로 백업하려면 서버를 중지한 뒤 다음 명령을 실행합니다. 백업에는 금융 데이터와 KB 연결 키가 들어갑니다.
 

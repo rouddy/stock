@@ -8,7 +8,7 @@
 //! 계좌·시세·환율·보유 수량/평가액 직접 변경 같은 사실(원장) 데이터 수정은 MCP에서 제공하지 않으며 REST API로 처리한다.
 
 use anyhow::{Context, Result, bail};
-use sea_orm::DatabaseConnection;
+use crate::portfolio_db::PortfolioDb;
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
@@ -48,7 +48,7 @@ pub enum Transport {
 const LOCAL_XLSX_TOOL: &str = "import_holdings_xlsx";
 
 /// 원문 메시지 하나(또는 배치)를 처리한다. 응답할 것이 없으면(알림 등) None.
-pub async fn handle_raw(db: &DatabaseConnection, kb: Option<&Kb>, raw: &str, transport: Transport) -> Option<String> {
+pub async fn handle_raw(db: &PortfolioDb, kb: Option<&Kb>, raw: &str, transport: Transport) -> Option<String> {
     let parsed: Value = match serde_json::from_str(raw) {
         Ok(v) => v,
         Err(e) => return Some(error_response(Value::Null, -32700, &format!("Parse error: {e}")).to_string()),
@@ -69,7 +69,7 @@ pub async fn handle_raw(db: &DatabaseConnection, kb: Option<&Kb>, raw: &str, tra
     out.map(|v| v.to_string())
 }
 
-async fn handle_message(db: &DatabaseConnection, kb: Option<&Kb>, msg: Value, transport: Transport) -> Option<Value> {
+async fn handle_message(db: &PortfolioDb, kb: Option<&Kb>, msg: Value, transport: Transport) -> Option<Value> {
     let Value::Object(obj) = msg else {
         return Some(error_response(Value::Null, -32600, "Invalid Request"));
     };
@@ -123,7 +123,7 @@ fn initialize(params: &Value, transport: Transport) -> Value {
     })
 }
 
-async fn tools_call(db: &DatabaseConnection, kb: Option<&Kb>, params: &Value, transport: Transport) -> Result<Value, (i64, String)> {
+async fn tools_call(db: &PortfolioDb, kb: Option<&Kb>, params: &Value, transport: Transport) -> Result<Value, (i64, String)> {
     let name = params
         .get("name")
         .and_then(Value::as_str)
@@ -207,7 +207,7 @@ struct McpSettingsArgs {
 }
 
 /// None이면 알 수 없는 도구
-async fn run_tool(db: &DatabaseConnection, kb: Option<&Kb>, name: &str, args: Value, transport: Transport) -> Option<Result<Value>> {
+async fn run_tool(db: &PortfolioDb, kb: Option<&Kb>, name: &str, args: Value, transport: Transport) -> Option<Result<Value>> {
     Some(match name {
         "query_kb" => {
             async {
@@ -239,11 +239,11 @@ async fn run_tool(db: &DatabaseConnection, kb: Option<&Kb>, name: &str, args: Va
     })
 }
 
-async fn get_portfolio_summary(db: &DatabaseConnection) -> Result<Value> {
+async fn get_portfolio_summary(db: &PortfolioDb) -> Result<Value> {
     Ok(serde_json::to_value(summary::compute(&model::load_portfolio(db).await?))?)
 }
 
-async fn list_stocks(db: &DatabaseConnection, args: Value) -> Result<Value> {
+async fn list_stocks(db: &PortfolioDb, args: Value) -> Result<Value> {
     let filter: StockFilter = parse(args)?;
     let p = model::load_portfolio(db).await?;
     let views = summary::filter_stocks(summary::stock_views(&p), &filter);
@@ -259,7 +259,7 @@ async fn list_stocks(db: &DatabaseConnection, args: Value) -> Result<Value> {
     }))
 }
 
-async fn list_holdings(db: &DatabaseConnection, args: Value) -> Result<Value> {
+async fn list_holdings(db: &PortfolioDb, args: Value) -> Result<Value> {
     let filter: HoldingFilter = parse(args)?;
     let p = model::load_portfolio(db).await?;
     let views = summary::filter_holdings(summary::holding_views(&p), &filter);
@@ -267,22 +267,22 @@ async fn list_holdings(db: &DatabaseConnection, args: Value) -> Result<Value> {
     Ok(json!({ "count": views.len(), "total_value_krw": total, "holdings": views }))
 }
 
-async fn get_strategy(db: &DatabaseConnection) -> Result<Value> {
+async fn get_strategy(db: &PortfolioDb) -> Result<Value> {
     Ok(serde_json::to_value(ops::strategy(db).await?)?)
 }
 
-async fn get_sector_change_history(db: &DatabaseConnection, args: Value) -> Result<Value> {
+async fn get_sector_change_history(db: &PortfolioDb, args: Value) -> Result<Value> {
     let a: HistoryArgs = parse(args)?;
     let limit = a.limit.unwrap_or(50).clamp(1, 500) as u64;
     Ok(json!({ "changes": model::load_sector_changes(db, a.stock_id, limit).await? }))
 }
 
-async fn list_accounts(db: &DatabaseConnection) -> Result<Value> {
+async fn list_accounts(db: &PortfolioDb) -> Result<Value> {
     let (accounts, unassigned) = summary::account_views(&model::load_portfolio(db).await?);
     Ok(json!({ "accounts": accounts, "unassigned_account_value": unassigned }))
 }
 
-async fn upsert_stocks(db: &DatabaseConnection, args: Value) -> Result<Value> {
+async fn upsert_stocks(db: &PortfolioDb, args: Value) -> Result<Value> {
     let a: StocksArgs = parse(args)?;
     let res = ops::upsert_stocks(db, a.stocks).await?;
     let p = model::load_portfolio(db).await?;
@@ -290,12 +290,12 @@ async fn upsert_stocks(db: &DatabaseConnection, args: Value) -> Result<Value> {
     Ok(json!({ "saved": saved, "warnings": res.warnings }))
 }
 
-async fn delete_stocks(db: &DatabaseConnection, args: Value) -> Result<Value> {
+async fn delete_stocks(db: &PortfolioDb, args: Value) -> Result<Value> {
     let a: IdsArgs = parse(args)?;
     Ok(json!({ "deleted": ops::delete_stocks(db, &a.ids).await? }))
 }
 
-async fn import_holdings_xlsx(db: &DatabaseConnection, args: Value) -> Result<Value> {
+async fn import_holdings_xlsx(db: &PortfolioDb, args: Value) -> Result<Value> {
     let a: ImportXlsxArgs = parse(args)?;
     let opts = crate::xlsx_import::ImportOptions {
         account_number: a.account_number.as_deref(),
@@ -310,30 +310,30 @@ async fn import_holdings_xlsx(db: &DatabaseConnection, args: Value) -> Result<Va
     Ok(json!(res))
 }
 
-async fn upsert_asset_classes(db: &DatabaseConnection, args: Value) -> Result<Value> {
+async fn upsert_asset_classes(db: &PortfolioDb, args: Value) -> Result<Value> {
     let a: AssetClassesArgs = parse(args)?;
     let warnings = ops::upsert_asset_classes(db, a.asset_classes).await?;
     Ok(json!({ "asset_classes": model::load_asset_classes(db).await?, "warnings": warnings }))
 }
 
-async fn upsert_sectors(db: &DatabaseConnection, args: Value) -> Result<Value> {
+async fn upsert_sectors(db: &PortfolioDb, args: Value) -> Result<Value> {
     let a: SectorsArgs = parse(args)?;
     let warnings = ops::upsert_sectors(db, a.sectors).await?;
     Ok(json!({ "sectors": model::load_sectors(db).await?, "warnings": warnings }))
 }
 
-async fn upsert_sector_groups(db: &DatabaseConnection, args: Value) -> Result<Value> {
+async fn upsert_sector_groups(db: &PortfolioDb, args: Value) -> Result<Value> {
     let a: SectorGroupsArgs = parse(args)?;
     ops::upsert_sector_groups(db, a.sector_groups).await?;
     Ok(json!({ "sector_groups": model::load_sector_groups(db).await? }))
 }
 
-async fn delete_strategy_items(db: &DatabaseConnection, args: Value) -> Result<Value> {
+async fn delete_strategy_items(db: &PortfolioDb, args: Value) -> Result<Value> {
     let deleted = ops::delete_strategy_items(db, parse(args)?).await?;
     Ok(json!({ "deleted": deleted, "warnings": ops::target_sum_warnings(db).await? }))
 }
 
-async fn update_settings(db: &DatabaseConnection, args: Value) -> Result<Value> {
+async fn update_settings(db: &PortfolioDb, args: Value) -> Result<Value> {
     if args.get("valuation_date").is_some() {
         bail!("valuation_date는 사실 데이터이므로 update_settings로 수정할 수 없습니다. 시세·환율 API(/api/market-data) 또는 엑셀 임포트를 사용하세요");
     }
@@ -653,7 +653,7 @@ fn tool_definitions(transport: Transport) -> Vec<Value> {
 
 /// 표준 입력에서 줄 단위 JSON-RPC 메시지를 읽고 표준 출력으로 응답한다.
 /// stdout에는 MCP 메시지만 써야 하므로 로그는 stderr로 보낸다.
-pub async fn run_stdio(db: &DatabaseConnection, kb: &Kb) -> Result<()> {
+pub async fn run_stdio(db: &PortfolioDb, kb: &Kb) -> Result<()> {
     eprintln!("[stock-portfolio] MCP stdio 서버 시작");
     let mut lines = BufReader::new(tokio::io::stdin()).lines();
     let mut stdout = tokio::io::stdout();
@@ -675,7 +675,7 @@ mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    async fn rpc(db: &DatabaseConnection, req: Value) -> Value {
+    async fn rpc(db: &PortfolioDb, req: Value) -> Value {
         let raw = handle_raw(db, None, &req.to_string(), Transport::Stdio).await.expect("응답 필요");
         serde_json::from_str(&raw).unwrap()
     }

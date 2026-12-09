@@ -6,8 +6,9 @@
 use std::collections::BTreeMap;
 
 use anyhow::{Result, bail};
-use sea_orm::{ConnectionTrait, DatabaseConnection, EntityTrait, PaginatorTrait, TransactionTrait};
+use sea_orm::{ColumnTrait, ConnectionTrait, EntityTrait, PaginatorTrait, QueryFilter};
 
+use crate::portfolio_db::PortfolioDb;
 use crate::entity::{account, holding, sector, stock};
 
 use crate::ops::{
@@ -210,30 +211,30 @@ fn sectors() -> Vec<SectorInput> {
 }
 
 /// 데이터가 이미 있으면 force 없이는 거부한다.
-pub async fn seed_example(db: &DatabaseConnection, force: bool) -> Result<()> {
-    let existing = holding::Entity::find().count(db).await?
-        + stock::Entity::find().count(db).await?
-        + sector::Entity::find().count(db).await?
-        + account::Entity::find().count(db).await?;
+pub async fn seed_example(db: &PortfolioDb, force: bool) -> Result<()> {
+    let txn = db.begin_write().await?;
+    let existing = holding::Entity::find().filter(holding::Column::PortfolioId.eq(txn.id)).count(&txn.conn).await?
+        + stock::Entity::find().filter(stock::Column::PortfolioId.eq(txn.id)).count(&txn.conn).await?
+        + sector::Entity::find().filter(sector::Column::PortfolioId.eq(txn.id)).count(&txn.conn).await?
+        + account::Entity::find().filter(account::Column::PortfolioId.eq(txn.id)).count(&txn.conn).await?;
     if existing > 0 && !force {
         bail!("이미 데이터가 있습니다. 덮어쓰려면 --force 옵션을 사용하세요 (기존 종목·계좌·섹터·이력이 삭제됩니다)");
     }
 
-    let txn = db.begin().await?;
-    txn.execute_unprepared(
-        "DELETE FROM holdings;
-         DELETE FROM stocks;
-         DELETE FROM accounts;
-         DELETE FROM sector_changes;
-         DELETE FROM sector_group_members;
-         DELETE FROM sector_groups;
-         DELETE FROM sectors;
-         DELETE FROM asset_classes WHERE code NOT IN ('equity', 'cash', 'gold', 'bond');
-         DELETE FROM fx_rates WHERE currency <> 'KRW';",
-    )
-    .await?;
-    if db.get_database_backend() == sea_orm::DbBackend::Sqlite {
-        txn.execute_unprepared("DELETE FROM sqlite_sequence WHERE name IN ('holdings','stocks','accounts','sectors','sector_groups','sector_changes')").await?;
+    for table in ["holdings", "stocks", "accounts", "sector_changes", "sector_group_members", "sector_groups", "sectors"] {
+        let query = format!("DELETE FROM portfolio_{table} WHERE portfolio_id=?");
+        txn.conn.execute_raw(txn.statement(&query)).await?;
+    }
+    txn.conn.execute_raw(txn.statement(
+        "DELETE FROM portfolio_asset_classes WHERE portfolio_id=? AND code NOT IN ('equity', 'cash', 'gold', 'bond')"
+    )).await?;
+    txn.conn.execute_raw(txn.statement(
+        "DELETE FROM portfolio_fx_rates WHERE portfolio_id=? AND currency <> 'KRW'"
+    )).await?;
+    if txn.conn.get_database_backend() == sea_orm::DbBackend::Sqlite {
+        txn.conn.execute_raw(txn.statement(
+            "UPDATE portfolios SET holding_seq=0,stock_seq=0,account_seq=0,sector_seq=0,sector_group_seq=0,sector_change_seq=0 WHERE id=?"
+        )).await?;
     }
     txn.commit().await?;
 

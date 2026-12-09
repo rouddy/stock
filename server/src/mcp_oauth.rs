@@ -749,7 +749,8 @@ pub(crate) async fn user(
     };
     db.query_one_raw(sql(
         db,
-        "SELECT u.* FROM mcp_oauth_tokens t JOIN users u ON u.id=t.user_id
+        "SELECT u.*,p.id AS portfolio_id FROM mcp_oauth_tokens t JOIN users u ON u.id=t.user_id
+         JOIN portfolios p ON p.user_id=u.id
          WHERE t.access_hash=? AND t.resource=? AND t.access_expires>? AND t.used=FALSE",
         [
             hash(token).into(),

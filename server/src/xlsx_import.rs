@@ -16,11 +16,12 @@ use std::path::Path;
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use calamine::{Data, Reader, Xlsx, open_workbook_auto};
 use sea_orm::{
-    ActiveModelTrait, ColumnTrait, ConnectionTrait, DatabaseConnection, EntityTrait, NotSet,
-    QueryFilter, Set, TransactionTrait,
+    ActiveModelTrait, ColumnTrait, ConnectionTrait, DatabaseTransaction, EntityTrait,
+    QueryFilter, Set,
 };
 use serde::Serialize;
 
+use crate::portfolio_db::{LocalId, PortfolioDb};
 use crate::entity::{account, fx_rate, holding, settings, stock};
 use crate::model::{AccountType, EQUITY, Sector, Stock};
 use crate::ops::{check_date, normalize_currency, now};
@@ -1263,7 +1264,7 @@ impl fmt::Display for MissingFxRates {
 impl std::error::Error for MissingFxRates {}
 
 async fn register_missing_fx_rates<C: ConnectionTrait>(
-    db: &C,
+    db: &PortfolioDb<C>,
     accounts: &[ParsedAccountData],
     supplied_rates: Option<&BTreeMap<String, f64>>,
 ) -> Result<()> {
@@ -1298,11 +1299,12 @@ async fn register_missing_fx_rates<C: ConnectionTrait>(
     }
     for (currency, rate) in new_rates {
         fx_rate::ActiveModel {
+            portfolio_id: Set(db.id),
             currency: Set(currency.to_owned()),
             rate: Set(rate),
             updated_at: Set(now()),
         }
-        .insert(db)
+        .insert(&db.conn)
         .await?;
     }
     Ok(())
@@ -1310,8 +1312,8 @@ async fn register_missing_fx_rates<C: ConnectionTrait>(
 
 /// 파싱된 계좌/종목 데이터를 DB에 반영한다.
 /// 같은 계좌번호의 기존 보유 잔고는 덮어쓰고, xlsx에 없는 보유 행은 삭제한다(stocks 마스터 행은 유지).
-pub async fn apply_import<C: ConnectionTrait>(
-    db: &C,
+pub async fn apply_import(
+    db: &PortfolioDb<DatabaseTransaction>,
     format: BrokerFormat,
     mut accounts_data: Vec<ParsedAccountData>,
     opts: &ImportOptions<'_>,
@@ -1376,14 +1378,15 @@ pub async fn apply_import<C: ConnectionTrait>(
                     );
                 }
                 let active = account::ActiveModel {
-                    id: NotSet,
+                    portfolio_id: Set(db.id),
+                    id: Set(db.next_id(LocalId::Account).await?),
                     company: Set(account_data.company.clone()),
                     account_number: Set(account_data.account_number.clone()),
                     account_type: Set(account_data.account_type.code().to_string()),
                     created_at: Set(ts.clone()),
                     updated_at: Set(ts.clone()),
                 };
-                let inserted_acc = active.insert(db).await?;
+                let inserted_acc = active.insert(&db.conn).await?;
                 let id = inserted_acc.id;
                 known_accounts.push(inserted_acc.try_into()?);
                 id
@@ -1391,9 +1394,9 @@ pub async fn apply_import<C: ConnectionTrait>(
         };
 
         // 2. 이 계좌의 기존 보유 잔고 조회
-        let existing_holdings: Vec<holding::Model> = holding::Entity::find()
+        let existing_holdings: Vec<holding::Model> = holding::Entity::find().filter(holding::Column::PortfolioId.eq(db.id))
             .filter(holding::Column::AccountId.eq(account_id))
-            .all(db)
+            .all(&db.conn)
             .await?;
 
         let mut matched_ids = HashSet::new();
@@ -1415,12 +1418,12 @@ pub async fn apply_import<C: ConnectionTrait>(
                             "'{}' 종목의 자산군 '{ac}'이(가) 등록되어 있지 않습니다. 자산 배분 설정에서 자산군을 등록하세요.",
                             h.name
                         );
-                        let insert = if db.get_database_backend() == sea_orm::DbBackend::MySql {
-                            "INSERT INTO asset_classes(code,name,sort_order) VALUES('gold','금',4) ON DUPLICATE KEY UPDATE code=code"
+                        let insert = if db.conn.get_database_backend() == sea_orm::DbBackend::MySql {
+                            "INSERT INTO portfolio_asset_classes(portfolio_id,code,name,sort_order) VALUES(?,'gold','금',4) ON DUPLICATE KEY UPDATE code=code"
                         } else {
-                            "INSERT OR IGNORE INTO asset_classes(code,name,sort_order) VALUES('gold','금',4)"
+                            "INSERT INTO portfolio_asset_classes(portfolio_id,code,name,sort_order) VALUES(?,'gold','금',4) ON CONFLICT(portfolio_id,code) DO NOTHING"
                         };
-                        db.execute_unprepared(insert).await?;
+                        db.conn.execute_raw(db.statement(insert)).await?;
                         asset_classes.insert(ac.clone());
                     }
                     let sector_id = if ac == EQUITY {
@@ -1440,7 +1443,8 @@ pub async fn apply_import<C: ConnectionTrait>(
                         .filter(|s| !s.is_empty())
                         .map(str::to_ascii_uppercase);
                     let active = stock::ActiveModel {
-                        id: NotSet,
+                        portfolio_id: Set(db.id),
+                        id: Set(db.next_id(LocalId::Stock).await?),
                         name: Set(h.name.trim().to_string()),
                         symbol: Set(symbol),
                         asset_class: Set(ac),
@@ -1452,7 +1456,7 @@ pub async fn apply_import<C: ConnectionTrait>(
                         created_at: Set(ts.clone()),
                         updated_at: Set(ts.clone()),
                     };
-                    let new_stock: Stock = active.insert(db).await?.into();
+                    let new_stock: Stock = active.insert(&db.conn).await?.into();
                     let sid = new_stock.id;
                     known_stocks.push(new_stock);
                     created_stocks += 1;
@@ -1468,6 +1472,7 @@ pub async fn apply_import<C: ConnectionTrait>(
                 Some(old) => {
                     matched_ids.insert(old.id);
                     let active = holding::ActiveModel {
+                        portfolio_id: Set(db.id),
                         id: Set(old.id),
                         stock_id: Set(stock_id),
                         owner: Set(old.owner.clone()),
@@ -1483,13 +1488,14 @@ pub async fn apply_import<C: ConnectionTrait>(
                         created_at: Set(old.created_at.clone()),
                         updated_at: Set(ts.clone()),
                     };
-                    active.update(db).await?;
+                    active.update(&db.conn).await?;
                     updated += 1;
                     holding_names.push(format!("{} (갱신)", h.name));
                 }
                 None => {
                     let active = holding::ActiveModel {
-                        id: NotSet,
+                        portfolio_id: Set(db.id),
+                        id: Set(db.next_id(LocalId::Holding).await?),
                         stock_id: Set(stock_id),
                         owner: Set("가족".into()),
                         account_id: Set(Some(account_id)),
@@ -1504,7 +1510,7 @@ pub async fn apply_import<C: ConnectionTrait>(
                         created_at: Set(ts.clone()),
                         updated_at: Set(ts.clone()),
                     };
-                    active.insert(db).await?;
+                    active.insert(&db.conn).await?;
                     inserted += 1;
                     holding_names.push(format!("{} (신규)", h.name));
                 }
@@ -1515,7 +1521,7 @@ pub async fn apply_import<C: ConnectionTrait>(
         let mut deleted = 0;
         for old in &existing_holdings {
             if !matched_ids.contains(&old.id) {
-                holding::Entity::delete_by_id(old.id).exec(db).await?;
+                holding::Entity::delete_by_id((db.id, old.id)).exec(&db.conn).await?;
                 deleted += 1;
                 let stock_name = known_stocks
                     .iter()
@@ -1544,12 +1550,12 @@ pub async fn apply_import<C: ConnectionTrait>(
 
     // 평가 기준일 갱신
     settings::ActiveModel {
-        id: Set(1),
+        portfolio_id: Set(db.id),
         valuation_date: Set(Some(val_date.clone())),
         updated_at: Set(now()),
         ..Default::default()
     }
-    .update(db)
+    .update(&db.conn)
     .await?;
 
     Ok(ImportResult {
@@ -1563,7 +1569,7 @@ pub async fn apply_import<C: ConnectionTrait>(
 
 /// 파일 경로에서 임포트 실행
 pub async fn import_file(
-    db: &DatabaseConnection,
+    db: &PortfolioDb,
     path: &Path,
     opts: &ImportOptions<'_>,
 ) -> Result<ImportResult> {
@@ -1578,7 +1584,7 @@ pub async fn import_file(
 
 /// 메모리 바이트 버퍼에서 임포트 실행 (웹 업로드용)
 pub async fn import_bytes(
-    db: &DatabaseConnection,
+    db: &PortfolioDb,
     bytes: Vec<u8>,
     opts: &ImportOptions<'_>,
 ) -> Result<ImportResult> {
@@ -1587,13 +1593,13 @@ pub async fn import_bytes(
 }
 
 async fn import_workbook<R: Reader<RS>, RS: Read + Seek>(
-    db: &DatabaseConnection,
+    db: &PortfolioDb,
     reader: R,
     opts: &ImportOptions<'_>,
 ) -> Result<ImportResult> {
-    let txn = db.begin().await?;
-    let usd_fx = fx_rate::Entity::find_by_id("USD".to_string())
-        .one(&txn)
+    let txn = db.begin_write().await?;
+    let usd_fx = fx_rate::Entity::find_by_id((txn.id, "USD".to_string()))
+        .one(&txn.conn)
         .await?
         .map(|r| r.rate)
         .or_else(|| opts.fx_rates.and_then(|rates| rates.get("USD")).copied())

@@ -14,7 +14,7 @@ use rocket::{Request, Route, State, delete, get, post, routes};
 use sea_orm::{ConnectionTrait, DatabaseConnection, DbBackend, QueryResult, Statement, TransactionTrait};
 use serde::{Deserialize, Serialize};
 
-use crate::{family::Portfolios, web::AppConfig};
+use crate::web::AppConfig;
 
 pub type HttpError = (Status, String);
 const SESSION: &str = "portfolio_session";
@@ -36,7 +36,7 @@ pub struct User {
     pub email: String,
     pub parent_id: Option<i64>,
     #[serde(skip)]
-    pub legacy: bool,
+    pub portfolio_id: i64,
     #[serde(skip)]
     pub portfolio_key: String,
 }
@@ -47,7 +47,7 @@ impl User {
             id: row.try_get("", "id")?,
             email: row.try_get("", "email")?,
             parent_id: row.try_get("", "parent_id")?,
-            legacy: row.try_get("", "legacy")?,
+            portfolio_id: row.try_get("", "portfolio_id")?,
             portfolio_key: row.try_get("", "portfolio_key")?,
         })
     }
@@ -71,7 +71,8 @@ impl<'r> FromRequest<'r> for User {
         };
         let db = req.rocket().state::<DatabaseConnection>().unwrap();
         match db.query_one_raw(sql(db,
-            "SELECT u.* FROM sessions s JOIN users u ON u.id=s.user_id WHERE s.token_hash=? AND s.expires>?",
+            "SELECT u.*,p.id AS portfolio_id FROM sessions s JOIN users u ON u.id=s.user_id
+             JOIN portfolios p ON p.user_id=u.id WHERE s.token_hash=? AND s.expires>?",
             [hash(cookie.value()).into(), chrono::Utc::now().timestamp().into()],
         )).await.map_err(anyhow::Error::from).and_then(|row| row.map(User::from_row).transpose()) {
             Ok(Some(user)) => Outcome::Success(user),
@@ -95,7 +96,8 @@ pub(crate) fn hash(value: &str) -> String {
 
 pub async fn mcp_user(db: &DatabaseConnection, token: &str) -> Result<Option<User>> {
     db.query_one_raw(sql(db,
-        "SELECT u.* FROM mcp_tokens t JOIN users u ON u.id=t.user_id WHERE t.token_hash=?",
+        "SELECT u.*,p.id AS portfolio_id FROM mcp_tokens t JOIN users u ON u.id=t.user_id
+         JOIN portfolios p ON p.user_id=u.id WHERE t.token_hash=?",
         [hash(token).into()],
     ))
     .await?
@@ -250,7 +252,6 @@ impl Google {
 
 pub(crate) async fn sign_in(
     db: &DatabaseConnection,
-    stores: &Portfolios,
     cfg: &AppConfig,
     sub: &str,
     email: &str,
@@ -271,16 +272,17 @@ pub(crate) async fn sign_in(
     };
     txn.execute_raw(sql(db, insert, [sub.into(), email.clone().into(), legacy.into()])).await?;
     txn.execute_raw(sql(db, "UPDATE users SET email=? WHERE google_sub=?", [email.into(), sub.into()])).await?;
-    let row = txn.query_one_raw(sql(db, "SELECT * FROM users WHERE google_sub=?", [sub.into()]))
+    let row = txn.query_one_raw(sql(db, "SELECT id,legacy FROM users WHERE google_sub=?", [sub.into()]))
         .await?.context("사용자 생성 실패")?;
-    let user = User::from_row(row)?;
+    let user_id: i64 = row.try_get("", "id")?;
+    let legacy = row.try_get("", "legacy")?;
     // 사용자와 세션을 공개하기 전에 원장과 기본 분류를 준비한다.
-    stores.open(&user).await?;
+    crate::portfolio_db::register(&txn, user_id, legacy).await?;
     txn.execute_raw(sql(db, "DELETE FROM sessions WHERE expires<=?", [chrono::Utc::now().timestamp().into()]))
         .await?;
     txn.execute_raw(sql(db,
         "INSERT INTO sessions(token_hash,user_id,expires) VALUES(?,?,?)",
-        [hash(&session).into(), user.id.into(), (chrono::Utc::now().timestamp() + WEEK).into()],
+        [hash(&session).into(), user_id.into(), (chrono::Utc::now().timestamp() + WEEK).into()],
     ))
     .await?;
     txn.commit().await?;
@@ -298,7 +300,6 @@ struct Callback<'r> {
 async fn google_callback(
     cfg: &State<AppConfig>,
     db: &State<DatabaseConnection>,
-    stores: &State<Portfolios>,
     jar: &CookieJar<'_>,
     google: &State<Google>,
     params: Callback<'_>,
@@ -331,7 +332,7 @@ async fn google_callback(
             "Google 계정을 확인할 수 없습니다. 다시 로그인하세요.".into(),
         )
     })?;
-    let token = sign_in(db, stores, cfg, &identity.sub, &identity.email)
+    let token = sign_in(db, cfg, &identity.sub, &identity.email)
         .await
         .map_err(internal)?;
     jar.add(cookie(SESSION, token, cfg, WEEK));
@@ -468,13 +469,12 @@ mod tests {
         };
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("auth.db");
-        let db = crate::db::connect(&path).await.unwrap();
+        let db = crate::db::connect(&path).await.unwrap().conn;
         let (figment, mut cfg) = crate::load_config(Some(path.clone())).unwrap();
         cfg.google_client_id = "fixture-id".into();
         cfg.google_client_secret = "fixture-secret".into();
         cfg.public_url = "http://localhost:8000".into();
         let app = rocket::custom(figment)
-            .manage(Portfolios::new(db.clone(), &cfg))
             .manage(cfg)
             .manage(google)
             .manage(db)

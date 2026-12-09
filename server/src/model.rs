@@ -8,6 +8,7 @@ use async_graphql::{Enum, SimpleObject};
 use sea_orm::{ColumnTrait, ConnectionTrait, EntityTrait, QueryFilter, QueryOrder, QuerySelect};
 use serde::Serialize;
 
+use crate::portfolio_db::PortfolioDb;
 use crate::entity::{
     account, asset_class, fx_rate, holding, sector, sector_change, sector_group, sector_group_member, settings, stock,
 };
@@ -362,43 +363,43 @@ impl Portfolio {
     }
 }
 
-pub async fn load_settings<C: ConnectionTrait>(db: &C) -> Result<Settings> {
-    let m = settings::Entity::find_by_id(1).one(db).await?.context("settings 행이 없습니다")?;
+pub async fn load_settings<C: ConnectionTrait>(db: &PortfolioDb<C>) -> Result<Settings> {
+    let m = settings::Entity::find_by_id(db.id).one(&db.conn).await?.context("settings 행이 없습니다")?;
     Ok(m.into())
 }
 
-pub async fn load_fx_rates<C: ConnectionTrait>(db: &C) -> Result<Vec<FxRate>> {
-    let mut rates: Vec<FxRate> = fx_rate::Entity::find().all(db).await?.into_iter().map(Into::into).collect();
+pub async fn load_fx_rates<C: ConnectionTrait>(db: &PortfolioDb<C>) -> Result<Vec<FxRate>> {
+    let mut rates: Vec<FxRate> = fx_rate::Entity::find().filter(fx_rate::Column::PortfolioId.eq(db.id)).all(&db.conn).await?.into_iter().map(Into::into).collect();
     // KRW를 맨 앞에, 나머지는 통화 코드 순
     rates.sort_by(|a, b| (a.currency != "KRW", &a.currency).cmp(&(b.currency != "KRW", &b.currency)));
     Ok(rates)
 }
 
-pub async fn load_asset_classes<C: ConnectionTrait>(db: &C) -> Result<Vec<AssetClass>> {
-    Ok(asset_class::Entity::find()
+pub async fn load_asset_classes<C: ConnectionTrait>(db: &PortfolioDb<C>) -> Result<Vec<AssetClass>> {
+    Ok(asset_class::Entity::find().filter(asset_class::Column::PortfolioId.eq(db.id))
         .order_by_asc(asset_class::Column::SortOrder)
         .order_by_asc(asset_class::Column::Code)
-        .all(db)
+        .all(&db.conn)
         .await?
         .into_iter()
         .map(Into::into)
         .collect())
 }
 
-pub async fn load_sectors<C: ConnectionTrait>(db: &C) -> Result<Vec<Sector>> {
-    Ok(sector::Entity::find()
+pub async fn load_sectors<C: ConnectionTrait>(db: &PortfolioDb<C>) -> Result<Vec<Sector>> {
+    Ok(sector::Entity::find().filter(sector::Column::PortfolioId.eq(db.id))
         .order_by_asc(sector::Column::SortOrder)
         .order_by_asc(sector::Column::Id)
-        .all(db)
+        .all(&db.conn)
         .await?
         .into_iter()
         .map(Into::into)
         .collect())
 }
 
-pub async fn load_sector_groups<C: ConnectionTrait>(db: &C) -> Result<Vec<SectorGroup>> {
-    let groups = sector_group::Entity::find().order_by_asc(sector_group::Column::Id).all(db).await?;
-    let members = sector_group_member::Entity::find().all(db).await?;
+pub async fn load_sector_groups<C: ConnectionTrait>(db: &PortfolioDb<C>) -> Result<Vec<SectorGroup>> {
+    let groups = sector_group::Entity::find().filter(sector_group::Column::PortfolioId.eq(db.id)).order_by_asc(sector_group::Column::Id).all(&db.conn).await?;
+    let members = sector_group_member::Entity::find().filter(sector_group_member::Column::PortfolioId.eq(db.id)).all(&db.conn).await?;
     let sectors = load_sectors(db).await?; // sort_order 순
     Ok(groups
         .into_iter()
@@ -417,57 +418,57 @@ pub async fn load_sector_groups<C: ConnectionTrait>(db: &C) -> Result<Vec<Sector
         .collect())
 }
 
-pub async fn load_accounts<C: ConnectionTrait>(db: &C) -> Result<Vec<Account>> {
-    account::Entity::find()
+pub async fn load_accounts<C: ConnectionTrait>(db: &PortfolioDb<C>) -> Result<Vec<Account>> {
+    account::Entity::find().filter(account::Column::PortfolioId.eq(db.id))
         .order_by_asc(account::Column::Id)
-        .all(db)
+        .all(&db.conn)
         .await?
         .into_iter()
         .map(TryInto::try_into)
         .collect()
 }
 
-pub async fn load_account<C: ConnectionTrait>(db: &C, id: i64) -> Result<Option<Account>> {
-    account::Entity::find_by_id(id).one(db).await?.map(TryInto::try_into).transpose()
+pub async fn load_account<C: ConnectionTrait>(db: &PortfolioDb<C>, id: i64) -> Result<Option<Account>> {
+    account::Entity::find_by_id((db.id, id)).one(&db.conn).await?.map(TryInto::try_into).transpose()
 }
 
-pub async fn load_stock<C: ConnectionTrait>(db: &C, id: i64) -> Result<Option<Stock>> {
-    Ok(stock::Entity::find_by_id(id).one(db).await?.map(Into::into))
+pub async fn load_stock<C: ConnectionTrait>(db: &PortfolioDb<C>, id: i64) -> Result<Option<Stock>> {
+    Ok(stock::Entity::find_by_id((db.id, id)).one(&db.conn).await?.map(Into::into))
 }
 
-pub async fn load_stocks<C: ConnectionTrait>(db: &C) -> Result<Vec<Stock>> {
-    Ok(stock::Entity::find()
+pub async fn load_stocks<C: ConnectionTrait>(db: &PortfolioDb<C>) -> Result<Vec<Stock>> {
+    Ok(stock::Entity::find().filter(stock::Column::PortfolioId.eq(db.id))
         .order_by_asc(stock::Column::Id)
-        .all(db)
+        .all(&db.conn)
         .await?
         .into_iter()
         .map(Into::into)
         .collect())
 }
 
-pub async fn load_holding<C: ConnectionTrait>(db: &C, id: i64) -> Result<Option<Holding>> {
-    Ok(holding::Entity::find_by_id(id).one(db).await?.map(Into::into))
+pub async fn load_holding<C: ConnectionTrait>(db: &PortfolioDb<C>, id: i64) -> Result<Option<Holding>> {
+    Ok(holding::Entity::find_by_id((db.id, id)).one(&db.conn).await?.map(Into::into))
 }
 
-pub async fn load_holdings<C: ConnectionTrait>(db: &C) -> Result<Vec<Holding>> {
-    Ok(holding::Entity::find()
+pub async fn load_holdings<C: ConnectionTrait>(db: &PortfolioDb<C>) -> Result<Vec<Holding>> {
+    Ok(holding::Entity::find().filter(holding::Column::PortfolioId.eq(db.id))
         .order_by_asc(holding::Column::Id)
-        .all(db)
+        .all(&db.conn)
         .await?
         .into_iter()
         .map(Into::into)
         .collect())
 }
 
-pub async fn load_sector_changes<C: ConnectionTrait>(db: &C, stock_id: Option<i64>, limit: u64) -> Result<Vec<SectorChange>> {
-    let mut query = sector_change::Entity::find().order_by_desc(sector_change::Column::Id);
+pub async fn load_sector_changes<C: ConnectionTrait>(db: &PortfolioDb<C>, stock_id: Option<i64>, limit: u64) -> Result<Vec<SectorChange>> {
+    let mut query = sector_change::Entity::find().filter(sector_change::Column::PortfolioId.eq(db.id)).order_by_desc(sector_change::Column::Id);
     if let Some(id) = stock_id {
         query = query.filter(sector_change::Column::StockId.eq(id));
     }
-    Ok(query.limit(limit).all(db).await?.into_iter().map(Into::into).collect())
+    Ok(query.limit(limit).all(&db.conn).await?.into_iter().map(Into::into).collect())
 }
 
-pub async fn load_portfolio<C: ConnectionTrait>(db: &C) -> Result<Portfolio> {
+pub async fn load_portfolio<C: ConnectionTrait>(db: &PortfolioDb<C>) -> Result<Portfolio> {
     Ok(Portfolio {
         settings: load_settings(db).await?,
         fx_rates: load_fx_rates(db).await?,
