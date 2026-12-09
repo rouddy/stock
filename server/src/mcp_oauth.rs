@@ -109,22 +109,36 @@ fn server_metadata(cfg: &State<AppConfig>) -> OAuthResult<Json<Value>> {
     })))
 }
 
-fn redirect_allowed(uri: &str, cfg: &AppConfig) -> bool {
-    let Ok(url) = Url::parse(uri) else {
-        return false;
-    };
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RedirectPolicy {
+    Trusted,
+    Dynamic,
+}
+
+fn redirect_policy(uri: &str, cfg: &AppConfig) -> Option<RedirectPolicy> {
+    let (scheme, _) = uri.split_once("://")?;
+    let url = Url::parse(uri).ok()?;
     if uri.len() > 1024
         || !uri.is_ascii()
-        || uri.bytes().any(|b| b.is_ascii_whitespace())
+        || uri
+            .bytes()
+            .any(|b| b.is_ascii_control() || matches!(b, b' ' | b'\\'))
+        || !scheme.eq_ignore_ascii_case(url.scheme())
+        || url.host().is_none()
         || url.fragment().is_some()
-        || url.cannot_be_a_base()
         || !url.username().is_empty()
         || url.password().is_some()
         || url
             .query_pairs()
             .any(|(key, _)| matches!(key.as_ref(), "code" | "state" | "error" | "iss"))
     {
-        return false;
+        return None;
+    }
+    let secure = url.scheme() == "https"
+        || (url.scheme() == "http"
+            && matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]")));
+    if !secure {
+        return None;
     }
     let chatgpt = url.scheme() == "https"
         && url.host_str() == Some("chatgpt.com")
@@ -140,16 +154,17 @@ fn redirect_allowed(uri: &str, cfg: &AppConfig) -> bool {
                             .bytes()
                             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
                 }));
-    let secure = url.scheme() == "https"
-        || (url.scheme() == "http"
-            && matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]")));
-    chatgpt
-        || (secure
-            && url.host().is_some()
-            && cfg
-                .mcp_oauth_redirect_uris
-                .iter()
-                .any(|allowed| allowed == uri))
+    if chatgpt
+        || cfg
+            .mcp_oauth_redirect_uris
+            .iter()
+            .any(|allowed| allowed == uri)
+    {
+        Some(RedirectPolicy::Trusted)
+    } else {
+        cfg.mcp_oauth_allow_dynamic_redirects
+            .then_some(RedirectPolicy::Dynamic)
+    }
 }
 
 #[derive(Deserialize)]
@@ -180,7 +195,7 @@ async fn register(
         || !input
             .redirect_uris
             .iter()
-            .all(|uri| redirect_allowed(uri, cfg))
+            .all(|uri| redirect_policy(uri, cfg).is_some())
     {
         return Err(oauth_error(Status::BadRequest, "invalid_redirect_uri"));
     }
@@ -277,9 +292,10 @@ async fn authorize(
         .ok_or_else(|| oauth_error(Status::BadRequest, "invalid_client"))?;
     let registered: String = redirects.try_get("", "redirect_uris").map_err(internal)?;
     let registered: Vec<String> = serde_json::from_str(&registered).map_err(internal)?;
-    if !registered.iter().any(|uri| uri == input.redirect_uri)
-        || !redirect_allowed(input.redirect_uri, cfg)
-    {
+    let Some(policy) = redirect_policy(input.redirect_uri, cfg) else {
+        return Err(oauth_error(Status::BadRequest, "invalid_request"));
+    };
+    if !registered.iter().any(|uri| uri == input.redirect_uri) {
         return Err(oauth_error(Status::BadRequest, "invalid_request"));
     }
     if input.state.is_some_and(|state| state.len() > 1024) {
@@ -303,6 +319,10 @@ async fn authorize(
         None
     };
     if let Some(error) = error {
+        // 동적으로 등록한 외부 주소로는 승인 화면에서 사용자가 선택한 뒤에만 이동한다.
+        if policy == RedirectPolicy::Dynamic {
+            return Err(oauth_error(Status::BadRequest, error));
+        }
         return authorization_redirect(input.redirect_uri, &issuer, input.state, ("error", error))
             .map_err(internal);
     }
@@ -327,6 +347,7 @@ async fn authorize(
 struct Pending {
     cookie: String,
     redirect: String,
+    policy: RedirectPolicy,
     state: Option<String>,
 }
 
@@ -353,9 +374,13 @@ async fn pending(
         .await
         .map_err(internal)?
         .ok_or_else(|| oauth_error(Status::BadRequest, "invalid_request"))?;
+    let redirect: String = row.try_get("", "redirect_uri").map_err(internal)?;
+    let policy = redirect_policy(&redirect, cfg)
+        .ok_or_else(|| oauth_error(Status::BadRequest, "invalid_request"))?;
     Ok(Pending {
         cookie: cookie.value().to_owned(),
-        redirect: row.try_get("", "redirect_uri").map_err(internal)?,
+        redirect,
+        policy,
         state: row.try_get("", "state").map_err(internal)?,
     })
 }
@@ -373,11 +398,8 @@ async fn consent(
     };
     let client = Url::parse(&request.redirect).map_err(internal)?;
     let origin = client.origin().ascii_serialization();
-    let email = user
-        .email
-        .replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;");
+    let callback = escape_html(&request.redirect);
+    let email = escape_html(&user.email);
     let csrf = request.cookie; // 서버가 발급한 base64url 문자열
     Ok(Ok(RawHtml(format!(
         r#"<!doctype html>
@@ -385,6 +407,7 @@ async fn consent(
 <title>MCP 연결 승인</title>
 <body><main><h1>MCP 연결 승인</h1>
 <p><strong>{origin}</strong>에서 <strong>{email}</strong> 계정의 포트폴리오 도구에 연결을 요청했습니다.</p>
+<p>연결을 요청한 에이전트의 콜백 주소를 확인하세요. <code>{callback}</code></p>
 <p>연결하면 이 계정의 포트폴리오를 조회하고 종목·전략·설정을 변경할 수 있습니다.</p>
 <form method="post" action="/oauth/consent">
 <input type="hidden" name="csrf" value="{csrf}">
@@ -392,6 +415,13 @@ async fn consent(
 <button name="approve" value="false">취소</button>
 </form></main></body></html>"#
     ))))
+}
+
+fn escape_html(value: &str) -> String {
+    value
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
 }
 
 #[derive(FromForm)]
@@ -417,7 +447,7 @@ async fn submit_consent(
         return Err(oauth_error(Status::Forbidden, "invalid_request"));
     }
     if !input.approve {
-        return deny(cfg, db, jar, request).await;
+        return deny(cfg, db, jar, request, true).await;
     }
     let issuer = enabled(cfg)?;
     let code = random().map_err(internal)?;
@@ -454,6 +484,7 @@ async fn deny(
     db: &DatabaseConnection,
     jar: &CookieJar<'_>,
     request: Pending,
+    notify_client: bool,
 ) -> OAuthResult<Redirect> {
     let issuer = enabled(cfg)?;
     let removed = db.execute_raw(sql(db,
@@ -464,6 +495,9 @@ async fn deny(
         return Err(oauth_error(Status::BadRequest, "invalid_request"));
     }
     jar.remove(Cookie::build(PENDING_COOKIE).path("/"));
+    if !notify_client {
+        return Ok(Redirect::to("/?signin=cancelled"));
+    }
     authorization_redirect(
         &request.redirect,
         &issuer,
@@ -478,7 +512,12 @@ pub(crate) async fn cancel_login(
     db: &DatabaseConnection,
     jar: &CookieJar<'_>,
 ) -> std::result::Result<Redirect, HttpError> {
-    let result = async { deny(cfg, db, jar, pending(cfg, db, jar).await?).await }.await;
+    let result = async {
+        let request = pending(cfg, db, jar).await?;
+        let notify_client = request.policy == RedirectPolicy::Trusted;
+        deny(cfg, db, jar, request, notify_client).await
+    }
+    .await;
     result.map_err(|error| (error.0, "MCP 연결을 다시 시작하세요".into()))
 }
 
@@ -571,7 +610,7 @@ async fn exchange_code(
     else {
         return Err(oauth_error(Status::BadRequest, "invalid_request"));
     };
-    if !valid_verifier(verifier) || !redirect_allowed(redirect, cfg) {
+    if !valid_verifier(verifier) || redirect_policy(redirect, cfg).is_none() {
         return Err(invalid_grant());
     }
 

@@ -13,6 +13,7 @@ configMapGenerator:
     literals:
       - ROCKET_PUBLIC_URL=https://stock.ster.pe.kr
       - ROCKET_MCP_ALLOWED_ORIGINS=["https://stock.ster.pe.kr","https://chatgpt.com"]
+      - ROCKET_MCP_OAUTH_ALLOW_DYNAMIC_REDIRECTS=true
 
 images:
   - name: stock-server

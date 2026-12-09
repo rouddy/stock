@@ -43,11 +43,17 @@ async fn rpc<'a>(
         .await
 }
 
-async fn authorize_code(client: &Client, member: &Cookie<'static>, id: &str, approve: bool) -> Url {
+async fn authorize_code(
+    client: &Client,
+    member: &Cookie<'static>,
+    id: &str,
+    callback: &str,
+    approve: bool,
+) -> Url {
     let query = form(&[
         ("response_type", "code"),
         ("client_id", id),
-        ("redirect_uri", REDIRECT),
+        ("redirect_uri", callback),
         ("code_challenge", &auth::hash(VERIFIER)),
         ("code_challenge_method", "S256"),
         ("resource", RESOURCE),
@@ -85,13 +91,9 @@ async fn authorize_code(client: &Client, member: &Cookie<'static>, id: &str, app
         .dispatch()
         .await;
     assert_eq!(prompt.status(), Status::Ok);
-    assert!(
-        prompt
-            .into_string()
-            .await
-            .unwrap()
-            .contains("mcp-member@example.com")
-    );
+    let prompt = prompt.into_string().await.unwrap();
+    assert!(prompt.contains("mcp-member@example.com"));
+    assert!(prompt.contains(&callback.replace('&', "&amp;")));
     let invalid_consent = client
         .post("/oauth/consent")
         .cookie(member.clone())
@@ -201,13 +203,13 @@ pub(super) async fn check_oauth(client: &Client, owner: Cookie<'static>) {
     );
 
     let member = super::tests::login(client, "mcp-member", "mcp-member@example.com").await;
-    let denied = authorize_code(client, &member, id, false).await;
+    let denied = authorize_code(client, &member, id, REDIRECT, false).await;
     assert!(
         denied
             .query_pairs()
             .any(|(k, v)| k == "error" && v == "access_denied")
     );
-    let approved = authorize_code(client, &member, id, true).await;
+    let approved = authorize_code(client, &member, id, REDIRECT, true).await;
     let params: std::collections::HashMap<_, _> = approved.query_pairs().collect();
     let grant = |resource, verifier| {
         [
@@ -333,7 +335,7 @@ pub(super) async fn check_oauth(client: &Client, owner: Cookie<'static>) {
     );
 
     for replay in [true, false] {
-        let approved = authorize_code(client, &member, id, true).await;
+        let approved = authorize_code(client, &member, id, REDIRECT, true).await;
         let code = approved
             .query_pairs()
             .find(|(key, _)| key == "code")
@@ -380,6 +382,140 @@ pub(super) async fn check_oauth(client: &Client, owner: Cookie<'static>) {
                 .await
                 .status(),
             Status::Unauthorized
+        );
+    }
+}
+
+#[tokio::test]
+async fn dynamic_callbacks_are_bound_to_client_and_user_consent() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("oauth.db");
+    let (figment, mut cfg) = crate::load_config(Some(path.clone())).unwrap();
+    cfg.google_client_id = "test-client".into();
+    cfg.google_client_secret = "test-secret".into();
+    cfg.public_url = ISSUER.into();
+    cfg.mcp_oauth_allow_dynamic_redirects = true;
+    let db = crate::db::connect(&path).await.unwrap().conn;
+    let client = Client::tracked(super::build(figment, cfg, db))
+        .await
+        .unwrap();
+
+    let register = |redirect_uris: Vec<&str>| {
+        client
+            .post("/oauth/register")
+            .header(ContentType::JSON)
+            .body(
+                json!({
+                    "redirect_uris": redirect_uris,
+                    "token_endpoint_auth_method": "none",
+                    "grant_types": ["authorization_code", "refresh_token"]
+                })
+                .to_string(),
+            )
+    };
+    let callback = "https://oauth-redirect.googleusercontent.com/r/example-stock";
+    let local_callback = "http://127.0.0.1:54321/callback";
+    for invalid in [
+        "http://agent.example/callback",
+        "https://agent.example/callback#fragment",
+        "https://agent.example/callback?code=reserved",
+    ] {
+        let res = register(vec![callback, invalid]).dispatch().await;
+        assert_eq!(res.status(), Status::BadRequest);
+        assert_eq!(
+            res.into_json::<Value>().await.unwrap()["error"],
+            "invalid_redirect_uri"
+        );
+    }
+
+    let registered = register(vec![callback, local_callback]).dispatch().await;
+    assert_eq!(registered.status(), Status::Created);
+    let registration: Value = registered.into_json().await.unwrap();
+    assert_eq!(
+        registration["redirect_uris"],
+        json!([callback, local_callback])
+    );
+    let id = registration["client_id"].as_str().unwrap();
+
+    for (uri, resource, reason) in [
+        (
+            "https://oauth-redirect.googleusercontent.com/r/another-app",
+            RESOURCE,
+            "invalid_request",
+        ),
+        (
+            "http://127.0.0.1:54322/callback",
+            RESOURCE,
+            "invalid_request",
+        ),
+        (
+            callback,
+            "https://agent.example/other-mcp",
+            "invalid_target",
+        ),
+    ] {
+        let query = form(&[
+            ("client_id", id),
+            ("redirect_uri", uri),
+            ("response_type", "code"),
+            ("code_challenge", &auth::hash(VERIFIER)),
+            ("code_challenge_method", "S256"),
+            ("resource", resource),
+        ]);
+        let response = client
+            .get(format!("/oauth/authorize?{query}"))
+            .dispatch()
+            .await;
+        assert_eq!(response.status(), Status::BadRequest);
+        assert!(response.headers().get_one("Location").is_none());
+        assert_eq!(
+            response.into_json::<Value>().await.unwrap()["error"],
+            reason
+        );
+    }
+
+    let member = super::tests::login(&client, "mcp-member", "mcp-member@example.com").await;
+    for target in [callback, local_callback] {
+        let approved = authorize_code(&client, &member, id, target, true).await;
+        let code = approved
+            .query_pairs()
+            .find(|(key, _)| key == "code")
+            .unwrap()
+            .1
+            .into_owned();
+        let mut destination = approved;
+        destination.set_query(None);
+        assert_eq!(destination.as_str(), target);
+        let exchange = |redirect_uri| {
+            [
+                ("client_id", id),
+                ("redirect_uri", redirect_uri),
+                ("grant_type", "authorization_code"),
+                ("code", code.as_str()),
+                ("code_verifier", VERIFIER),
+                ("resource", RESOURCE),
+            ]
+        };
+        let other = if target == callback {
+            local_callback
+        } else {
+            callback
+        };
+        let wrong = post(&client, "/oauth/token", &exchange(other)).await;
+        assert_eq!(wrong.status(), Status::BadRequest);
+        assert_eq!(
+            wrong.into_json::<Value>().await.unwrap()["error"],
+            "invalid_grant"
+        );
+        let response = post(&client, "/oauth/token", &exchange(target)).await;
+        assert_eq!(response.status(), Status::Ok);
+        let tokens: Value = response.into_json().await.unwrap();
+        let access = tokens["access_token"].as_str().unwrap();
+        assert_eq!(
+            rpc(&client, Some(access), "tools/list", json!({}))
+                .await
+                .status(),
+            Status::Ok
         );
     }
 }
