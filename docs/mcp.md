@@ -119,10 +119,12 @@ curl -s -H "Authorization: Bearer <token>" -X POST http://127.0.0.1:8000/mcp \
 |---|---|---|
 | `mcp_allowed_origins = ["https://..."]` | `ROCKET_MCP_ALLOWED_ORIGINS='["https://..."]'` | localhost 외에 허용할 브라우저 Origin (정확히 일치) |
 | `mcp_oauth_redirect_uris = ["https://.../callback"]` | `ROCKET_MCP_OAUTH_REDIRECT_URIS='["https://.../callback"]'` | 추가 MCP OAuth 클라이언트의 콜백 주소 (정확히 일치). ChatGPT 콜백은 기본 허용 |
+| `mcp_oauth_allow_dynamic_redirects = true` | `ROCKET_MCP_OAUTH_ALLOW_DYNAMIC_REDIRECTS=true` | DCR에서 에이전트가 보낸 HTTPS 및 루프백 HTTP 콜백을 받아들임. 기본값은 `false`, stock Kubernetes 설정은 `true` |
 
 - **Origin 검사**(DNS rebinding 방지): `Origin` 헤더가 있는 요청은 호스트가 `localhost`, `127.0.0.1`, `[::1]`(포트 무관)이거나
   `mcp_allowed_origins`에 있을 때만 받고, 아니면 `403`을 응답합니다. CLI 클라이언트처럼 `Origin`을 보내지 않으면 검사하지 않습니다.
 - **OAuth 2.1**은 Google 로그인과 계정별 연결 승인을 거쳐 토큰을 발급합니다. 서버는 `/.well-known/oauth-protected-resource/mcp`와 `/.well-known/oauth-authorization-server`에서 탐색 정보를 제공하고, 인가 코드 교환 시 PKCE S256과 `/mcp` 리소스 일치를 확인합니다. 액세스 토큰은 최대 1시간, 갱신 토큰은 최초 발급부터 최대 30일 유효합니다. OAuth 클라이언트에서 `/oauth/revoke`로 연결 토큰을 폐기할 수 있습니다.
+- **동적 콜백**을 허용하면 에이전트별 주소를 배포 설정에 추가하는 절차 없이 DCR을 사용할 수 있습니다. 서버는 인가 요청의 콜백을 해당 클라이언트가 등록한 전체 URI와 정확히 비교합니다. 연결 승인 화면에서 에이전트의 콜백 주소와 접근할 stock 계정을 확인하세요.
 - **직접 발급 토큰**은 Google 로그인 후 **설정 → MCP 토큰**에서 발급하고 `Authorization: Bearer <token>`으로 전달합니다. 토큰은 발급 시 한 번 표시되고, 서버에는 해시만 저장합니다. 계정마다 활성 수동 토큰은 하나이며 재발급이나 폐기 후 기존 토큰으로 요청하면 `401`을 반환합니다.
 - HTTP MCP는 토큰 소유자의 원장과 KB 연결을 사용합니다. 가족 통합 화면에서 다른 구성원의 원장을 볼 수 있는 계정도 HTTP MCP에서는 자기 원장만 사용합니다. 기존 공용 토큰을 쓰던 클라이언트는 계정별 토큰으로 교체합니다. 외부망에서 연결할 때는 HTTPS를 사용하세요.
 

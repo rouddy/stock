@@ -49,6 +49,8 @@ pub struct AppConfig {
     pub mcp_allowed_origins: Vec<String>,
     #[serde(default)]
     pub mcp_oauth_redirect_uris: Vec<String>,
+    #[serde(default)]
+    pub mcp_oauth_allow_dynamic_redirects: bool,
 }
 
 fn default_public_url() -> String {
@@ -701,6 +703,7 @@ mod tests {
             xlsx_path_import_token: None,
             mcp_allowed_origins: Vec::new(),
             mcp_oauth_redirect_uris: Vec::new(),
+            mcp_oauth_allow_dynamic_redirects: false,
             legacy_owner_email: Some("owner@example.com".into()),
             google_client_id: "test-client".into(),
             google_client_secret: "test-secret".into(),

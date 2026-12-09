@@ -50,6 +50,8 @@ kubectl -n stock logs deployment/stock
 
 OAuth를 포함한 서버 이미지를 배포한 뒤 ChatGPT에서 `https://stock.ster.pe.kr/mcp`를 **OAuth**로 연결합니다. stock의 Google 계정으로 로그인한 뒤 연결을 승인합니다. 클라이언트 등록 방식이 표시되면 **동적 클라이언트 등록(DCR)**을 선택합니다. [MCP 연결 안내](../docs/mcp.md#chatgpt-커스텀-mcp-앱)
 
+배포 설정의 `ROCKET_MCP_OAUTH_ALLOW_DYNAMIC_REDIRECTS=true`는 Gemini나 CLI처럼 DCR을 사용하는 에이전트가 HTTPS 또는 루프백 HTTP 콜백을 직접 등록하도록 허용합니다. 연결 승인 화면에서 Google 계정과 콜백 주소를 확인합니다. [MCP 인증 설정](../docs/mcp.md#32-인증과-origin-검사)
+
 ```bash
 curl -fsS https://stock.ster.pe.kr/.well-known/oauth-protected-resource/mcp
 curl -fsS https://stock.ster.pe.kr/.well-known/oauth-authorization-server

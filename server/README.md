@@ -111,6 +111,7 @@ stock-portfolio [명령] [옵션]
 | `xlsx_path_import_token` | 없음 | 서버 로컬 파일 임포트에만 쓰는 운영자 토큰 (`ROCKET_XLSX_PATH_IMPORT_TOKEN`) |
 | `mcp_allowed_origins` | `[]` | localhost 외에 `/mcp` 호출을 허용할 브라우저 Origin (`ROCKET_MCP_ALLOWED_ORIGINS='["https://..."]'`) |
 | `mcp_oauth_redirect_uris` | `[]` | 추가 MCP OAuth 클라이언트에 허용할 콜백 URL. ChatGPT 콜백은 기본 허용 |
+| `mcp_oauth_allow_dynamic_redirects` | `false` | DCR에서 HTTPS 및 루프백 HTTP 콜백을 동적으로 허용 (`ROCKET_MCP_OAUTH_ALLOW_DYNAMIC_REDIRECTS`) |
 | `google_client_id`, `google_client_secret` | 없음 | Google OAuth 웹 클라이언트 인증 정보 |
 | `public_url` | `http://localhost:8000` | 브라우저에서 접근하는 서비스의 Origin. 승인 리디렉션 URI는 여기에 `/api/auth/google/callback`을 붙인 주소 |
 | `legacy_owner_email` | 없음 | 기존 원장을 사용할 Google 계정 이메일. 이 사용자의 첫 로그인 전에 설정 |
