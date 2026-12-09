@@ -18,4 +18,4 @@ configMapGenerator:
 images:
   - name: stock-server
     newName: rouddy/stock
-    newTag: "0.2.2"
+    newTag: "0.2.3"
