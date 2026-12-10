@@ -8,6 +8,7 @@ import {
   type StockView,
 } from '../api'
 import { fmtKrw, fmtPct, fmtPp } from '../format'
+import { HoldingsImport } from './HoldingsImport'
 import { KbConnection } from './KbConnection'
 import { McpToken } from './McpToken'
 import { Card } from './Cards'
@@ -19,10 +20,11 @@ const EQUITY = 'equity'
 const CODE_RE = /^[a-z0-9_]+$/
 const UNCLASSIFIED_FILTER = '__unclassified__'
 
-type SettingsTabId = 'allocation' | 'kb' | 'mcp'
+type SettingsTabId = 'allocation' | 'import' | 'kb' | 'mcp'
 
 const SETTINGS_TABS: { id: SettingsTabId; label: string }[] = [
   { id: 'allocation', label: '자산배분' },
+  { id: 'import', label: '엑셀 가져오기' },
   { id: 'kb', label: 'KB증권 연결' },
   { id: 'mcp', label: 'MCP 토큰' },
 ]
@@ -1781,12 +1783,14 @@ export function SettingsPage({
   data,
   onSaved,
   onDirtyChange,
+  initialTab = 'allocation',
 }: {
   data: Dashboard
   onSaved: () => Promise<void>
   onDirtyChange: (dirty: boolean) => void
+  initialTab?: 'allocation' | 'import'
 }) {
-  const [activeTab, setActiveTab] = useState<SettingsTabId>('allocation')
+  const [activeTab, setActiveTab] = useState<SettingsTabId>(initialTab)
   const [dirtyAc, setDirtyAc] = useState(false)
   const [dirtySec, setDirtySec] = useState(false)
   const [visitedKb, setVisitedKb] = useState(false)
@@ -1830,7 +1834,7 @@ export function SettingsPage({
 
   return (
     <div className="settings-page">
-      <div className="settings-tabs" role="tablist" aria-label="설정 탭">
+      <div className="tabs" role="tablist" aria-label="설정 탭">
         {SETTINGS_TABS.map((tab) => (
           <button
             key={tab.id}
@@ -1873,6 +1877,9 @@ export function SettingsPage({
             sectionRef={stocksSectionRef}
           />
         </div>
+      </div>
+      <div hidden={activeTab !== 'import'} role="tabpanel" id="panel-import" aria-labelledby="tab-import">
+        <HoldingsImport onSaved={onSaved} />
       </div>
       {visitedKb && <div hidden={activeTab !== 'kb'} role="tabpanel" id="panel-kb" aria-labelledby="tab-kb">
         <KbConnection onDirtyChange={setDirtyKb} />

@@ -335,31 +335,6 @@ export function GroupsCard({ s }: { s: Summary }) {
           ))}
         </tbody>
       </table>
-      {s.accounts.length > 0 && (
-        <>
-          <h3 className="subhead">계좌별</h3>
-          <table className="data compact">
-            <tbody>
-              {s.accounts.map((a) => (
-                <tr key={a.id}>
-                  <td>
-                    {a.company} {a.accountTypeName} <span className="muted">{a.accountNumber}</span>
-                  </td>
-                  <td className="num">{fmtKrw(a.value)}</td>
-                  <td className="num">{fmtPct(a.weight)}</td>
-                </tr>
-              ))}
-              {s.unassignedAccountValue > 0 && (
-                <tr>
-                  <td className="muted">계좌 미지정</td>
-                  <td className="num">{fmtKrw(s.unassignedAccountValue)}</td>
-                  <td className="num">{fmtPct(s.totalValue > 0 ? (s.unassignedAccountValue / s.totalValue) * 100 : 0)}</td>
-                </tr>
-              )}
-            </tbody>
-          </table>
-        </>
-      )}
     </Card>
   )
 }

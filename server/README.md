@@ -195,7 +195,7 @@ flowchart LR
 | `GET` | `/api/graphql?query=...` | `graphql_get` | GraphQL (쿼리 파라미터) |
 | `GET` | `/api/graphiql` | `graphiql` | GraphQL IDE |
 | `GET` | `/api/health` | `health` | `ok` — 생존 확인용 |
-| `POST` | `/api/accounts` | `api_upsert_accounts` | 증권 계좌 추가/수정 (사실 데이터 REST 전용, `{"accounts":[...]}`) |
+| `POST` | `/api/accounts` | `api_upsert_accounts` | 증권 계좌 추가/수정 (`{"accounts":[...]}`). 항목에 `create_only: true`를 지정하면 이미 등록된 계좌에 대해 오류를 반환합니다. |
 | `DELETE` | `/api/accounts`, `/api/accounts/<id>` | `api_delete_accounts`, `api_delete_account_one` | 증권 계좌 삭제 (보유 잔고가 없는 계좌만 가능) |
 | `POST` | `/api/market-data` | `api_update_market_data` | 환율·시세·평가 기준일 갱신 (사실 데이터 REST 전용) |
 | `POST` | `/api/holdings` | `api_upsert_holdings` | 계좌별 보유 잔고 추가/수정 (사실 데이터 REST 전용, `{"holdings":[...]}`) |

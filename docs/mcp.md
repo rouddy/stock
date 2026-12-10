@@ -24,7 +24,7 @@
 | 전송 방식 | 주소 / 실행 | 언제 쓰나 |
 |---|---|---|
 | Streamable HTTP | `POST http://127.0.0.1:8000/mcp` | 웹 서버(`stock-portfolio serve`)를 띄워 둔 상태에서 연결할 때 |
-| stdio | `stock-portfolio mcp --db <절대경로>` | 서버 없이 클라이언트가 프로세스를 직접 실행할 때 (Claude Desktop 등) |
+| stdio | `stock-portfolio mkucp --db <절대경로>` | 서버 없이 클라이언트가 프로세스를 직접 실행할 때 (Claude Desktop 등) |
 
 지원 프로토콜 버전은 `2025-11-25`, `2025-06-18`, `2025-03-26`, `2024-11-05`입니다.
 클라이언트가 `initialize`에서 이 중 하나를 요청하면 그 버전으로 응답하고, 그 밖의 버전을 요청하면 `2025-11-25`로 응답합니다.

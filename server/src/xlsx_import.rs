@@ -1693,10 +1693,10 @@ mod tests {
         crate::ops::upsert_accounts(
             &db,
             vec![AccountInput {
-                id: None,
                 company: Some("KB증권".into()),
                 account_number: Some("111-222".into()),
                 account_type: Some("general".into()),
+                ..Default::default()
             }],
         )
         .await

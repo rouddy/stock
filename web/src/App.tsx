@@ -14,6 +14,7 @@ import {
   TopHoldingsCard,
 } from './components/Cards'
 import { AccountMenu } from './components/AccountMenu'
+import { AccountsPage } from './components/AccountsPage'
 import { HoldingsTable } from './components/HoldingsTable'
 import { SettingsPage } from './components/SettingsPage'
 import { TooltipProvider } from './components/Tooltip'
@@ -22,13 +23,14 @@ interface Data extends Dashboard {
   loadedAt: Date
 }
 
-type Page = 'dashboard' | 'settings'
+const PAGES = [
+  { hash: '#dashboard', label: '대시보드' },
+  { hash: '#accounts', label: '계좌' },
+  { hash: '#holdings', label: '보유 종목' },
+  { hash: '#settings', label: '설정' },
+] as const
 
 const POLL_MS = 30_000
-
-function readHashPage(): Page {
-  return window.location.hash === '#settings' ? 'settings' : 'dashboard'
-}
 
 export default function App() {
   const [session, setSession] = useState<Session | null>(null)
@@ -86,19 +88,25 @@ function PortfolioScreen({ session, view, setView, refresh }: {
   refresh: () => Promise<void>
 }) {
   const editable = view === 'personal' || session.user.parent_id === null
-  const confirmLeave = () => !settingsDirty || window.confirm('저장되지 않은 변경사항을 버리고 이동할까요?')
   const requestId = useRef(0)
   const [data, setData] = useState<Data | null>(null)
   const [error, setError] = useState<string | null>(null)
   const [loading, setLoading] = useState(false)
-  const [page, setPage] = useState<Page>(() => readHashPage())
+  const [hash, setHash] = useState(() => window.location.hash)
   const [settingsDirty, setSettingsDirty] = useState(false)
+  const [section, search] = hash.split('?', 2)
+  const pages = PAGES.filter((page) => page.hash !== '#settings' || editable)
+  const page = pages.find((page) => page.hash === section)?.hash ?? '#dashboard'
+  const params = new URLSearchParams(search)
+  const accountFilter = params.get('view') === view ? params.get('account') : null
+  const confirmLeave = () => page !== '#settings' || !settingsDirty || window.confirm('저장되지 않은 변경사항을 버리고 이동할까요?')
 
   const load = useCallback(async () => {
     const id = ++requestId.current
     setLoading(true)
     try {
-      const dashboard = await api.dashboard(view)
+      const includeHoldings = window.location.hash.split('?', 1)[0] === '#holdings'
+      const dashboard = await api.dashboard(view, includeHoldings)
       if (id !== requestId.current) return
       setData({ ...dashboard, loadedAt: new Date() })
       setError(null)
@@ -109,21 +117,22 @@ function PortfolioScreen({ session, view, setView, refresh }: {
     }
   }, [view])
 
-  // MCP로 데이터가 바뀌므로 대시보드 화면에서 주기적으로 다시 읽는다 (탭이 보일 때만)
   useEffect(() => {
+    window.scrollTo(0, 0)
     void load()
-  }, [load])
+  }, [load, page])
 
+  // MCP에서 바뀐 데이터를 조회 화면에 반영한다 (탭이 보일 때만).
   useEffect(() => {
-    if (editable && page !== 'dashboard') return
+    if (page === '#settings') return
     const timer = window.setInterval(() => {
       if (document.visibilityState === 'visible') void load()
     }, POLL_MS)
     return () => window.clearInterval(timer)
-  }, [load, page, editable])
+  }, [load, page])
 
   useEffect(() => {
-    const sync = () => setPage(readHashPage())
+    const sync = () => setHash(window.location.hash)
     window.addEventListener('hashchange', sync)
     window.addEventListener('popstate', sync)
     return () => {
@@ -133,27 +142,15 @@ function PortfolioScreen({ session, view, setView, refresh }: {
   }, [])
 
   useEffect(() => {
-    if (page !== 'settings' || !settingsDirty) return
-    const onBeforeUnload = (e: BeforeUnloadEvent) => {
-      e.preventDefault()
+    if (page !== '#settings') {
+      setSettingsDirty(false)
+      return
     }
+    if (!settingsDirty) return
+    const onBeforeUnload = (e: BeforeUnloadEvent) => e.preventDefault()
     window.addEventListener('beforeunload', onBeforeUnload)
     return () => window.removeEventListener('beforeunload', onBeforeUnload)
   }, [page, settingsDirty])
-
-  const navigate = (next: Page) => {
-    if (next === page) return
-    if (page === 'settings' && settingsDirty) {
-      if (!window.confirm('저장되지 않은 변경사항이 있습니다. 대시보드로 이동할까요?')) return
-    }
-    setSettingsDirty(false)
-    setPage(next)
-    const targetHash = next === 'settings' ? '#settings' : ''
-    if (window.location.hash !== targetHash) {
-      window.history.pushState(null, '', targetHash || window.location.pathname + window.location.search)
-    }
-    if (next === 'dashboard') void load()
-  }
 
   const s = data?.summary
 
@@ -183,28 +180,25 @@ function PortfolioScreen({ session, view, setView, refresh }: {
             )}
           </div>
           <div className="topbar-actions">
-            {editable && <nav className="toggle" aria-label="화면 전환">
-              <button
-                type="button"
-                aria-pressed={page === 'dashboard'}
-                onClick={() => navigate('dashboard')}
-              >
-                대시보드
-              </button>
-              <button
-                type="button"
-                aria-pressed={page === 'settings'}
-                onClick={() => navigate('settings')}
-              >
-                설정{settingsDirty && page === 'settings' ? ' •' : ''}
-              </button>
-            </nav>}
             {data && <span className="muted">{data.loadedAt.toLocaleTimeString('ko-KR')} 갱신</span>}
             <button type="button" className="button" onClick={() => void load()} disabled={loading}>
               {loading ? '불러오는 중…' : '새로고침'}
             </button>
           </div>
         </header>
+        <nav className="tabs page-nav" aria-label="화면 전환">
+          {pages.map(({ hash, label }) => (
+            <a key={hash} href={hash} aria-current={page === hash ? 'page' : undefined}
+              className={`tab-btn ${page === hash ? 'active' : ''}`}
+              onClick={(event) => {
+                if (page !== hash && !event.metaKey && !event.ctrlKey && !event.shiftKey && !event.altKey && !confirmLeave()) {
+                  event.preventDefault()
+                }
+              }}>
+              {label}{hash === '#settings' && settingsDirty ? ' •' : ''}
+            </a>
+          ))}
+        </nav>
 
         {error && (
           <div className="error-banner" role="alert">
@@ -213,20 +207,27 @@ function PortfolioScreen({ session, view, setView, refresh }: {
           </div>
         )}
 
+        {loading && (!data || (page === '#holdings' && !data.holdings)) && <p className="muted" role="status">불러오는 중…</p>}
         {s && data && (
-          <main className={loading && page === 'dashboard' ? 'dim' : undefined} aria-busy={loading}>
-            {editable && page === 'settings' ? (
-              <SettingsPage data={data} onSaved={load} onDirtyChange={setSettingsDirty} />
-            ) : s.holdingCount === 0 && s.stockCount === 0 ? (
-              <>
-                <div className="card empty-state">
-                  <h2>보유 종목이 없습니다</h2>
-                  <p>
-                    {editable ? '내 증권사 잔고 엑셀(.xlsx) 파일을 가져오면 계좌와 보유 종목이 등록됩니다.' : '가족 구성원이 잔고를 등록하면 여기에 표시됩니다.'}
-                  </p>
-                </div>
-                <HoldingsTable holdings={data.holdings} total={s.totalValue} onImportSuccess={editable ? load : undefined} />
+          <main className={loading && page === '#dashboard' ? 'dim' : undefined} aria-busy={loading}>
+            {page === '#settings' ? (
+              <SettingsPage data={data} onSaved={load} onDirtyChange={setSettingsDirty}
+                initialTab={params.get('tab') === 'import' ? 'import' : 'allocation'} />
+            ) : page === '#accounts' ? (
+              <AccountsPage accounts={s.accounts} unassignedValue={s.unassignedAccountValue} view={view} editable={editable} onSaved={load} />
+            ) : page === '#holdings' ? (
+              data.holdings && <>
+                <HoldingsTable key={accountFilter} holdings={data.holdings} accounts={s.accounts}
+                  total={s.totalValue} initialAccount={accountFilter ?? ''} />
+                <MonitoredStocksCard stocks={data.stocks} />
               </>
+            ) : s.holdingCount === 0 && s.stockCount === 0 ? (
+              <div className="card empty-state">
+                <h2>보유 종목이 없습니다</h2>
+                {editable ? (
+                  <p><a className="text-link" href="#settings?tab=import">설정에서 증권사 잔고 엑셀 가져오기</a></p>
+                ) : <p>가족 구성원이 잔고를 등록하면 여기에 표시됩니다.</p>}
+              </div>
             ) : (
               <>
                 <KpiRow s={s} />
@@ -235,13 +236,11 @@ function PortfolioScreen({ session, view, setView, refresh }: {
                   <AlertsCard s={s} />
                 </div>
                 <SectorCard s={s} />
-                <MonitoredStocksCard stocks={data.stocks} />
                 <div className="grid two">
                   <TopHoldingsCard s={s} />
                   <GroupsCard s={s} />
                 </div>
                 <ExposuresCard s={s} />
-                <HoldingsTable holdings={data.holdings} total={s.totalValue} onImportSuccess={editable ? load : undefined} />
                 <div className="grid two">
                   <NotesCard s={s} />
                   <SectorChangesCard changes={data.sectorChanges} />

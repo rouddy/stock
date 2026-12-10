@@ -1021,12 +1021,20 @@ mod tests {
         let res = client
             .post("/api/accounts").cookie(session.clone())
             .header(ContentType::JSON)
-            .body(json!({ "accounts": [{ "company": "미래에셋증권", "account_number": "123-45-678901", "account_type": "isa" }] }).to_string())
+            .body(json!({ "accounts": [{ "company": "미래에셋증권", "account_number": "123-45-678901", "account_type": "isa", "create_only": true }] }).to_string())
             .dispatch()
             .await;
         assert_eq!(res.status(), Status::Ok);
         let acc_body: Value = serde_json::from_str(&res.into_string().await.unwrap()).unwrap();
         let acc_id = acc_body["saved"][0]["id"].as_i64().unwrap();
+
+        let duplicate = client
+            .post("/api/accounts").cookie(session.clone())
+            .header(ContentType::JSON)
+            .body(json!({ "accounts": [{ "company": "미래에셋증권", "account_number": "12345678901", "account_type": "cma", "create_only": true }] }).to_string())
+            .dispatch()
+            .await;
+        assert_eq!(duplicate.status(), Status::BadRequest);
 
         // 2) 환율·기준일 등록 (POST /api/market-data)
         let res = client
@@ -1121,19 +1129,26 @@ mod tests {
         let end = api_ts[start..].find('`').expect("DASHBOARD_QUERY 끝") + start;
         let query = &api_ts[start..end];
 
-        let res = client
-            .post("/api/graphql")
-            .cookie(session.clone())
-            .header(ContentType::JSON)
-            .body(json!({ "query": query, "variables": { "changeLimit": 20 } }).to_string())
-            .dispatch()
-            .await;
-        assert_eq!(res.status(), Status::Ok);
-        let body: Value = serde_json::from_str(&res.into_string().await.unwrap()).unwrap();
-        assert!(body.get("errors").is_none(), "DASHBOARD_QUERY 스키마 불일치: {body}");
-        assert_eq!(body["data"]["summary"]["stockCount"], 32);
-        assert_eq!(body["data"]["stocks"].as_array().unwrap().len(), 32);
-        assert_eq!(body["data"]["holdings"].as_array().unwrap().len(), 32);
+        for include_holdings in [false, true] {
+            let res = client
+                .post("/api/graphql")
+                .cookie(session.clone())
+                .header(ContentType::JSON)
+                .body(json!({ "query": query, "variables": { "changeLimit": 20, "includeHoldings": include_holdings } }).to_string())
+                .dispatch()
+                .await;
+            assert_eq!(res.status(), Status::Ok);
+            let body: Value = res.into_json().await.unwrap();
+            assert!(body.get("errors").is_none(), "DASHBOARD_QUERY 스키마 불일치: {body}");
+            let data = &body["data"];
+            assert_eq!(data["summary"]["stockCount"], 32);
+            assert_eq!(data["stocks"].as_array().unwrap().len(), 32);
+            if include_holdings {
+                assert_eq!(data["holdings"].as_array().unwrap().len(), 32);
+            } else {
+                assert!(data.get("holdings").is_none());
+            }
+        }
     }
 }
 
