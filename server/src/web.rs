@@ -24,7 +24,7 @@ use crate::graphql::{self, AppSchema};
 use crate::{
     auth,
     family::{Editable, Portfolios, Scope},
-    mcp, mcp_oauth, ops, summary,
+    integrations, mcp, mcp_oauth, ops, summary,
 };
 
 #[derive(Clone, Deserialize)]
@@ -472,6 +472,45 @@ impl<'r> FromRequest<'r> for McpAccess {
     }
 }
 
+#[get("/integrations")]
+async fn integration_status(db: Editable<'_>) -> JsonApiResult {
+    let status = integrations::status(&db.0.store).await.map_err(auth::internal)?;
+    to_json_response(&status)
+}
+
+#[post("/integrations/schedule", format = "application/json", data = "<data>")]
+async fn integration_schedule(db: Editable<'_>, data: Data<'_>) -> JsonApiResult {
+    integrations::save_schedule(&db.0.store, read_json_body(data).await?).await.map_err(integration_error)?;
+    integration_status(db).await
+}
+
+#[post("/integrations/connections/<provider>", format = "application/json", data = "<data>")]
+async fn integration_connection(db: Editable<'_>, provider: &str, data: Data<'_>) -> JsonApiResult {
+    integrations::save_connection(&db.0.store, provider, read_json_body(data).await?).await.map_err(integration_error)?;
+    integration_status(db).await
+}
+
+#[delete("/integrations/connections/<provider>")]
+async fn integration_disconnect(db: Editable<'_>, provider: &str) -> JsonApiResult {
+    integrations::remove_connection(&db.0.store, provider).await.map_err(integration_error)?;
+    integration_status(db).await
+}
+
+#[post("/integrations/sync", format = "application/json", data = "<data>")]
+async fn integration_sync(db: Editable<'_>, data: Data<'_>) -> Result<Status, (Status, String)> {
+    let _: serde::de::IgnoredAny = read_json_body(data).await?;
+    integrations::start(db.0.store.clone(), false).await.map_err(integration_error)?;
+    Ok(Status::Accepted)
+}
+
+fn integration_error(error: anyhow::Error) -> (Status, String) {
+    if error.downcast_ref::<sea_orm::DbErr>().is_some() {
+        auth::internal(error)
+    } else {
+        (Status::BadRequest, error.to_string())
+    }
+}
+
 #[get("/integrations/kb")]
 async fn kb_status(db: Editable<'_>) -> JsonApiResult {
     let status = crate::kb::Kb::status(db.inner())
@@ -482,6 +521,7 @@ async fn kb_status(db: Editable<'_>) -> JsonApiResult {
 
 #[post("/integrations/kb", format = "application/json", data = "<data>")]
 async fn kb_save(db: Editable<'_>, data: Data<'_>) -> JsonApiResult {
+    let _lock = db.0.store.sync.try_lock().map_err(|_| (Status::Conflict, "동기화가 진행 중입니다".into()))?;
     let bytes = data
         .open(4.kibibytes())
         .into_bytes()
@@ -514,6 +554,7 @@ async fn kb_test(db: Editable<'_>) -> JsonApiResult {
 
 #[delete("/integrations/kb")]
 async fn kb_disconnect(db: Editable<'_>) -> JsonApiResult {
+    let _lock = db.0.store.sync.try_lock().map_err(|_| (Status::Conflict, "동기화가 진행 중입니다".into()))?;
     let status =
         db.0.store
             .kb
@@ -599,6 +640,11 @@ pub fn build(figment: Figment, config: AppConfig, db: DatabaseConnection) -> Roc
         .manage(Portfolios::new(db.clone(), &config))
         .manage(db)
         .manage(config)
+        .attach(rocket::fairing::AdHoc::on_liftoff("자동 연동", |rocket| Box::pin(async move {
+            let shutdown = rocket.shutdown();
+            let stores = rocket.state::<Portfolios>().unwrap().clone();
+            tokio::spawn(async move { integrations::schedule_loop(&stores, shutdown).await });
+        })))
         .attach(rocket::fairing::AdHoc::on_response(
             "개인 데이터 캐시 제한",
             |req, res| {
@@ -632,6 +678,11 @@ pub fn build(figment: Figment, config: AppConfig, db: DatabaseConnection) -> Roc
                 graphql_get,
                 graphiql,
                 health,
+                integration_status,
+                integration_schedule,
+                integration_connection,
+                integration_disconnect,
+                integration_sync,
                 kb_status,
                 kb_save,
                 kb_test,
@@ -839,6 +890,45 @@ mod tests {
         assert_eq!(client.delete(management).cookie(member).dispatch().await.status(), Status::NoContent);
         assert_eq!(mcp_request(&new_token, tools.clone()).dispatch().await.status(), Status::Unauthorized);
         assert_eq!(mcp_request(&owner_token, tools).dispatch().await.status(), Status::Ok);
+    }
+
+    #[tokio::test]
+    async fn integration_settings_are_authenticated_and_do_not_return_credentials() {
+        let (client, _dir, session) = test_client(false).await;
+        check_integration_settings(&client, &session).await;
+    }
+
+    pub(super) async fn check_integration_settings(client: &Client, session: &rocket::http::Cookie<'static>) {
+        let base = "/api/integrations";
+        assert_eq!(client.get(base).dispatch().await.status(), Status::Unauthorized);
+        let status = client.get(base).cookie(session.clone()).dispatch().await.into_json::<Value>().await.unwrap();
+        assert_eq!(status["schedule"]["interval_hours"], 24);
+
+        let post = |path: &str, body: Value| client.post(format!("{base}/{path}"))
+            .cookie(session.clone()).header(ContentType::JSON).body(body.to_string());
+        let response = post("connections/koreaexim", json!({"sync_holdings":false,"fields":{"api_key":"private-key-value"}}))
+            .dispatch().await;
+        assert_eq!(response.status(), Status::Ok);
+        let body = response.into_string().await.unwrap();
+        assert!(!body.contains("private-key-value"));
+        assert_eq!(serde_json::from_str::<Value>(&body).unwrap()["connections"]["koreaexim"]["configured"], true);
+        assert_eq!(post("sync", json!({})).dispatch().await.status(), Status::BadRequest);
+        for hours in [12, 24, 168, 13] {
+            let response = post("schedule", json!({"interval_hours":hours,"fx_provider":"koreaexim","quote_provider":"kb"}))
+                .dispatch().await;
+            if hours == 13 {
+                assert_eq!(response.status(), Status::BadRequest);
+            } else {
+                let body = response.into_json::<Value>().await.unwrap();
+                assert_eq!(body["schedule"]["interval_hours"], hours);
+                assert_eq!(body["schedule"]["fx_provider"], "koreaexim");
+            }
+        }
+        let other = login(client, "integration-other", "integration-other@example.com").await;
+        let status = client.get(base).cookie(other).dispatch().await.into_json::<Value>().await.unwrap();
+        assert_eq!(status["schedule"]["interval_hours"], 24);
+        assert!(status["schedule"]["fx_provider"].is_null());
+        assert_eq!(status["connections"], json!({}));
     }
 
     #[tokio::test]

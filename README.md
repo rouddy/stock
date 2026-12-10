@@ -57,6 +57,10 @@ Google Cloud에서 OAuth 클라이언트 유형으로 **웹 애플리케이션**
 - 통합 평가액은 각 사용자 원장의 환율로 계산합니다. 같은 티커(티커가 없는 종목은 같은 이름)의 보유분을 합산합니다. 자녀에게만 있는 종목은 일치하는 부모 분류를 사용하고, 대응 자산군이 없으면 **통합 미분류**로 표시합니다. 부모가 저장한 통합 분류와 목표는 자녀의 개인 전략과 독립적으로 유지됩니다.
 - 기존 `data/portfolio.db`를 이어받으려면 그 소유자의 첫 로그인 **전에** `ROCKET_LEGACY_OWNER_EMAIL`을 지정하세요. 기존 설정과 잔고를 보존하며, 다른 Google 계정은 빈 원장으로 시작합니다. CLI는 기본 원장을 열며 `--user <email>`로 개인 원장을 선택할 수 있습니다. HTTP MCP는 인증한 계정의 원장을 엽니다. 기존 원장 이관과 백업은 [서버 문서](server/README.md#91-백업)에 있습니다.
 
+## 환율·현재가·보유종목 연동
+
+**설정 → 연동**에서 환율과 현재가 공급자를 각각 선택하고 API 키를 등록합니다. 보유종목을 가져올 증권사는 **보유종목 조회**를 켭니다. 자동 조회는 기본 1일이며 **Sync**를 누르면 저장된 연결로 바로 조회합니다. 자동 조회 시간과 공급자별 서버 설정은 [연동 가이드](server/README.md#외부-api-연동)를 참조하세요.
+
 ## MCP
 
 MCP 클라이언트에서 포트폴리오를 조회하고 종목(모니터링·목표)과 전략을 설정합니다. 읽기 도구 10개, 쓰기 도구 9개가 있고 매매 기능은 없습니다.
@@ -70,7 +74,7 @@ claude mcp add --transport http portfolio http://127.0.0.1:8000/mcp --header "Au
 | 도구 | 용도 |
 |---|---|
 | `get_portfolio_summary`, `list_stocks`, `list_holdings`, `get_strategy`, `get_sector_change_history`, `list_accounts` | 조회 |
-| `query_kb`, `list_etf_benchmarks`, `compare_sector_etf` | 설정 → KB증권 연결에서 등록한 키로 국내·해외 시세와 잔고 조회, 운용사 보유내역과 섹터 비교 |
+| `query_kb`, `list_etf_benchmarks`, `compare_sector_etf` | 설정 → 연동에서 등록한 키로 국내·해외 시세와 잔고 조회, 운용사 보유내역과 섹터 비교 |
 | `preview_sector_allocation`, `apply_sector_allocation` | 섹터 내부 비중을 전체 목표로 환산하고 승인 후 반영 |
 | `upsert_stocks`, `delete_stocks` | 모니터링·목표 종목 추가/분류/목표 수정, 미보유(보유 0) 종목 삭제 |
 | `import_holdings_xlsx` | stdio에서 증권사 엑셀(`.xlsx`)로 등록 계좌 잔고 자동 동기화 (`dry_run` 지원) |

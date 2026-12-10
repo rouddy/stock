@@ -1,0 +1,493 @@
+//! 원장별 연결 설정과 자동·수동 동기화.
+mod brokers;
+mod market;
+pub use market::Session as QuoteSession;
+
+use std::{collections::BTreeMap, sync::Arc, time::Duration};
+
+use anyhow::{Context, Result, ensure};
+use chrono::{DateTime, Datelike, FixedOffset, NaiveTime, TimeZone, Utc};
+use sea_orm::{ConnectionTrait, DbBackend};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+use crate::{
+    auth::sql,
+    family::{Portfolios, Store},
+    kb::Kb,
+};
+
+const FX_SOURCES: &[&str] = &["koreaexim", "hana", "kb"];
+const QUOTE_SOURCES: &[&str] = &["kb", "korsec", "kiwoom"];
+const BROKERS: &[&str] = &[
+    "kb",
+    "samsungpop",
+    "shinhansec",
+    "miraeasset",
+    "nhsec",
+    "korsec",
+    "kiwoom",
+];
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Schedule {
+    interval_hours: u32,
+    fx_provider: Option<String>,
+    quote_provider: Option<String>,
+}
+
+impl Default for Schedule {
+    fn default() -> Self {
+        Self {
+            interval_hours: 24,
+            fx_provider: None,
+            quote_provider: None,
+        }
+    }
+}
+
+struct SavedSchedule {
+    schedule: Schedule,
+    active_since: i64,
+    last_slot: i64,
+    last_run: Option<Value>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ConnectionInput {
+    sync_holdings: bool,
+    // 생략한 값은 저장된 값을 유지한다. 빈 문자열을 보내면 해당 필드를 제거한다.
+    fields: Option<BTreeMap<String, String>>,
+}
+
+pub type Fields = BTreeMap<String, String>;
+
+fn allowed_fields(provider: &str) -> Option<&'static [&'static str]> {
+    Some(match provider {
+        "koreaexim" | "hana" => &["api_key"],
+        "kb" => &["account_number"],
+        "samsungpop" => &[
+            "user_id",
+            "user_password",
+            "account_password",
+            "account_number",
+        ],
+        "shinhansec" => &["user_id", "user_password", "account_password"],
+        "miraeasset" | "nhsec" => &["user_id", "user_password"],
+        "korsec" => &["app_key", "app_secret", "account_number", "product_code"],
+        "kiwoom" => &["app_key", "app_secret"],
+        _ => return None,
+    })
+}
+
+async fn load_schedule(store: &Store) -> Result<SavedSchedule> {
+    let row = store.db.conn.query_one_raw(sql(&store.db.conn,
+        "SELECT interval_hours,fx_provider,quote_provider,active_since,last_slot,last_run FROM integration_schedule WHERE portfolio_id=?", [store.db.id.into()]
+    )).await?;
+    let Some(row) = row else {
+        return Ok(SavedSchedule {
+            schedule: Schedule::default(),
+            active_since: 0,
+            last_slot: 0,
+            last_run: None,
+        });
+    };
+    Ok(SavedSchedule {
+        schedule: Schedule {
+            interval_hours: row.try_get_by_index::<i32>(0)?.try_into()?,
+            fx_provider: row.try_get_by_index(1)?,
+            quote_provider: row.try_get_by_index(2)?,
+        },
+        active_since: row.try_get_by_index(3)?,
+        last_slot: row.try_get_by_index(4)?,
+        last_run: row
+            .try_get_by_index::<Option<String>>(5)?
+            .map(|s| serde_json::from_str(&s))
+            .transpose()?,
+    })
+}
+
+pub async fn status(store: &Store) -> Result<Value> {
+    let stored = load_schedule(store).await?;
+    let rows = store
+        .db
+        .conn
+        .query_all_raw(sql(
+            &store.db.conn,
+            "SELECT provider,sync_holdings FROM integration_connections WHERE portfolio_id=?",
+            [store.db.id.into()],
+        ))
+        .await?;
+    let mut connections = BTreeMap::new();
+    for row in rows {
+        let provider: String = row.try_get_by_index(0)?;
+        connections.insert(
+            provider,
+            json!({"configured": true, "sync_holdings": row.try_get_by_index::<bool>(1)?}),
+        );
+    }
+    Ok(json!({
+        "schedule": stored.schedule,
+        "connections": connections,
+        "kb": Kb::status(&store.db).await?,
+        "last_run": stored.last_run,
+        "running": store.sync.try_lock().is_err(),
+    }))
+}
+
+pub async fn save_schedule(store: &Store, input: Schedule) -> Result<()> {
+    ensure!(
+        [12, 24, 168].contains(&input.interval_hours),
+        "조회 주기를 확인하세요"
+    );
+    ensure!(
+        input
+            .fx_provider
+            .as_deref()
+            .is_none_or(|p| FX_SOURCES.contains(&p)),
+        "환율 조회 API를 확인하세요"
+    );
+    ensure!(
+        input
+            .quote_provider
+            .as_deref()
+            .is_none_or(|p| QUOTE_SOURCES.contains(&p)),
+        "현재가 조회 API를 확인하세요"
+    );
+    let _lock = store.sync.try_lock().context("동기화가 진행 중입니다")?;
+    let query = if store.db.conn.get_database_backend() == DbBackend::MySql {
+        "INSERT INTO integration_schedule (portfolio_id,interval_hours,fx_provider,quote_provider,active_since)
+         VALUES (?,?,?,?,?) ON DUPLICATE KEY UPDATE interval_hours=VALUES(interval_hours),
+         fx_provider=VALUES(fx_provider),quote_provider=VALUES(quote_provider),active_since=VALUES(active_since)"
+    } else {
+        "INSERT INTO integration_schedule (portfolio_id,interval_hours,fx_provider,quote_provider,active_since)
+         VALUES (?,?,?,?,?) ON CONFLICT(portfolio_id) DO UPDATE SET interval_hours=excluded.interval_hours,
+         fx_provider=excluded.fx_provider,quote_provider=excluded.quote_provider,active_since=excluded.active_since"
+    };
+    store
+        .db
+        .conn
+        .execute_raw(sql(
+            &store.db.conn,
+            query,
+            [
+                store.db.id.into(),
+                (input.interval_hours as i32).into(),
+                input.fx_provider.into(),
+                input.quote_provider.into(),
+                Utc::now().timestamp().into(),
+            ],
+        ))
+        .await?;
+    Ok(())
+}
+
+async fn sealed_credentials(store: &Store, provider: &str) -> Result<Option<Vec<u8>>> {
+    let row = store
+        .db
+        .conn
+        .query_one_raw(sql(
+            &store.db.conn,
+            "SELECT sealed FROM integration_connections WHERE portfolio_id=? AND provider=?",
+            [store.db.id.into(), provider.into()],
+        ))
+        .await?;
+    Ok(row.map(|row| row.try_get_by_index(0)).transpose()?)
+}
+
+async fn credentials(store: &Store, provider: &str) -> Result<Fields> {
+    match sealed_credentials(store, provider).await? {
+        Some(sealed) => store.kb.unseal(&sealed, provider),
+        None => Ok(Fields::new()),
+    }
+}
+
+pub async fn save_connection(store: &Store, provider: &str, input: ConnectionInput) -> Result<()> {
+    let allowed = allowed_fields(provider).context("지원하지 않는 연동입니다")?;
+    ensure!(
+        !input.sync_holdings || BROKERS.contains(&provider),
+        "보유종목 조회는 증권사에서만 지원합니다"
+    );
+    let _lock = store.sync.try_lock().context("동기화가 진행 중입니다")?;
+    let stored = sealed_credentials(store, provider).await?;
+    let previous = match &stored {
+        Some(sealed) => store.kb.unseal(sealed, provider)?,
+        None => Fields::new(),
+    };
+    let mut fields = previous.clone();
+    for (key, value) in input.fields.unwrap_or_default() {
+        ensure!(
+            allowed.contains(&key.as_str()),
+            "지원하지 않는 설정 항목입니다"
+        );
+        let value = value.trim();
+        ensure!(
+            value.len() <= 512 && !value.chars().any(char::is_control),
+            "연동 입력값을 확인하세요"
+        );
+        if value.is_empty() {
+            fields.remove(&key);
+        } else {
+            fields.insert(key, value.to_owned());
+        }
+    }
+    let has = |key| fields.contains_key(key);
+    match provider {
+        "koreaexim" | "hana" => ensure!(has("api_key"), "API Key를 입력하세요"),
+        "kb" if input.sync_holdings => {
+            let binding = store
+                .kb
+                .connection_binding(&store.db)
+                .await?
+                .context("KB증권 Open API를 먼저 연결하세요")?;
+            ensure!(
+                fields
+                    .get("account_number")
+                    .and_then(|v| brokers::account_key(v))
+                    .is_some(),
+                "KB Open API 키가 연결된 계좌번호를 입력하세요"
+            );
+            fields.insert("_binding".into(), binding);
+        }
+        "korsec" | "kiwoom" => {
+            ensure!(
+                has("app_key") && has("app_secret"),
+                "App Key와 App Secret을 입력하세요"
+            );
+            if provider == "korsec" && input.sync_holdings {
+                ensure!(
+                    fields
+                        .get("account_number")
+                        .is_some_and(|n| n.len() == 8 && n.bytes().all(|b| b.is_ascii_digit()))
+                        && fields
+                            .get("product_code")
+                            .is_some_and(|n| n.len() == 2 && n.bytes().all(|b| b.is_ascii_digit())),
+                    "한국투자증권 계좌번호 앞 8자리와 상품코드 2자리를 입력하세요"
+                );
+            }
+        }
+        "kb" => {}
+        _ => ensure!(
+            has("user_id") == has("user_password"),
+            "조회용 ID와 비밀번호를 함께 입력하세요"
+        ),
+    }
+    let sealed = match stored {
+        Some(sealed) if fields == previous => sealed,
+        _ => store.kb.seal(&fields, provider)?,
+    };
+    let query = if store.db.conn.get_database_backend() == DbBackend::MySql {
+        "INSERT INTO integration_connections (portfolio_id,provider,sealed,sync_holdings) VALUES (?,?,?,?)
+         ON DUPLICATE KEY UPDATE sealed=VALUES(sealed),sync_holdings=VALUES(sync_holdings)"
+    } else {
+        "INSERT INTO integration_connections (portfolio_id,provider,sealed,sync_holdings) VALUES (?,?,?,?)
+         ON CONFLICT(portfolio_id,provider) DO UPDATE SET sealed=excluded.sealed,sync_holdings=excluded.sync_holdings"
+    };
+    store
+        .db
+        .conn
+        .execute_raw(sql(
+            &store.db.conn,
+            query,
+            [
+                store.db.id.into(),
+                provider.into(),
+                sealed.into(),
+                input.sync_holdings.into(),
+            ],
+        ))
+        .await?;
+    if input.sync_holdings {
+        let query = if store.db.conn.get_database_backend() == DbBackend::MySql {
+            "INSERT IGNORE INTO integration_schedule (portfolio_id,interval_hours,active_since) VALUES (?,24,?)"
+        } else {
+            "INSERT INTO integration_schedule (portfolio_id,interval_hours,active_since) VALUES (?,24,?)
+             ON CONFLICT(portfolio_id) DO NOTHING"
+        };
+        store
+            .db
+            .conn
+            .execute_raw(sql(
+                &store.db.conn,
+                query,
+                [store.db.id.into(), Utc::now().timestamp().into()],
+            ))
+            .await?;
+    }
+    if fields != previous && ["korsec", "kiwoom"].contains(&provider) {
+        *store.quote_session.lock().await = None;
+    }
+    Ok(())
+}
+
+pub async fn remove_connection(store: &Store, provider: &str) -> Result<()> {
+    let _lock = store.sync.try_lock().context("동기화가 진행 중입니다")?;
+    delete_connection(store, provider).await
+}
+
+async fn delete_connection(store: &Store, provider: &str) -> Result<()> {
+    store
+        .db
+        .conn
+        .execute_raw(sql(
+            &store.db.conn,
+            "DELETE FROM integration_connections WHERE portfolio_id=? AND provider=?",
+            [store.db.id.into(), provider.into()],
+        ))
+        .await?;
+    Ok(())
+}
+
+pub fn kst(now: DateTime<Utc>) -> DateTime<FixedOffset> {
+    now.with_timezone(&FixedOffset::east_opt(9 * 3600).unwrap())
+}
+
+fn current_slot(now: DateTime<Utc>, interval: u32) -> i64 {
+    let local = kst(now);
+    let day = local.date_naive();
+    let start = match interval {
+        12 if local.time() >= NaiveTime::from_hms_opt(12, 0, 0).unwrap() => {
+            day.and_hms_opt(12, 0, 0)
+        }
+        168 => (day - chrono::Days::new(day.weekday().num_days_from_monday().into()))
+            .and_hms_opt(0, 0, 0),
+        _ => day.and_hms_opt(0, 0, 0),
+    };
+    local
+        .offset()
+        .from_local_datetime(&start.unwrap())
+        .single()
+        .unwrap()
+        .timestamp()
+}
+
+#[derive(Default, Serialize)]
+struct Report {
+    fx_rates: usize,
+    prices: usize,
+    accounts: usize,
+    errors: Vec<String>,
+}
+
+async fn perform(store: &Store, schedule: Schedule, enabled: Vec<String>, report: &mut Report) {
+    if let Some(provider) = schedule.fx_provider {
+        match market::sync_fx(store, &provider).await {
+            Ok(count) => report.fx_rates = count,
+            Err(e) => report.errors.push(format!("환율 ({provider}) · {e}")),
+        }
+    }
+    for provider in enabled {
+        match brokers::sync(store, &provider).await {
+            Ok((count, errors)) => {
+                report.accounts += count;
+                report.errors.extend(
+                    errors
+                        .into_iter()
+                        .map(|e| format!("보유종목 ({provider}) · {e}")),
+                );
+            }
+            Err(e) => report.errors.push(format!("보유종목 ({provider}) · {e}")),
+        }
+    }
+    if let Some(provider) = schedule.quote_provider {
+        match market::sync_quotes(store, &provider).await {
+            Ok((count, failed)) => {
+                report.prices = count;
+                if failed > 0 {
+                    report.errors.push(format!(
+                        "현재가 ({provider}) · {failed}개 종목의 시세를 확인할 수 없습니다"
+                    ));
+                }
+            }
+            Err(e) => report.errors.push(format!("현재가 ({provider}) · {e}")),
+        }
+    }
+}
+
+pub async fn start(store: Arc<Store>, scheduled: bool) -> Result<bool> {
+    let Ok(lock) = store.sync.clone().try_lock_owned() else {
+        if scheduled {
+            return Ok(false);
+        }
+        anyhow::bail!("동기화가 이미 진행 중입니다");
+    };
+    let saved = load_schedule(&store).await?;
+    let slot = current_slot(Utc::now(), saved.schedule.interval_hours);
+    let enabled = store.db.conn.query_all_raw(sql(&store.db.conn,
+        "SELECT provider FROM integration_connections WHERE portfolio_id=? AND sync_holdings=TRUE ORDER BY provider", [store.db.id.into()]
+    )).await?.into_iter().map(|r| r.try_get_by_index(0)).collect::<Result<Vec<String>, _>>()?;
+    if saved.schedule.fx_provider.is_none()
+        && saved.schedule.quote_provider.is_none()
+        && enabled.is_empty()
+    {
+        if scheduled {
+            return Ok(false);
+        }
+        anyhow::bail!("조회 API를 선택하거나 증권사의 보유종목 조회를 켜 주세요");
+    }
+    if scheduled {
+        if slot <= saved.last_slot || slot <= saved.active_since {
+            return Ok(false);
+        }
+        let claimed = store.db.conn.execute_raw(sql(&store.db.conn,
+            "UPDATE integration_schedule SET last_slot=? WHERE portfolio_id=? AND last_slot<? AND active_since<?",
+            [slot.into(), store.db.id.into(), slot.into(), slot.into()]
+        )).await?.rows_affected();
+        if claimed == 0 {
+            return Ok(false);
+        }
+    }
+    tokio::spawn(async move {
+        let _lock = lock;
+        let mut report = Report::default();
+        perform(&store, saved.schedule, enabled, &mut report).await;
+        let result = json!({"completed_at": Utc::now().to_rfc3339(), "report": report});
+        if let Err(e) = store
+            .db
+            .conn
+            .execute_raw(sql(
+                &store.db.conn,
+                "UPDATE integration_schedule SET last_run=? WHERE portfolio_id=?",
+                [result.to_string().into(), store.db.id.into()],
+            ))
+            .await
+        {
+            eprintln!("[연동] 결과 기록 실패: {e}");
+        }
+    });
+    Ok(true)
+}
+
+pub async fn schedule_loop(stores: &Portfolios, mut shutdown: rocket::Shutdown) {
+    let mut tick = tokio::time::interval(Duration::from_secs(30));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        tokio::select! {
+            _ = &mut shutdown => break,
+            _ = tick.tick() => {
+                if let Err(e) = stores.schedule_integrations().await {
+                    eprintln!("[연동] 자동 조회 확인 실패: {e}");
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn schedules_are_anchored_to_korean_midnight() {
+        let timestamp = |s: &str| DateTime::parse_from_rfc3339(s).unwrap().with_timezone(&Utc);
+        let monday = timestamp("2026-12-07T00:00:00+09:00");
+        let thursday_noon = timestamp("2026-12-10T12:00:00+09:00");
+        let thursday_midnight = timestamp("2026-12-10T00:00:00+09:00");
+        let afternoon = timestamp("2026-12-10T15:38:00+09:00");
+        assert_eq!(current_slot(afternoon, 12), thursday_noon.timestamp());
+        assert_eq!(current_slot(afternoon, 24), thursday_midnight.timestamp());
+        assert_eq!(current_slot(afternoon, 168), monday.timestamp());
+    }
+}

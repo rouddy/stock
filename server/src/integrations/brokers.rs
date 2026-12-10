@@ -1,0 +1,739 @@
+//! 증권사 스냅샷을 계좌별로 검증한 후 원장에 적용한다.
+use std::{
+    collections::{BTreeMap, HashSet},
+    path::PathBuf,
+    process::Stdio,
+    time::Duration,
+};
+
+use anyhow::{Context, Result, bail, ensure};
+use chrono::Utc;
+
+use serde_json::{Value, json};
+use tokio::{
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
+    process::Command,
+};
+
+use super::{
+    Fields, kst,
+    market::{kb_domestic_price, number},
+    sealed_credentials,
+};
+use crate::{
+    family::Store,
+    kb::Inquiry,
+    model::{self, AccountType},
+    ops,
+    xlsx_import::{self, BrokerFormat, ImportOptions, ParsedAccountData, ParsedHolding},
+};
+
+pub(super) fn account_key(value: &str) -> Option<String> {
+    let value = value.trim();
+    if !value
+        .bytes()
+        .all(|c| c.is_ascii_digit() || c == b'-' || c == b' ')
+    {
+        return None;
+    }
+    let digits: String = value.chars().filter(char::is_ascii_digit).collect();
+    (digits.len() >= 6 && digits.len() <= 24 && digits.bytes().any(|d| d != b'0')).then_some(digits)
+}
+
+fn string<'a>(row: &'a Value, key: &str) -> Option<&'a str> {
+    row[key].as_str().map(str::trim).filter(|s| !s.is_empty())
+}
+
+fn symbol(code: &str) -> String {
+    if code.len() == 12 && code.starts_with("KR7") && code.is_ascii() {
+        code[3..9].to_ascii_uppercase()
+    } else {
+        code.to_ascii_uppercase()
+    }
+}
+
+fn currency_name(name: &str) -> Option<&str> {
+    match name {
+        "미국" | "미국달러" | "미국 달러" | "미국USD" => Some("USD"),
+        "일본" | "일본엔" | "일본 엔" | "일본JPY" => Some("JPY"),
+        "홍콩" | "홍콩달러" | "홍콩 달러" | "홍콩HKD" => Some("HKD"),
+        "중국" | "중국위안" | "중국 위안" | "중국CNY" => Some("CNY"),
+        "베트남" | "베트남동" | "베트남 동" | "베트남VND" => Some("VND"),
+        name if name.len() == 3 && name.bytes().all(|b| b.is_ascii_alphabetic()) => Some(name),
+        _ => None,
+    }
+}
+
+fn mcp_holding(provider: &str, row: &Value) -> Result<ParsedHolding> {
+    let category = string(row, "category").context("보유종목 분류를 확인할 수 없습니다")?;
+    let quantity = number(&row["quantityValue"]).filter(|n| *n >= 0.0);
+    let price = number(&row["currentPriceValue"]).map(f64::abs);
+    let currency = string(row, "currency")
+        .and_then(currency_name)
+        .or_else(|| {
+            (category != "foreign_stock" && string(row, "currency").is_none()).then_some("KRW")
+        })
+        .context("보유종목의 거래 통화를 확인할 수 없습니다")?;
+    let currency = ops::normalize_currency(currency)?;
+    ensure!(
+        category != "foreign_stock" || currency != "KRW",
+        "해외 보유종목의 거래 통화를 확인할 수 없습니다"
+    );
+    let native_or_krw = |native: &str, krw: &str| {
+        number(&row[native]).or_else(|| {
+            if currency == "KRW" {
+                number(&row[krw])
+            } else if provider == "korsec" {
+                // 한국투자 정규화 응답에는 외화 금액이 raw의 원본 필드에 있다.
+                match native {
+                    "nativePurchaseAmountValue" => number(&row["raw"]["frcr_pchs_amt"]),
+                    "nativeEvaluationAmountValue" => number(&row["raw"]["frcr_evlu_amt2"]),
+                    _ => None,
+                }
+            } else {
+                None
+            }
+        })
+    };
+    let cost_basis = number(&row["purchasePriceValue"]).filter(|n| *n >= 0.0);
+    let purchase_amount = quantity
+        .zip(cost_basis)
+        .map(|(q, p)| q * p)
+        .or_else(|| native_or_krw("nativePurchaseAmountValue", "purchaseAmountValue"));
+    let market_value = quantity
+        .zip(price)
+        .map(|(q, p)| q * p)
+        .or_else(|| native_or_krw("nativeEvaluationAmountValue", "evaluationAmountValue"))
+        .filter(|n| n.is_finite() && *n >= 0.0)
+        .context("보유 평가액을 확인할 수 없습니다")?;
+    let unrealized_gain = purchase_amount
+        .map(|cost| market_value - cost)
+        .or_else(|| native_or_krw("nativeProfitLossValue", "profitLossValue"));
+    let code = string(row, "productCode").map(|code| {
+        let code = symbol(code);
+        if category != "foreign_stock" || !code.bytes().all(|b| b.is_ascii_digit()) {
+            return code;
+        }
+        let suffix = match (currency.as_str(), string(row, "market").unwrap_or("")) {
+            ("JPY", _) => ".T",
+            ("HKD", _) => ".HK",
+            ("CNY", "SHAA" | "SHS" | "상해" | "상하이") => ".SS",
+            ("CNY", "SZAA" | "SZS" | "심천" | "선전") => ".SZ",
+            _ => "",
+        };
+        code + suffix
+    });
+    let name = string(row, "productName")
+        .or(code.as_deref())
+        .context("보유종목을 식별할 수 없습니다")?;
+    Ok(ParsedHolding {
+        name: name.into(),
+        symbol: code,
+        currency,
+        quantity,
+        price,
+        market_value,
+        cost_basis,
+        purchase_amount,
+        unrealized_gain,
+        return_rate: number(&row["returnRateValue"]),
+        asset_class: match category {
+            "cash" | "cma" => Some("cash".into()),
+            _ => None,
+        },
+        sector_name: None,
+        strategy_tags: Vec::new(),
+    })
+}
+
+fn typed_account(raw: Option<&str>) -> AccountType {
+    let Some(raw) = raw else {
+        return AccountType::General;
+    };
+    AccountType::parse(raw).unwrap_or_else(|| {
+        let text = raw.to_ascii_uppercase();
+        if text.contains("ISA") {
+            AccountType::Isa
+        } else if text.contains("연금저축") {
+            AccountType::PensionSavings
+        } else if text.contains("CMA") {
+            AccountType::Cma
+        } else if text.contains("금현물") {
+            AccountType::Gold
+        } else {
+            AccountType::General
+        }
+    })
+}
+
+fn company_names(provider: &str) -> &'static [&'static str] {
+    match provider {
+        "kb" => &["KB증권", "KB Securities"],
+        "samsungpop" => &["삼성증권", "Samsung Securities POP"],
+        "shinhansec" => &[
+            "신한투자증권",
+            "신한증권",
+            "신한금융투자",
+            "Shinhan Securities",
+        ],
+        "miraeasset" => &["미래에셋증권", "Mirae Asset Securities"],
+        "nhsec" => &["NH투자증권", "나무증권", "NH Investment & Securities"],
+        "korsec" => &["한국투자증권", "한투", "Korea Investment & Securities"],
+        "kiwoom" => &["키움증권", "Kiwoom Securities OpenAPI"],
+        _ => &[],
+    }
+}
+
+fn matches_company(provider: &str, company: &str) -> bool {
+    company_names(provider)
+        .iter()
+        .any(|name| company.trim().eq_ignore_ascii_case(name))
+}
+
+fn matches_account(provider: &str, account: &model::Account, key: &str, fields: &Fields) -> bool {
+    matches_company(provider, &account.company)
+        && account_key(&account.account_number).is_some_and(|registered| {
+            registered == key
+                || (provider == "korsec"
+                    && fields.get("account_number") == Some(&registered)
+                    && fields
+                        .get("product_code")
+                        .is_some_and(|code| format!("{registered}{code}") == key))
+        })
+}
+
+async fn apply_account(
+    store: &Store,
+    provider: &str,
+    key: &str,
+    fields: &Fields,
+    account_type: AccountType,
+    holdings: Vec<ParsedHolding>,
+) -> Result<()> {
+    let txn = store.db.begin_write().await?;
+    let accounts = model::load_accounts(&txn).await?;
+    let mut matches = accounts
+        .iter()
+        .filter(|a| matches_account(provider, a, key, fields));
+    let account = matches.next();
+    ensure!(
+        matches.next().is_none(),
+        "계좌번호가 중복 등록되어 있습니다"
+    );
+    ensure!(
+        provider != "kb" || account.is_some(),
+        "KB Open API 키에 연결된 계좌를 먼저 원장에 등록하세요"
+    );
+    let has_foreign = holdings.iter().any(|h| h.currency != "KRW");
+    let has_domestic = holdings.iter().any(|h| h.currency == "KRW");
+    let data = if let Some(a) = account {
+        ParsedAccountData {
+            company: a.company.clone(),
+            account_number: a.account_number.clone(),
+            account_type: a.account_type,
+            holdings,
+        }
+    } else {
+        ParsedAccountData {
+            company: company_names(provider)[0].into(),
+            account_number: key.into(),
+            account_type,
+            holdings,
+        }
+    };
+    let date = kst(Utc::now()).format("%Y-%m-%d").to_string();
+    let result = xlsx_import::apply_snapshot(
+        &txn,
+        BrokerFormat::Generic,
+        vec![data],
+        &ImportOptions {
+            allow_new_account: provider != "kb",
+            valuation_date: Some(&date),
+            ..Default::default()
+        },
+        |old, stock| match provider {
+            // 이 API들은 예수금·별도 금융상품까지 포함하는 계좌 전체 스냅샷을 반환하지 않는다.
+            "kb" | "korsec" | "kiwoom" => stock.is_some_and(|s| {
+                s.asset_class != "cash"
+                    && s.symbol
+                        .as_deref()
+                        .is_some_and(super::market::is_quote_symbol)
+                    && match provider {
+                        "kiwoom" => old.currency == "KRW",
+                        // upstream은 한국투자 해외 잔고 조회 실패를 빈 목록으로 보고한다.
+                        "korsec" if old.currency == "KRW" => has_domestic,
+                        "korsec" => has_foreign,
+                        _ => true,
+                    }
+            }),
+            _ => true,
+        },
+    )
+    .await;
+    if let Err(e) = result {
+        txn.rollback().await?;
+        return Err(e);
+    }
+    txn.commit().await?;
+    Ok(())
+}
+
+async fn kb_pages(
+    store: &Store,
+    kind: &str,
+    record: &str,
+    count: &str,
+    account: &str,
+) -> Result<Vec<Value>> {
+    let mut cursor = None;
+    let mut seen = HashSet::new();
+    let mut holdings = Vec::new();
+    for _ in 0..100 {
+        let body = store
+            .kb
+            .query(
+                &store.db,
+                Inquiry {
+                    kind: kind.into(),
+                    next_key: cursor,
+                    symbol: None,
+                    exchange: None,
+                },
+            )
+            .await?;
+        let body = &body["data"];
+        if let Some(reported) = string(body, "acnt_no") {
+            ensure!(
+                account_key(reported).as_deref() == Some(account),
+                "KB API 응답 계좌가 연결된 계좌와 일치하지 않습니다"
+            );
+        }
+        let rows = body[record].as_array();
+        let record_count = number(&body[count]);
+        ensure!(
+            rows.is_some() || record_count == Some(0.0),
+            "KB 보유종목 목록이 없습니다"
+        );
+        if let Some(rows) = rows {
+            ensure!(
+                record_count.is_none_or(|count| count == rows.len() as f64),
+                "KB 보유종목 목록이 일부만 반환되었습니다"
+            );
+            holdings.extend(rows.iter().cloned());
+        }
+        cursor = string(body, "nxt_key").map(str::to_owned);
+        let Some(next) = &cursor else {
+            return Ok(holdings);
+        };
+        ensure!(
+            seen.insert(next.clone()),
+            "KB 보유종목 페이지가 반복되었습니다"
+        );
+    }
+    bail!("KB 보유종목의 마지막 페이지를 확인할 수 없습니다")
+}
+
+async fn kb_holdings(store: &Store, fields: &Fields) -> Result<(usize, Vec<String>)> {
+    let account = fields
+        .get("account_number")
+        .and_then(|v| account_key(v))
+        .context("보유종목을 조회할 KB 계좌번호를 등록하세요")?;
+    let binding = store
+        .kb
+        .connection_binding(&store.db)
+        .await?
+        .context("KB증권 Open API를 먼저 연결하세요")?;
+    ensure!(
+        fields.get("_binding") == Some(&binding),
+        "KB 키에 연결된 계좌번호를 다시 저장하세요"
+    );
+    let domestic = kb_pages(store, "domestic_balance", "Record1", "grid_cnt1", &account).await?;
+    let overseas = kb_pages(store, "overseas_balance", "Record2", "grid_cnt2", &account).await?;
+    let mut holdings = Vec::new();
+    for (rows, foreign) in [(&domestic, false), (&overseas, true)] {
+        for row in rows {
+            let q = number(&row[if foreign { "frgn_hld_q_p6" } else { "gnrl_q" }])
+                .filter(|n| *n >= 0.0)
+                .context("KB 보유 수량이 올바르지 않습니다")?;
+            if q == 0.0 {
+                continue;
+            }
+            let code = symbol(
+                string(row, if foreign { "is_cd" } else { "is_no" })
+                    .context("KB 종목코드가 없습니다")?,
+            );
+            let name = string(row, "is_nm").unwrap_or(&code).to_owned();
+            let (currency, price, cost_basis) = if foreign {
+                let currency = string(row, "crncy_clsf_nm")
+                    .and_then(currency_name)
+                    .context("KB 해외주식의 거래 통화가 없습니다")?;
+                let price = number(&row["now_prc_p4"])
+                    .filter(|p| *p > 0.0)
+                    .context("KB 해외주식의 현재가가 없습니다")?;
+                (
+                    currency,
+                    price,
+                    number(&row["byng_avr_prc_p4"]).filter(|p| *p > 0.0),
+                )
+            } else {
+                ("KRW", kb_domestic_price(store, &code).await?, None)
+            };
+            holdings.push(ParsedHolding {
+                name,
+                symbol: Some(code),
+                currency: currency.into(),
+                quantity: Some(q),
+                price: Some(price),
+                market_value: q * price,
+                cost_basis,
+                purchase_amount: cost_basis.map(|p| q * p),
+                unrealized_gain: cost_basis.map(|p| q * (price - p)),
+                return_rate: None,
+                asset_class: None,
+                sector_name: None,
+                strategy_tags: Vec::new(),
+            });
+        }
+    }
+    apply_account(
+        store,
+        "kb",
+        &account,
+        fields,
+        AccountType::General,
+        holdings,
+    )
+    .await
+    .map_err(|e| account_error(&e))?;
+    Ok((1, Vec::new()))
+}
+
+fn account_error(error: &anyhow::Error) -> anyhow::Error {
+    if let Some(fx) = error.downcast_ref::<xlsx_import::MissingFxRates>() {
+        return anyhow::anyhow!("{fx}");
+    }
+    let message = error.to_string();
+    if message == "계좌번호가 중복 등록되어 있습니다"
+        || message == "KB Open API 키에 연결된 계좌를 먼저 원장에 등록하세요"
+    {
+        return anyhow::anyhow!("{message}");
+    }
+    anyhow::anyhow!("계좌 스냅샷을 원장에 반영할 수 없습니다")
+}
+
+fn broker_command(
+    store: &Store,
+    provider: &str,
+    fields: &Fields,
+    sealed: &[u8],
+) -> Result<Command> {
+    let script = std::env::var_os("STOCK_BROKER_MCP_ENTRY")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute() && p.is_file())
+        .context("서버에 Oh-My-Stock-MCP 실행 파일을 설정하세요")?;
+    std::fs::create_dir_all(&store.broker_dir)?;
+    let directory = store.broker_dir.canonicalize()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o700))?;
+    }
+    let mut command = Command::new("node");
+    // API 키나 로그인 계정이 바뀌면 이전 토큰과 브라우저 세션을 재사용하지 않는다.
+    let directory = if fields.contains_key("app_key") || fields.contains_key("user_id") {
+        use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+        use ring::digest::{SHA256, digest};
+
+        let identity = URL_SAFE_NO_PAD.encode(digest(&SHA256, sealed));
+        let directory = directory.join(format!("{provider}-{identity}"));
+        std::fs::create_dir_all(&directory)?;
+        directory
+    } else {
+        directory
+    };
+    command.arg(script).current_dir(&directory).env_clear();
+    for name in [
+        "PATH",
+        "HOME",
+        "PLAYWRIGHT_BROWSERS_PATH",
+        "NODE_EXTRA_CA_CERTS",
+        "BROWSER_EXECUTABLE_PATH",
+    ] {
+        if let Some(value) = std::env::var_os(name) {
+            command.env(name, value);
+        }
+    }
+    let prefix = provider.to_ascii_uppercase();
+    command
+        .env("STOCK_MCP_DATA_DIR", directory)
+        .env("BROWSER_HEADLESS", "true")
+        .env(
+            format!("{prefix}_AUTH_MODE"),
+            match provider {
+                "korsec" | "kiwoom" => "api",
+                _ if fields.contains_key("user_id") => "credentials",
+                _ => "manual_session",
+            },
+        );
+    for (key, suffix) in [
+        ("app_key", "APP_KEY"),
+        ("app_secret", "SECRET_KEY"),
+        ("user_id", "USER_ID"),
+        ("user_password", "USER_PASSWORD"),
+        ("account_password", "ACCOUNT_PASSWORD"),
+        (
+            "account_number",
+            if provider == "samsungpop" {
+                "ACCOUNT_NUMBER_HINT"
+            } else {
+                "ACCOUNT_NUMBER"
+            },
+        ),
+        ("product_code", "ACCOUNT_PRODUCT_CODE"),
+    ] {
+        if let Some(value) = fields.get(key) {
+            command.env(format!("{prefix}_{suffix}"), value);
+        }
+    }
+    command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    Ok(command)
+}
+
+async fn mcp_holdings(
+    store: &Store,
+    provider: &str,
+    fields: &Fields,
+    sealed: &[u8],
+) -> Result<Value> {
+    let mut child = broker_command(store, provider, fields, sealed)?
+        .spawn()
+        .context("Oh-My-Stock-MCP를 실행할 수 없습니다")?;
+    let mut stdin = child
+        .stdin
+        .take()
+        .context("MCP 요청 스트림을 열 수 없습니다")?;
+    let mut stdout = BufReader::new(
+        child
+            .stdout
+            .take()
+            .context("MCP 응답 스트림을 열 수 없습니다")?,
+    );
+    let result = async {
+        send(&mut stdin, json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{
+            "protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"stock-portfolio","version":env!("CARGO_PKG_VERSION")}
+        }})).await?;
+        receive(&mut stdout, 1).await?;
+        send(
+            &mut stdin,
+            json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
+        )
+        .await?;
+        send(&mut stdin, json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{
+            "name":"get_normalized_holdings","arguments":{"brokerId":provider,"allAccounts":true,"headless":true,"forceRefresh":true}
+        }})).await?;
+        let result = receive(&mut stdout, 2).await?;
+        ensure!(
+            result["isError"] != true,
+            "보유종목 조회에 실패했습니다. 증권사 인증과 조회 권한을 확인하세요"
+        );
+        let data = result
+            .get("structuredContent")
+            .cloned()
+            .context("MCP 보유종목 응답이 없습니다")?;
+        ensure!(
+            data["brokerId"] == provider,
+            "MCP 응답의 증권사가 일치하지 않습니다"
+        );
+        Ok(data)
+    };
+    let result = tokio::time::timeout(Duration::from_secs(180), result).await;
+    drop(stdin);
+    // 표준 입력을 닫으면 MCP 서버가 브라우저를 정리할 수 있다.
+    if tokio::time::timeout(Duration::from_secs(3), child.wait())
+        .await
+        .is_err()
+    {
+        let _ = child.kill().await;
+    }
+    result.context("증권사 보유종목 조회 시간이 초과되었습니다")?
+}
+
+async fn send(stdin: &mut tokio::process::ChildStdin, value: Value) -> Result<()> {
+    stdin
+        .write_all(format!("{value}\n").as_bytes())
+        .await
+        .context("MCP 요청을 보낼 수 없습니다")
+}
+
+async fn receive(stdout: &mut BufReader<tokio::process::ChildStdout>, id: u64) -> Result<Value> {
+    for _ in 0..100 {
+        let mut data = Vec::new();
+        stdout
+            .take(16 * 1024 * 1024)
+            .read_until(b'\n', &mut data)
+            .await
+            .context("MCP 응답을 읽을 수 없습니다")?;
+        ensure!(
+            data.last() == Some(&b'\n'),
+            "MCP 응답이 없거나 제한을 초과했습니다"
+        );
+        if let Ok(message) = serde_json::from_slice::<Value>(&data)
+            && message["id"].as_u64() == Some(id)
+        {
+            return message
+                .get("result")
+                .cloned()
+                .context("MCP 조회 요청에 실패했습니다");
+        }
+    }
+    bail!("MCP 조회 응답을 찾을 수 없습니다")
+}
+
+pub(super) async fn sync(store: &Store, provider: &str) -> Result<(usize, Vec<String>)> {
+    let sealed = sealed_credentials(store, provider)
+        .await?
+        .context("증권사 연동을 먼저 저장하세요")?;
+    let fields = store.kb.unseal(&sealed, provider)?;
+    if provider == "kb" {
+        return kb_holdings(store, &fields).await;
+    }
+    let data = mcp_holdings(store, provider, &fields, &sealed).await?;
+    apply_mcp_holdings(store, provider, &fields, &data).await
+}
+
+async fn apply_mcp_holdings(
+    store: &Store,
+    provider: &str,
+    fields: &Fields,
+    data: &Value,
+) -> Result<(usize, Vec<String>)> {
+    let rows = data["holdings"]
+        .as_array()
+        .context("MCP 보유종목 목록이 없습니다")?;
+    ensure!(
+        data["count"].as_u64() == Some(rows.len() as u64),
+        "MCP 보유종목 목록이 일부만 반환되었습니다"
+    );
+    let mut groups = BTreeMap::<String, Vec<&Value>>::new();
+    let mut unidentified = 0;
+    for row in rows {
+        let Some(mut account) = string(row, "accountNumber").and_then(account_key) else {
+            unidentified += 1;
+            continue;
+        };
+        if row["brokerId"] != provider {
+            unidentified += 1;
+            continue;
+        }
+        if provider == "korsec" {
+            let base = fields
+                .get("account_number")
+                .context("한국투자증권 계좌번호가 없습니다")?;
+            let product = fields
+                .get("product_code")
+                .context("한국투자증권 상품코드가 없습니다")?;
+            let full = format!("{base}{product}");
+            if account != *base && account != full {
+                unidentified += 1;
+                continue;
+            }
+            account = full;
+        }
+        groups.entry(account).or_default().push(row);
+    }
+    // 식별할 수 없는 행이 섞이면 어느 계좌가 일부만 반환됐는지 알 수 없다.
+    ensure!(
+        unidentified == 0,
+        "계좌를 식별할 수 없는 보유종목이 있어 반영을 보류했습니다"
+    );
+    ensure!(
+        !groups.is_empty(),
+        "응답에서 보유종목을 확인할 수 있는 계좌가 없습니다"
+    );
+    let mut count = 0;
+    let mut errors = Vec::new();
+    for (key, rows) in groups {
+        let account_type = typed_account(string(rows[0], "accountType"));
+        let parsed: Result<Vec<_>> = rows
+            .into_iter()
+            .map(|row| mcp_holding(provider, row))
+            .collect();
+        match parsed {
+            Ok(holdings) => {
+                match apply_account(store, provider, &key, fields, account_type, holdings).await {
+                    Ok(()) => count += 1,
+                    Err(e) => errors.push(account_error(&e).to_string()),
+                }
+            }
+            Err(e) => errors.push(e.to_string()),
+        }
+    }
+    Ok((count, errors))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{auth::sql, db, family::Store};
+    use sea_orm::ConnectionTrait;
+
+    #[tokio::test]
+    async fn snapshot_replaces_only_reported_accounts() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("integration.db");
+        let db = db::connect(&path).await.unwrap();
+        let store = Store::new(db, &path);
+        let fields = Fields::new();
+        let row = |account: &str, code: &str| {
+            json!({
+                "brokerId": "samsungpop", "accountNumber": account, "category": "domestic_stock",
+                "productCode": code, "productName": code, "quantityValue": 2, "currentPriceValue": 100,
+            })
+        };
+        let first = json!({"count":3,"holdings":[row("111-111", "005930"), row("111111", "000660"), row("222222", "035720")]});
+        assert_eq!(
+            apply_mcp_holdings(&store, "samsungpop", &fields, &first)
+                .await
+                .unwrap()
+                .0,
+            2
+        );
+        let second = json!({"count":1,"holdings":[row("111-111", "005930")]});
+        assert_eq!(
+            apply_mcp_holdings(&store, "samsungpop", &fields, &second)
+                .await
+                .unwrap()
+                .0,
+            1
+        );
+        let rows = store.db.conn.query_all_raw(sql(&store.db.conn, "SELECT a.account_number,s.symbol,h.market_value
+            FROM portfolio_holdings h JOIN portfolio_accounts a ON a.id=h.account_id AND a.portfolio_id=h.portfolio_id
+            JOIN portfolio_stocks s ON s.id=h.stock_id AND s.portfolio_id=h.portfolio_id
+            WHERE h.portfolio_id=? ORDER BY a.account_number", [store.db.id.into()])).await.unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].try_get_by_index::<String>(0).unwrap(), "111111");
+        assert_eq!(rows[0].try_get_by_index::<String>(1).unwrap(), "005930");
+        assert_eq!(rows[1].try_get_by_index::<String>(0).unwrap(), "222222");
+        assert_eq!(rows[1].try_get_by_index::<String>(1).unwrap(), "035720");
+        assert_eq!(rows[1].try_get_by_index::<f64>(2).unwrap(), 200.0);
+        assert_eq!(model::load_stocks(&store.db).await.unwrap().len(), 3);
+
+        let masked = json!({"count":1,"holdings":[row("111-***", "000660")]});
+        assert!(
+            apply_mcp_holdings(&store, "samsungpop", &fields, &masked)
+                .await
+                .is_err()
+        );
+        let malformed = json!({"count":1,"holdings":[{"brokerId":"samsungpop","accountNumber":"111111","category":"domestic_stock"}]});
+        let (updated, errors) = apply_mcp_holdings(&store, "samsungpop", &fields, &malformed)
+            .await
+            .unwrap();
+        assert_eq!(updated, 0);
+        assert_eq!(errors.len(), 1);
+        assert_eq!(model::load_holdings(&store.db).await.unwrap().len(), 2);
+    }
+}

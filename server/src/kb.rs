@@ -92,6 +92,40 @@ impl Kb {
         Ok(aead::LessSafeKey::new(key))
     }
 
+    pub fn seal(&self, value: &impl Serialize, purpose: &str) -> Result<Vec<u8>> {
+        let nonce = random::<12>()?;
+        let mut payload = serde_json::to_vec(value)?;
+        self.key(true)?
+            .seal_in_place_append_tag(
+                aead::Nonce::assume_unique_for_key(nonce), aead::Aad::from(purpose.as_bytes()), &mut payload,
+            )
+            .map_err(|_| anyhow!("자격증명 보호 실패"))?;
+        Ok([nonce.as_slice(), &payload].concat())
+    }
+
+    pub fn unseal<T: serde::de::DeserializeOwned>(&self, sealed: &[u8], purpose: &str) -> Result<T> {
+        let (nonce, payload) = sealed.split_at_checked(12).context("연결 정보 오류")?;
+        let mut bytes = payload.to_vec();
+        let clear = self.key(false)?
+            .open_in_place(
+                aead::Nonce::try_assume_unique_for_key(nonce).map_err(|_| anyhow!("키 형식 오류"))?,
+                aead::Aad::from(purpose.as_bytes()), &mut bytes,
+            )
+            .map_err(|_| anyhow!("키 복호화 실패. 설정에서 다시 연결하세요"))?;
+        Ok(serde_json::from_slice(clear)?)
+    }
+
+    pub async fn connection_binding(&self, db: &PortfolioDb) -> Result<Option<String>> {
+        use base64::{Engine, engine::general_purpose::STANDARD_NO_PAD};
+        use ring::digest::{SHA256, digest};
+
+        let row = db.conn.query_one_raw(db.statement("SELECT sealed FROM portfolio_kb_connection WHERE portfolio_id=?")).await?;
+        row.map(|row| {
+            let sealed: Vec<u8> = row.try_get_by_index(0)?;
+            Ok(STANDARD_NO_PAD.encode(digest(&SHA256, &sealed)))
+        }).transpose()
+    }
+
     pub async fn status(db: &PortfolioDb) -> Result<Value> {
         let row = db.conn
             .query_one_raw(db.statement("SELECT verified_at FROM portfolio_kb_connection WHERE portfolio_id=?"))
@@ -196,12 +230,7 @@ impl Kb {
         }
         let mut session = self.session.lock().await;
         let mut verified = self.issue(&keys, Vec::new()).await?;
-        let nonce = random::<12>()?;
-        let mut payload = serde_json::to_vec(&keys)?;
-        self.key(true)?
-            .seal_in_place_append_tag(aead::Nonce::assume_unique_for_key(nonce), aead::Aad::empty(), &mut payload)
-            .map_err(|_| anyhow!("자격증명 보호 실패"))?;
-        let sealed = [nonce.as_slice(), &payload].concat();
+        let sealed = self.seal(&keys, "")?;
         let at = crate::ops::now();
         let upsert = if db.conn.get_database_backend() == DbBackend::MySql {
             "INSERT INTO portfolio_kb_connection (portfolio_id,sealed,verified_at) VALUES (?,?,?)
@@ -222,19 +251,9 @@ impl Kb {
         let row = db.conn
             .query_one_raw(db.statement("SELECT sealed FROM portfolio_kb_connection WHERE portfolio_id=?"))
             .await?
-            .context("설정 → KB증권 연결에서 App Key와 App Secret을 등록하세요")?;
+            .context("설정 → 연동에서 App Key와 App Secret을 등록하세요")?;
         let sealed: Vec<u8> = row.try_get_by_index(0)?;
-        let (nonce, payload) = sealed.split_at_checked(12).context("KB 연결 정보 오류")?;
-        let mut bytes = payload.to_vec();
-        let clear = self
-            .key(false)?
-            .open_in_place(
-                aead::Nonce::try_assume_unique_for_key(nonce).map_err(|_| anyhow!("키 형식 오류"))?,
-                aead::Aad::empty(),
-                &mut bytes,
-            )
-            .map_err(|_| anyhow!("KB 키 복호화 실패. 설정에서 다시 연결하세요"))?;
-        let keys: Credentials = serde_json::from_slice(clear)?;
+        let keys: Credentials = self.unseal(&sealed, "")?;
         if let Some(cached) = &*session
             && cached.sealed == sealed
             && cached.until > Instant::now()
@@ -275,9 +294,9 @@ impl Kb {
 #[serde(deny_unknown_fields)]
 pub struct Inquiry {
     pub kind: String,
-    symbol: Option<String>,
-    exchange: Option<String>,
-    next_key: Option<String>,
+    pub symbol: Option<String>,
+    pub exchange: Option<String>,
+    pub next_key: Option<String>,
 }
 
 impl Inquiry {

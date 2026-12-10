@@ -8,3 +8,4 @@
 /server/data/*.members/
 /example
 set_env.sh
+*.brokers/

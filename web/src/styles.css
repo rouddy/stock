@@ -1352,3 +1352,22 @@ tr.row-unclassified td:first-child {
 .account-panel ul { margin: 6px 0 16px; padding-left: 20px; }
 .invite-form { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 8px; margin: 12px 0; }
 .invite-form label { display: grid; gap: 4px; }
+
+.integration-form { display: grid; gap: 1rem; max-width: 42rem; }
+.integration-form p, .integration-report p { margin: 0; }
+.integration-fields { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 14rem), 1fr)); gap: 1rem; }
+.integration-fields label, .integration-schedule-row label { display: grid; gap: .5rem; font-weight: 600; }
+.integration-fields input, .integration-form select {
+  width: 100%; min-width: 0; box-sizing: border-box; padding: .65rem .8rem;
+  font: inherit; color: inherit; background: var(--surface-1); border: 1px solid var(--border); border-radius: .5rem;
+}
+.integration-check, .integration-schedule-row { display: flex; gap: .65rem; }
+.integration-schedule-row { align-items: end; }
+.integration-schedule-row label { flex: 1; min-width: 0; }
+.integration-check { align-items: center; width: fit-content; }
+.integration-report, .integration-kb-holdings { margin-top: 1rem; padding-top: 1rem; border-top: 1px solid var(--border); }
+.integration-report ul { margin-bottom: 0; }
+.integration-connections details + details { border-top: 1px solid var(--border); }
+.integration-connections summary { cursor: pointer; padding: .8rem 0; font-weight: 600; }
+.integration-connections summary span { font-weight: 400; margin-left: .5rem; }
+.integration-connections details form { padding: .4rem 0 1rem; }

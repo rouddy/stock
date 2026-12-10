@@ -21,24 +21,52 @@ pub const UNASSIGNED: &str = ":unassigned";
 pub struct Store {
     pub db: PortfolioDb,
     pub kb: Kb,
+    pub sync: Arc<Mutex<()>>,
+    pub broker_dir: PathBuf,
+    pub quote_session: Mutex<Option<crate::integrations::QuoteSession>>,
 }
 
+impl Store {
+    pub(crate) fn new(db: PortfolioDb, path: &std::path::Path) -> Self {
+        let mut directory = path.as_os_str().to_owned();
+        directory.push(".brokers");
+        Self { db, kb: Kb::new(path), sync: Arc::default(), broker_dir: directory.into(), quote_session: Mutex::default() }
+    }
+}
+
+#[derive(Clone)]
 pub struct Portfolios {
     default: Arc<Store>,
     target: DatabaseTarget,
     mysql_key_dir: PathBuf,
-    cache: Mutex<HashMap<i64, Arc<Store>>>,
+    cache: Arc<Mutex<HashMap<i64, Arc<Store>>>>,
 }
 
 impl Portfolios {
     pub fn new(db: DatabaseConnection, config: &crate::web::AppConfig) -> Self {
         let path = config.database_path.key_anchor(&config.mysql_key_dir);
         Self {
-            default: Arc::new(Store { db: PortfolioDb::default_portfolio(db), kb: Kb::new(&path) }),
+            default: Arc::new(Store::new(PortfolioDb::default_portfolio(db), &path)),
             target: config.database_path.clone(),
             mysql_key_dir: config.mysql_key_dir.clone(),
-            cache: Mutex::default(),
+            cache: Arc::default(),
         }
+    }
+
+    pub async fn schedule_integrations(&self) -> Result<()> {
+        crate::integrations::start(self.default.clone(), true).await?;
+        let db = &self.default.db.conn;
+        let users = db.query_all_raw(sql(db,
+            "SELECT u.*, p.id AS portfolio_id FROM users u JOIN portfolios p ON p.user_id=u.id
+             JOIN integration_schedule s ON s.portfolio_id=p.id WHERE p.id<>0 ORDER BY p.id", []
+        )).await?;
+        for row in users {
+            let user = User::from_row(row)?;
+            if let Err(e) = crate::integrations::start(self.open(&user).await, true).await {
+                eprintln!("[연동] 개인 원장 자동 조회 확인 실패: {e}");
+            }
+        }
+        Ok(())
     }
 
     pub async fn open(&self, user: &User) -> Arc<Store> {
@@ -51,7 +79,7 @@ impl Portfolios {
         }
         let path = self.target.member_key_anchor(&self.mysql_key_dir, &user.portfolio_key);
         let db = PortfolioDb::new(self.default.db.conn.clone(), user.portfolio_id);
-        let store = Arc::new(Store { db, kb: Kb::new(&path) });
+        let store = Arc::new(Store::new(db, &path));
         if cache.len() >= 32 {
             cache.retain(|_, store| Arc::strong_count(store) > 1);
         }
@@ -77,7 +105,7 @@ pub async fn open_cli(config: &crate::web::AppConfig, db: DatabaseConnection, em
     } else {
         (DEFAULT_PORTFOLIO_ID, target.key_anchor(dir))
     };
-    Ok(Store { db: PortfolioDb::new(db, id), kb: Kb::new(&key_path) })
+    Ok(Store::new(PortfolioDb::new(db, id), &key_path))
 }
 
 pub async fn members(db: &DatabaseConnection, parent: i64) -> Result<Vec<User>> {
