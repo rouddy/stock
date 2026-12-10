@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useState } from 'react'
 import { portfolioFetch } from '../api'
 import { Card } from './Cards'
-import { KbConnection } from './KbConnection'
+import { KbConnection, type KbConnectionStatus } from './KbConnection'
 
 const url = '/api/integrations'
 
@@ -28,6 +28,7 @@ type Schedule = {
 type IntegrationStatus = {
   schedule: Schedule
   connections: Partial<Record<Provider, Connection>>
+  kb: KbConnectionStatus
   last_run: null | {
     completed_at: string
     report: { fx_rates: number; prices: number; accounts: number; errors: string[] }
@@ -37,7 +38,8 @@ type IntegrationStatus = {
 
 const fxSources: Provider[] = ['koreaexim', 'hana', 'kb']
 const quoteSources: Provider[] = ['kb', 'korsec', 'kiwoom']
-const brokerSources: Provider[] = ['samsungpop', 'shinhansec', 'miraeasset', 'nhsec', 'korsec', 'kiwoom']
+const brokerSources: Provider[] = ['kb', 'samsungpop', 'shinhansec', 'miraeasset', 'nhsec', 'korsec', 'kiwoom']
+const connectionProviders: Provider[] = ['koreaexim', 'hana', ...brokerSources]
 
 type Field = { id: string; label: string; secret?: boolean }
 const apiKey: Field = { id: 'api_key', label: 'API Key', secret: true }
@@ -96,7 +98,7 @@ function ConnectionForm({ provider, connection, disabled, onStatus, onDirty }: {
   const [saved, setSaved] = useState('')
   const holdings = holdingsDraft ?? connection?.sync_holdings ?? false
   const dirty = holdings !== (connection?.sync_holdings ?? false) || Object.values(entries).some(value => value.trim())
-  const broker = provider === 'kb' || brokerSources.includes(provider)
+  const broker = brokerSources.includes(provider)
 
   useEffect(() => {
     onDirty(provider, dirty)
@@ -127,7 +129,7 @@ function ConnectionForm({ provider, connection, disabled, onStatus, onDirty }: {
 
   return (
     <form className="integration-form" onSubmit={e => { e.preventDefault(); void submit(false) }}>
-      {provider === 'kb' && <p className="muted">Open API 키에 연결된 계좌만 조회합니다. 원장에 등록한 계좌번호를 입력하세요.</p>}
+      {provider === 'kb' && <p className="muted">KB 잔고 응답에는 계좌번호가 없습니다. 보유종목을 반영하려면 키에 연결된 계좌를 원장에 등록하고 같은 계좌번호를 입력하세요. 키를 교체한 뒤에는 계좌번호를 다시 저장하세요.</p>}
       {(['samsungpop', 'shinhansec', 'miraeasset', 'nhsec'] as Provider[]).includes(provider) &&
         <p className="muted">조회용 ID와 비밀번호 또는 서버에 저장한 로그인 세션을 사용합니다.</p>}
       {connection?.configured && <p className="muted">빈 입력란은 저장된 값을 유지합니다.</p>}
@@ -150,7 +152,7 @@ function ConnectionForm({ provider, connection, disabled, onStatus, onDirty }: {
       )}
       <div className="kb-actions">
         <button className="button primary" type="submit" disabled={disabled || busy || !dirty}>
-          {busy ? '처리 중…' : '저장'}
+          {busy ? '처리 중…' : provider === 'kb' ? '보유종목 설정 저장' : '저장'}
         </button>
         {connection?.configured && provider !== 'kb' && <button type="button" className="button" disabled={disabled || busy}
           onClick={() => { if (window.confirm(labels[provider] + ' 연결을 해제할까요?')) void submit(true) }}>연결 해제</button>}
@@ -175,6 +177,7 @@ export function Integrations({ onSaved, onDirtyChange }: {
     setDirtyConnections(current => ({ ...current, [id]: dirty }))
   }, [])
   const setKbDirty = useCallback((dirty: boolean) => setDirty('kb-keys', dirty), [setDirty])
+  const setKbStatus = (kb: KbConnectionStatus) => setStatus(current => current && { ...current, kb })
   const running = status?.running ?? false
   const schedule = draft ?? status?.schedule
   const dirty = !!draft && JSON.stringify(draft) !== JSON.stringify(status?.schedule)
@@ -286,23 +289,23 @@ export function Integrations({ onSaved, onDirtyChange }: {
           {report.errors.length > 0 && <ul>{report.errors.map((entry, i) => <li key={i}>{entry.replace(/\((\w+)\)/, (match, id: Provider) => labels[id] ? '(' + labels[id] + ')' : match)}</li>)}</ul>}
         </div>}
       </Card>
-      {status && <>
-        <KbConnection onDirtyChange={setKbDirty} disabled={disabled} onConnectionChanged={() => {
-          void request<IntegrationStatus>().then(setStatus).catch(e => setError(message(e)))
-        }}>
-          <ConnectionForm provider="kb" connection={status.connections.kb} disabled={disabled} onStatus={setStatus} onDirty={setDirty} />
-        </KbConnection>
+      {status && (
         <Card title="API 연결">
           <div className="integration-connections">
-            {(['koreaexim', 'hana', ...brokerSources] as Provider[]).map(provider => (
-              <details key={provider}>
-                <summary>{labels[provider]} <span className="muted">{status.connections[provider]?.configured ? '설정됨' : '미설정'}</span></summary>
-                <ConnectionForm provider={provider} connection={status.connections[provider]} disabled={disabled} onStatus={setStatus} onDirty={setDirty} />
-              </details>
-            ))}
+            {connectionProviders.map(provider => {
+              const connection = status.connections[provider]
+              const configured = provider === 'kb' ? status.kb.configured : connection?.configured
+              return (
+                <details key={provider}>
+                  <summary>{labels[provider]} <span className="muted">{configured ? '설정됨' : '미설정'}</span></summary>
+                  {provider === 'kb' && <KbConnection connection={status.kb} disabled={disabled} onStatus={setKbStatus} onDirtyChange={setKbDirty} />}
+                  <ConnectionForm provider={provider} connection={connection} disabled={disabled} onStatus={setStatus} onDirty={setDirty} />
+                </details>
+              )
+            })}
           </div>
         </Card>
-      </>}
+      )}
     </div>
   )
 }
