@@ -24,7 +24,7 @@ use crate::graphql::{self, AppSchema};
 use crate::{
     auth,
     family::{Editable, Portfolios, Scope},
-    integrations, mcp, mcp_oauth, ops, summary,
+    integrations, mcp, mcp_auth_log, mcp_oauth, ops, summary,
 };
 
 #[derive(Clone, Deserialize)]
@@ -447,27 +447,46 @@ impl<'r> FromRequest<'r> for McpAccess {
     type Error = String;
 
     async fn from_request(req: &'r Request<'_>) -> request::Outcome<Self, Self::Error> {
+        let log = mcp_auth_log::AuthLog::for_request(req);
         let Some(cfg) = req.rocket().state::<AppConfig>() else {
+            log.reason("config_missing");
             return Outcome::Error((Status::InternalServerError, "config missing".into()));
         };
         if let Some(origin) = req.headers().get_one("Origin")
             && !origin_allowed(origin, &cfg.mcp_allowed_origins)
         {
+            log.reason("origin_denied");
             return Outcome::Error((Status::Forbidden, "origin not allowed".into()));
         }
         let Some(token) = bearer(req) else {
+            log.reason(if req.headers().contains("Authorization") {
+                "malformed_authorization"
+            } else {
+                "missing_authorization"
+            });
             return Outcome::Error((Status::Unauthorized, "HTTP MCP 토큰이 필요합니다".into()));
         };
         let db = req.rocket().state::<DatabaseConnection>().unwrap();
         let user = if token.strip_prefix("stock_at_").is_some_and(|value| value.len() == 43) {
-            mcp_oauth::user(cfg, db, token).await
+            mcp_oauth::user(cfg, db, token, log).await
         } else {
-            auth::mcp_user(db, token).await
+            let user = auth::mcp_user(db, token).await;
+            if matches!(user, Ok(None)) {
+                log.reason(if token.starts_with("stock_rt_") {
+                    "refresh_token_as_bearer"
+                } else {
+                    "unrecognized_bearer"
+                });
+            }
+            user
         };
         match user {
             Ok(Some(user)) => Outcome::Success(Self(user)),
             Ok(None) => Outcome::Error((Status::Unauthorized, "토큰을 확인하세요".into())),
-            Err(error) => Outcome::Error(auth::internal(error)),
+            Err(error) => {
+                log.reason("internal_error");
+                Outcome::Error(auth::internal(error))
+            }
         }
     }
 }
@@ -646,9 +665,10 @@ pub fn build(figment: Figment, config: AppConfig, db: DatabaseConnection) -> Roc
             tokio::spawn(async move { integrations::schedule_loop(&stores, shutdown).await });
         })))
         .attach(rocket::fairing::AdHoc::on_response(
-            "개인 데이터 캐시 제한",
+            "응답 보안 헤더와 MCP 인증 로그",
             |req, res| {
                 Box::pin(async move {
+                    mcp_auth_log::write(req, res.status());
                     let path = req.uri().path().as_str();
                     let mcp = path.trim_end_matches('/') == "/mcp";
                     if path.starts_with("/api/") || path.starts_with("/oauth/") || mcp {

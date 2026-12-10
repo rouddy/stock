@@ -128,6 +128,19 @@ curl -s -H "Authorization: Bearer <token>" -X POST http://127.0.0.1:8000/mcp \
 - **직접 발급 토큰**은 Google 로그인 후 **설정 → MCP 토큰**에서 발급하고 `Authorization: Bearer <token>`으로 전달합니다. 토큰은 발급 시 한 번 표시되고, 서버에는 해시만 저장합니다. 계정마다 활성 수동 토큰은 하나이며 재발급이나 폐기 후 기존 토큰으로 요청하면 `401`을 반환합니다.
 - HTTP MCP는 토큰 소유자의 원장과 KB 연결을 사용합니다. 가족 통합 화면에서 다른 구성원의 원장을 볼 수 있는 계정도 HTTP MCP에서는 자기 원장만 사용합니다. 기존 공용 토큰을 쓰던 클라이언트는 계정별 토큰으로 교체합니다. 외부망에서 연결할 때는 HTTPS를 사용하세요.
 
+#### 재로그인이 필요할 때 확인할 로그
+
+서버는 OAuth 등록·승인·토큰 발급·갱신·폐기와 `/mcp` 인증 거절을 표준 오류에 `[mcp-auth]` JSON 한 줄로 기록합니다. Kubernetes에서 지난 하루의 기록을 보려면 다음 명령을 실행합니다.
+
+```sh
+kubectl -n stock logs deployment/stock -c server --since=24h | rg -F '[mcp-auth]'
+```
+
+`client_ref`는 같은 OAuth 클라이언트 등록을, `grant_ref`는 최초 승인과 그 뒤의 갱신을 연결하는 해시 식별값입니다. `callback_kind`는 콜백 호스트의 분류입니다. 갱신 시에는 토큰에 연결된 클라이언트의 등록 정보를 사용하며 여러 종류의 콜백을 등록했으면 `mixed`로 표시합니다. `user_agent_kind`는 요청의 User-Agent에서 추정한 분류입니다. 로그에는 토큰, 인가 코드, 쿠키, 이메일, 원본 콜백 URL을 넣지 않습니다.
+
+- `/mcp`의 `missing_authorization`은 첫 인증 탐색에서도 발생합니다. `access_token_expired`가 보이면 같은 `grant_ref`의 `/oauth/token` 기록을 확인합니다. `rotated`는 갱신 성공이며, `access_expires_at`과 `refresh_expires_at`은 Unix 초 단위의 만료 시각입니다.
+- `issued_without_refresh`는 갱신 토큰 없이 발급된 연결입니다. 갱신 실패의 `reason`은 토큰 만료(`refresh_token_expired`), 클라이언트 불일치(`refresh_client_mismatch`), 이전 토큰 재사용에 따른 연결 폐기(`refresh_reused_grant_revoked`) 등을 구분합니다. 이미 삭제된 토큰은 `refresh_token_unknown`으로 기록될 수 있습니다.
+
 ### 3.3 stdio
 
 - 표준 입력에서 **한 줄에 JSON-RPC 메시지 하나**를 읽고, 응답도 한 줄에 하나씩 표준 출력에 씁니다. 빈 줄은 무시합니다.
