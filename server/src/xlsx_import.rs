@@ -1315,8 +1315,18 @@ async fn register_missing_fx_rates<C: ConnectionTrait>(
 pub async fn apply_import(
     db: &PortfolioDb<DatabaseTransaction>,
     format: BrokerFormat,
+    accounts_data: Vec<ParsedAccountData>,
+    opts: &ImportOptions<'_>,
+) -> Result<ImportResult> {
+    apply_snapshot(db, format, accounts_data, opts, |_, _| true).await
+}
+
+pub async fn apply_snapshot(
+    db: &PortfolioDb<DatabaseTransaction>,
+    format: BrokerFormat,
     mut accounts_data: Vec<ParsedAccountData>,
     opts: &ImportOptions<'_>,
+    replace: impl Fn(&holding::Model, Option<&Stock>) -> bool,
 ) -> Result<ImportResult> {
     let mut warnings = Vec::new();
     let mut summaries = Vec::new();
@@ -1520,13 +1530,11 @@ pub async fn apply_import(
         // 3. 덮어쓰기: xlsx에 없는 기존 보유 행 삭제 (stocks 마스터 행은 유지되어 모니터링 상태로 남음)
         let mut deleted = 0;
         for old in &existing_holdings {
-            if !matched_ids.contains(&old.id) {
+            let stock = known_stocks.iter().find(|s| s.id == old.stock_id);
+            if !matched_ids.contains(&old.id) && replace(old, stock) {
                 holding::Entity::delete_by_id((db.id, old.id)).exec(&db.conn).await?;
                 deleted += 1;
-                let stock_name = known_stocks
-                    .iter()
-                    .find(|s| s.id == old.stock_id)
-                    .map(|s| s.name.as_str())
+                let stock_name = stock.map(|s| s.name.as_str())
                     .unwrap_or("종목");
                 warnings.push(format!(
                     "{} (계좌 {}): 파일에 없는 기존 보유 내역 '{}'이(가) 삭제되었습니다 (종목 모니터링 목록에는 유지)",
@@ -1693,10 +1701,10 @@ mod tests {
         crate::ops::upsert_accounts(
             &db,
             vec![AccountInput {
-                id: None,
                 company: Some("KB증권".into()),
                 account_number: Some("111-222".into()),
                 account_type: Some("general".into()),
+                ..Default::default()
             }],
         )
         .await

@@ -8,7 +8,8 @@ import {
   type StockView,
 } from '../api'
 import { fmtKrw, fmtPct, fmtPp } from '../format'
-import { KbConnection } from './KbConnection'
+import { HoldingsImport } from './HoldingsImport'
+import { Integrations } from './Integrations'
 import { McpToken } from './McpToken'
 import { Card } from './Cards'
 import { SegmentedBar } from './Charts'
@@ -19,11 +20,12 @@ const EQUITY = 'equity'
 const CODE_RE = /^[a-z0-9_]+$/
 const UNCLASSIFIED_FILTER = '__unclassified__'
 
-type SettingsTabId = 'allocation' | 'kb' | 'mcp'
+type SettingsTabId = 'allocation' | 'import' | 'integrations' | 'mcp'
 
 const SETTINGS_TABS: { id: SettingsTabId; label: string }[] = [
   { id: 'allocation', label: '자산배분' },
-  { id: 'kb', label: 'KB증권 연결' },
+  { id: 'import', label: '엑셀 가져오기' },
+  { id: 'integrations', label: '연동' },
   { id: 'mcp', label: 'MCP 토큰' },
 ]
 
@@ -1781,24 +1783,26 @@ export function SettingsPage({
   data,
   onSaved,
   onDirtyChange,
+  initialTab = 'allocation',
 }: {
   data: Dashboard
   onSaved: () => Promise<void>
   onDirtyChange: (dirty: boolean) => void
+  initialTab?: 'allocation' | 'import'
 }) {
-  const [activeTab, setActiveTab] = useState<SettingsTabId>('allocation')
+  const [activeTab, setActiveTab] = useState<SettingsTabId>(initialTab)
   const [dirtyAc, setDirtyAc] = useState(false)
   const [dirtySec, setDirtySec] = useState(false)
-  const [visitedKb, setVisitedKb] = useState(false)
-  const [dirtyKb, setDirtyKb] = useState(false)
+  const [visitedIntegrations, setVisitedIntegrations] = useState(false)
+  const [dirtyIntegrations, setDirtyIntegrations] = useState(false)
   const [dirtyStocks, setDirtyStocks] = useState(false)
   const [filterAssetClass, setFilterAssetClass] = useState('')
   const [filterSector, setFilterSector] = useState('')
   const stocksSectionRef = useRef<HTMLDivElement>(null)
 
   useEffect(() => {
-    onDirtyChange(dirtyAc || dirtySec || dirtyStocks || dirtyKb)
-  }, [dirtyAc, dirtySec, dirtyStocks, dirtyKb, onDirtyChange])
+    onDirtyChange(dirtyAc || dirtySec || dirtyStocks || dirtyIntegrations)
+  }, [dirtyAc, dirtySec, dirtyStocks, dirtyIntegrations, onDirtyChange])
 
   useEffect(() => {
     if (filterAssetClass && !data.strategy.assetClasses.some((a) => a.code === filterAssetClass)) {
@@ -1830,7 +1834,7 @@ export function SettingsPage({
 
   return (
     <div className="settings-page">
-      <div className="settings-tabs" role="tablist" aria-label="설정 탭">
+      <div className="tabs" role="tablist" aria-label="설정 탭">
         {SETTINGS_TABS.map((tab) => (
           <button
             key={tab.id}
@@ -1840,7 +1844,7 @@ export function SettingsPage({
             aria-selected={activeTab === tab.id}
             aria-controls={`panel-${tab.id}`}
             className={`tab-btn ${activeTab === tab.id ? 'active' : ''}`}
-            onClick={() => { setActiveTab(tab.id); if (tab.id === 'kb') setVisitedKb(true) }}
+            onClick={() => { setActiveTab(tab.id); if (tab.id === 'integrations') setVisitedIntegrations(true) }}
           >
             {tab.label}
           </button>
@@ -1874,8 +1878,11 @@ export function SettingsPage({
           />
         </div>
       </div>
-      {visitedKb && <div hidden={activeTab !== 'kb'} role="tabpanel" id="panel-kb" aria-labelledby="tab-kb">
-        <KbConnection onDirtyChange={setDirtyKb} />
+      <div hidden={activeTab !== 'import'} role="tabpanel" id="panel-import" aria-labelledby="tab-import">
+        <HoldingsImport onSaved={onSaved} />
+      </div>
+      {visitedIntegrations && <div hidden={activeTab !== 'integrations'} role="tabpanel" id="panel-integrations" aria-labelledby="tab-integrations">
+        <Integrations onDirtyChange={setDirtyIntegrations} onSaved={onSaved} />
       </div>}
       {activeTab === 'mcp' && <div role="tabpanel" id="panel-mcp" aria-labelledby="tab-mcp">
         <McpToken />

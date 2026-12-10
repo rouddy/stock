@@ -10,6 +10,7 @@
 
 mod allocation_plan;
 mod auth;
+mod integrations;
 mod db;
 mod db_merge;
 mod entity;

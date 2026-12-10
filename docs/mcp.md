@@ -24,7 +24,7 @@
 | 전송 방식 | 주소 / 실행 | 언제 쓰나 |
 |---|---|---|
 | Streamable HTTP | `POST http://127.0.0.1:8000/mcp` | 웹 서버(`stock-portfolio serve`)를 띄워 둔 상태에서 연결할 때 |
-| stdio | `stock-portfolio mcp --db <절대경로>` | 서버 없이 클라이언트가 프로세스를 직접 실행할 때 (Claude Desktop 등) |
+| stdio | `stock-portfolio mkucp --db <절대경로>` | 서버 없이 클라이언트가 프로세스를 직접 실행할 때 (Claude Desktop 등) |
 
 지원 프로토콜 버전은 `2025-11-25`, `2025-06-18`, `2025-03-26`, `2024-11-05`입니다.
 클라이언트가 `initialize`에서 이 중 하나를 요청하면 그 버전으로 응답하고, 그 밖의 버전을 요청하면 `2025-11-25`로 응답합니다.
@@ -226,7 +226,7 @@ curl -s -H "Authorization: Bearer <token>" -X POST http://127.0.0.1:8000/mcp \
 
 ### query_kb
 
-설정 → **KB증권 연결**에서 개인 Open API의 App Key와 App Secret을 입력하고 **연결 확인 및 저장**을 누릅니다. 서버는 토큰 발급에 성공한 키 쌍만 저장합니다. 교체에 실패하면 기존 연결로 계속 조회할 수 있습니다. 저장 후 **연결 테스트**는 환율 조회를 실행합니다. **연결 해제**는 이 포트폴리오에서 자격증명을 제거합니다. 증권사 측 키 폐기는 KB 포털에서 진행합니다. [KB 개발 가이드](https://openapi.kbsec.com/guide_b2c)
+설정 → **연동 → KB증권 Open API**에서 개인 Open API의 App Key와 App Secret을 입력하고 **연결 확인 및 저장**을 누릅니다. 서버는 토큰 발급에 성공한 키 쌍만 저장합니다. 교체에 실패하면 기존 연결로 계속 조회할 수 있습니다. 저장 후 **연결 테스트**는 환율 조회를 실행합니다. **연결 해제**는 이 포트폴리오에서 자격증명을 제거합니다. 증권사 측 키 폐기는 KB 포털에서 진행합니다. [KB 개발 가이드](https://openapi.kbsec.com/guide_b2c)
 
 HTTP MCP에서는 토큰을 발급한 계정의 KB 연결을 사용합니다. 원격 브라우저는 HTTPS 및 허용 Origin을 설정하세요. 서버에서 국내 IP로 KB 운영 서버에 접속할 수 있어야 합니다. stdio는 웹과 같은 DB 경로와 같은 보호 키 파일을 사용합니다. [KB 접속 정책](https://openapi.kbsec.com/intro)
 

@@ -49,6 +49,7 @@ async fn mysql_family_and_tokens() {
     assert!(matches!(target, crate::db::DatabaseTarget::Mysql(_)));
     let dir = tempfile::tempdir().unwrap();
     let (client, owner) = super::tests::client_for(target.clone(), dir.path(), false).await;
+    super::tests::check_integration_settings(&client, &owner).await;
     check_family(client, owner).await;
     // Reconnect to verify migration replay and persistent member routing.
     let (client, owner) = super::tests::client_for(target, dir.path(), false).await;

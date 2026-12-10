@@ -106,7 +106,7 @@ stock-portfolio [명령] [옵션]
 | `port` | `8000` | 포트 |
 | `log_level` | debug `normal`, release `critical` | Rocket 로그 수준: `off` · `critical` · `normal` · `debug` |
 | `database_path` | `data/portfolio.db` | SQLite 파일 경로 또는 `mysql://USER:PASSWORD@HOST:3306/stock` |
-| `mysql_key_dir` | `data` | MySQL 사용 시 KB 연결 암호화 키를 보관하는 로컬 디렉터리 |
+| `mysql_key_dir` | `data` | MySQL 사용 시 연동 암호화 키와 증권사 세션을 보관하는 로컬 디렉터리 |
 | `static_dir` | `../web/dist` | 대시보드 빌드 결과물. `index.html`이 없으면 안내 페이지를 대신 보여 줌 |
 | `xlsx_path_import_token` | 없음 | 서버 로컬 파일 임포트에만 쓰는 운영자 토큰 (`ROCKET_XLSX_PATH_IMPORT_TOKEN`) |
 | `mcp_allowed_origins` | `[]` | localhost 외에 `/mcp` 호출을 허용할 브라우저 Origin (`ROCKET_MCP_ALLOWED_ORIGINS='["https://..."]'`) |
@@ -121,6 +121,58 @@ stock-portfolio [명령] [옵션]
 인증·Origin 검사의 자세한 동작은 [docs/mcp.md 3.2](../docs/mcp.md#32-인증과-origin-검사)를 보세요.
 
 MySQL은 8.0.16 이상을 지원합니다. DB 준비, 이관에 필요한 권한, 백업 범위는 [Kubernetes DB 설정](../k8s/README.md#db-선택-및-기존-배포-업데이트)을 참조하세요. MySQL 스키마는 `migrations/mysql/`에서 관리합니다. 통합 테스트는 빈 테스트 전용 DB의 URL을 `STOCK_TEST_MYSQL_URL`에 지정하고 `cargo test mysql_family_and_tokens -- --ignored`로 실행합니다.
+
+### 외부 API 연동
+
+연동 설정과 API 키는 원장별로 저장합니다. 환율 공급자는 한국수출입은행·하나은행·KB증권, 현재가 공급자는 KB증권·한국투자증권·키움증권(국내)을 선택할 수 있습니다. 처음에는 두 항목 모두 **조회 안 함**입니다. 보유종목 조회는 공급자 선택과 별도로 증권사마다 켤 수 있습니다.
+
+| 조회 주기 | 한국 시간 기준 |
+|---|---|
+| 12시간 | 매일 00:00, 12:00 |
+| 1일(기본값) | 매일 00:00 |
+| 7일 | 월요일 00:00 |
+
+서버에서 실행하며, 시작 시점에 이번 주기의 예약 조회가 밀려 있으면 한 번 실행합니다. **Sync**는 현재 예약과 별도로 조회를 시작합니다. 연동 탭에서 마지막 실행 결과와 공급자별 오류를 확인할 수 있습니다.
+
+- **한국수출입은행**은 화면에 등록한 인증키로 매매기준율을 조회합니다. 당일 고시 전이나 휴일에는 이전 고시일을 조회합니다. `JPY(100)`처럼 묶음 단위로 표시되는 환율은 1단위당 원화로 변환합니다. [한국수출입은행 환율 정보](https://www.data.go.kr/data/3068846/openapi.do)
+- **하나은행**은 승인받은 호출 명세를 서버에 지정하고 화면에 발급받은 API Key를 저장합니다. 아래 서버 설정 예를 참조하세요. [하나은행 환율정보조회](https://apiportal.hanabank.com/dev/api/api/a204c224-3240-45ed-8ae2-9c844ec15a12)
+- **KB증권**은 기존 Open API 키를 사용합니다. 보유종목을 조회하려면 키에 연결된 계좌를 원장에 등록하고 같은 계좌번호를 연동 설정에 저장하세요. API가 국내·해외 보유종목 응답에 계좌번호를 제공하지 않는 경우 이 연결을 사용합니다. 키를 교체한 뒤에는 계좌번호를 다시 저장하세요. [KB Open API 문서](https://openapi.kbsec.com/apidoc_b2c)
+- **삼성·신한·미래에셋·NH·한국투자·키움증권** 보유종목은 Oh-My-Stock-MCP의 `get_normalized_holdings`를 사용합니다. 한국투자는 App Key·Secret과 계좌번호 앞 8자리·상품코드 2자리, 키움은 App Key·Secret을 등록합니다. 삼성·신한·미래에셋·NH는 조회용 로그인 또는 서버에 저장한 브라우저 세션을 사용합니다. [Oh-My-Stock-MCP](https://github.com/rootnix/oh-my-stock-mcp)
+
+보유종목은 응답에서 계좌를 식별할 수 있을 때 계좌별 트랜잭션으로 반영합니다. API가 반환하지 않은 계좌의 수량과 보유 목록은 유지합니다. 잔고 응답에 계좌 식별자가 없거나 마스킹되어 있으면 기존 보유 내역을 유지합니다. KB는 API가 확인한 빈 잔고도 적용합니다. KB·한국투자·키움의 주식 잔고 조회는 API가 제공하는 시장 범위에만 적용합니다. 해외 보유종목을 가져오려면 원장에 거래 통화의 환율이 있어야 합니다. 현재가 조회는 종목의 티커를 사용하며, 해외 티커는 `7974.T`, `0700.HK`, `NVDA`, `VTI.AMX` 등의 형식을 지원합니다. 현재가는 거래 통화가 일치하고 수량이 있는 보유분을 재평가합니다.
+
+#### Oh-My-Stock-MCP 실행 준비
+
+Node.js와 upstream의 잠금 파일을 사용해 같은 서버에서 빌드합니다. 브라우저 로그인 증권사를 사용한다면 Playwright Chromium과 OS 의존성도 설치합니다. 컨테이너 배포에서는 실행 파일과 런타임을 서버 컨테이너에 제공해야 합니다.
+
+```bash
+git clone https://github.com/rootnix/oh-my-stock-mcp.git
+cd oh-my-stock-mcp
+git checkout 192756885b2eb8a81a1029744130dc977179ac59
+npm ci
+npm run build
+npx playwright install chromium
+export STOCK_BROKER_MCP_ENTRY="$PWD/dist/index.js"
+```
+
+`STOCK_BROKER_MCP_ENTRY`를 stock 서버 프로세스 환경에 지정합니다. 기존 브라우저 세션을 쓰려면 upstream의 증권사별 `auth:*` 명령을 실행할 때 `STOCK_MCP_DATA_DIR`를 대상 원장의 `<DB 경로>.brokers`로 설정합니다. SQLite 개인 원장의 세션 디렉터리는 `<기본 DB>.members/<portfolio_key>.db.brokers`입니다. MySQL은 키 보관 디렉터리 아래의 DB 이름을 같은 방식으로 사용합니다. 세션 디렉터리에는 인증 토큰과 잔고 조회 자료가 저장될 수 있으므로 접근을 제한합니다. [Upstream 실행·세션 안내](https://github.com/rootnix/oh-my-stock-mcp#readme)
+
+#### 하나은행 승인 명세 지정
+
+`STOCK_HANA_FX_SPEC`에 서버에서만 읽을 수 있는 JSON 파일 경로를 지정합니다. 아래 값은 매핑 형식 예시입니다. 실제 HTTPS 주소, 인증 헤더 및 응답 필드는 승인받은 명세의 값으로 바꿉니다. 선택적으로 `"post": true`, 고정 요청 `headers`, JSON `body`, 응답 성공 코드 검사 `success`를 지정할 수 있습니다. `rows`, `currency`, `rate`는 각각 JSON Pointer이며 `units`는 고시 환율이 나타내는 통화 단위 수입니다.
+
+```json
+{
+  "url": "https://example.invalid/approved-fx-endpoint",
+  "key_header": "x-api-key",
+  "rows": "/data/rates",
+  "currency": "/currencyCode",
+  "rate": "/baseRate",
+  "units": { "JPY": 100 },
+  "success": { "pointer": "/resultCode", "equals": "0000" }
+}
+```
+
 
 ### 4.3 경로 해석 주의
 
@@ -195,7 +247,7 @@ flowchart LR
 | `GET` | `/api/graphql?query=...` | `graphql_get` | GraphQL (쿼리 파라미터) |
 | `GET` | `/api/graphiql` | `graphiql` | GraphQL IDE |
 | `GET` | `/api/health` | `health` | `ok` — 생존 확인용 |
-| `POST` | `/api/accounts` | `api_upsert_accounts` | 증권 계좌 추가/수정 (사실 데이터 REST 전용, `{"accounts":[...]}`) |
+| `POST` | `/api/accounts` | `api_upsert_accounts` | 증권 계좌 추가/수정 (`{"accounts":[...]}`). 항목에 `create_only: true`를 지정하면 이미 등록된 계좌에 대해 오류를 반환합니다. |
 | `DELETE` | `/api/accounts`, `/api/accounts/<id>` | `api_delete_accounts`, `api_delete_account_one` | 증권 계좌 삭제 (보유 잔고가 없는 계좌만 가능) |
 | `POST` | `/api/market-data` | `api_update_market_data` | 환율·시세·평가 기준일 갱신 (사실 데이터 REST 전용) |
 | `POST` | `/api/holdings` | `api_upsert_holdings` | 계좌별 보유 잔고 추가/수정 (사실 데이터 REST 전용, `{"holdings":[...]}`) |
@@ -378,6 +430,10 @@ erDiagram
 #### kb_connection — KB증권 연결
 
 `id=1` 단일 행의 `sealed` 열에 App Key와 App Secret을 AES-256-GCM으로 봉인해 저장합니다. `verified_at`은 마지막 연결 확인 시각(UTC)입니다. 상태 조회 응답에는 `configured`와 `verified_at`만 포함됩니다. 최초 저장 때 생성되는 `<DB 파일>.kb-key`를 DB와 함께 복구할 수 있도록 접근 권한을 제한해 따로 백업하세요. 파일을 잃어버리면 설정에서 새 키 쌍을 등록할 수 있습니다. 액세스 토큰은 프로세스 메모리에만 캐시하며, HTTP와 stdio는 요청 시 DB의 현재 연결을 확인합니다.
+
+#### integration_schedule, integration_connections, stock_quotes
+
+`integration_schedule`은 원장별 주기, 환율·현재가 공급자, 최근 예약 회차와 실행 결과를 보관합니다. `integration_connections`는 공급자별 보유종목 조회 여부와 AES-256-GCM으로 봉인한 연결 정보입니다. 복호화 키는 기존 `.kb-key` 파일을 사용합니다. `stock_quotes`에는 관심종목을 포함한 최신 시세를 종목·통화별로 저장합니다.
 
 #### fx_rates — 환율
 
@@ -571,6 +627,7 @@ MySQL은 `schema_migrations`, SQLite는 `PRAGMA user_version`에 스키마 버�
 | 5 | [005_kb_connection.sql](migrations/005_kb_connection.sql) | KB 연결 정보와 확인 시각 |
 | 6–8 | [migrations/](migrations/) | 로그인, 가족 관계, MCP 토큰과 OAuth |
 | 9 | [009_portfolios.sql](migrations/009_portfolios.sql) | 단일 SQLite DB와 원장별 키·외래 키 |
+| 10 | [010_integrations.sql](migrations/010_integrations.sql) | 원장별 연동과 최신 시세 (MySQL 버전 4) |
 
 **규칙**
 

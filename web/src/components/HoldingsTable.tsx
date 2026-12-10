@@ -1,5 +1,5 @@
-import { useMemo, useRef, useState } from 'react'
-import { portfolioFetch, type HoldingView } from '../api'
+import { useMemo, useState } from 'react'
+import type { AccountView, HoldingView } from '../api'
 import { fmtKrw, fmtKrwSigned, fmtMoney, fmtNum, fmtPct, fmtPctSigned, fmtPp } from '../format'
 import { Card } from './Cards'
 
@@ -42,103 +42,35 @@ const TEXT_KEYS: SortKey[] = ['name', 'owner', 'account', 'sector', 'assetClassN
 export function HoldingsTable({
   holdings,
   total,
-  onImportSuccess,
+  accounts,
+  initialAccount = ALL,
 }: {
   holdings: HoldingView[]
   total: number
-  onImportSuccess?: () => void
+  accounts: AccountView[]
+  initialAccount?: string
 }) {
   const [assetClass, setAssetClass] = useState(ALL)
   const [sector, setSector] = useState(ALL)
   const [owner, setOwner] = useState(ALL)
-  const [account, setAccount] = useState(ALL)
+  const [account, setAccount] = useState(initialAccount)
   const [query, setQuery] = useState('')
   const [sort, setSort] = useState<{ key: SortKey; desc: boolean }>({ key: 'valueKrw', desc: true })
-  const [importStatus, setImportStatus] = useState<string | null>(null)
-  const [importing, setImporting] = useState(false)
-  const [pendingImport, setPendingImport] = useState<{ file: File; currencies: string[] } | null>(null)
-  const fileInputRef = useRef<HTMLInputElement>(null)
-
-  const importFile = async (file: File, fxRates?: Record<string, number>) => {
-    setImporting(true)
-    setImportStatus(null)
-    try {
-      const formData = new FormData()
-      formData.append('file', file)
-      if (fxRates) formData.append('fx_rates', JSON.stringify(fxRates))
-      const res = await portfolioFetch('/api/import-xlsx', { method: 'POST', body: formData })
-      if (res.status === 422 && res.headers.get('Content-Type')?.includes('application/json')) {
-        const error = (await res.json()) as { missing_fx_rates: string[]; message: string }
-        setPendingImport({ file, currencies: error.missing_fx_rates })
-        setImportStatus(error.message)
-        return
-      }
-      if (!res.ok) {
-        const text = await res.text()
-        throw new Error(text || `서버 오류 (${res.status})`)
-      }
-      interface ImportAccSummary {
-        company: string
-        account_number: string
-        total: number
-        inserted: number
-        updated: number
-        deleted: number
-      }
-      const data = (await res.json()) as {
-        broker_format: string
-        accounts: ImportAccSummary[]
-        warnings: string[]
-      }
-      const accSummaries = data.accounts
-        .map(
-          (a) =>
-            `${a.company} ${a.account_number}: ${a.total}개 종목 (신규 ${a.inserted}, 갱신 ${a.updated}, 삭제 ${a.deleted})`,
-        )
-        .join(' · ')
-      setPendingImport(null)
-      setImportStatus(`[${data.broker_format}] 가져오기 완료: ${accSummaries}`)
-      onImportSuccess?.()
-    } catch (err) {
-      setImportStatus(`오류: ${err instanceof Error ? err.message : String(err)}`)
-    } finally {
-      setImporting(false)
-    }
-  }
-
-  const handleFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.currentTarget.files?.[0]
-    if (!file) return
-    e.currentTarget.value = ''
-    setPendingImport(null)
-    void importFile(file)
-  }
-
-  const retryImport = (e: React.FormEvent<HTMLFormElement>) => {
-    e.preventDefault()
-    if (!pendingImport || importing) return
-    const values = new FormData(e.currentTarget)
-    const fxRates = Object.fromEntries(pendingImport.currencies.map((code) => [code, Number(values.get(code))]))
-    if (Object.values(fxRates).some((rate) => !Number.isFinite(rate) || rate <= 0)) {
-      setImportStatus('오류: 환율은 0보다 커야 합니다.')
-      return
-    }
-    void importFile(pendingImport.file, fxRates)
-  }
-
   const options = useMemo(() => {
     const uniq = (xs: (string | null)[]) => [...new Set(xs.filter((x): x is string => Boolean(x)))].sort()
     return {
       assetClasses: [...new Map(holdings.map((h) => [h.assetClass, h.assetClassName])).entries()],
       sectors: uniq(holdings.map((h) => h.sector)),
       owners: uniq(holdings.map((h) => h.owner)),
-      accounts: [...new Map(holdings.filter((h) => h.accountId != null).map((h) => [String(h.accountId), h.account ?? ''] as const))].sort((a, b) =>
-        a[1].localeCompare(b[1], 'ko'),
-      ),
+      accounts: accounts.map((a) => {
+        const label = `${a.company} ${a.accountTypeName} ${a.accountNumber}`
+        return [String(a.id), a.portfolioOwner ? `${a.portfolioOwner} · ${label}` : label] as const
+      }).sort((a, b) => a[1].localeCompare(b[1], 'ko')),
       hasNoAccount: holdings.some((h) => h.accountId == null),
     }
-  }, [holdings])
+  }, [accounts, holdings])
 
+  const selectedAccount = account === NO_ACCOUNT || options.accounts.some(([id]) => id === account) ? account : ALL
   const rows = useMemo(() => {
     const q = query.trim().toLowerCase()
     const filtered = holdings.filter(
@@ -146,7 +78,7 @@ export function HoldingsTable({
         (!assetClass || h.assetClass === assetClass) &&
         (!sector || h.sector === sector) &&
         (!owner || h.owner === owner) &&
-        (!account || (account === NO_ACCOUNT ? h.accountId == null : String(h.accountId) === account)) &&
+        (!selectedAccount || (selectedAccount === NO_ACCOUNT ? h.accountId == null : String(h.accountId) === selectedAccount)) &&
         (!q || [h.name, h.symbol, h.note, ...h.exposures, ...h.strategyTags].some((t) => t?.toLowerCase().includes(q))),
     )
     const dir = sort.desc ? -1 : 1
@@ -156,7 +88,7 @@ export function HoldingsTable({
       if (typeof va === 'number' || typeof vb === 'number') return ((Number(va ?? -Infinity) - Number(vb ?? -Infinity)) || 0) * dir
       return String(va ?? '').localeCompare(String(vb ?? ''), 'ko') * dir
     })
-  }, [holdings, assetClass, sector, owner, account, query, sort])
+  }, [holdings, assetClass, sector, owner, selectedAccount, query, sort])
 
   const filteredTotal = rows.reduce((sum, h) => sum + h.valueKrw, 0)
   const toggleSort = (key: SortKey) =>
@@ -185,44 +117,23 @@ export function HoldingsTable({
             <option key={x}>{x}</option>
           ))}
         </select>
-        {options.accounts.length > 0 && (
-          <select value={account} onChange={(e) => setAccount(e.target.value)} aria-label="계좌 필터">
+        {(options.accounts.length > 0 || options.hasNoAccount || selectedAccount === NO_ACCOUNT) && (
+          <select value={selectedAccount} onChange={(e) => setAccount(e.target.value)} aria-label="계좌 필터">
             <option value={ALL}>전체 계좌</option>
             {options.accounts.map(([id, label]) => (
               <option key={id} value={id}>
                 {label}
               </option>
             ))}
-            {options.hasNoAccount && <option value={NO_ACCOUNT}>계좌 미지정</option>}
+            {(options.hasNoAccount || selectedAccount === NO_ACCOUNT) && <option value={NO_ACCOUNT}>계좌 미지정</option>}
           </select>
         )}
         <input type="search" placeholder="종목·티커·태그·메모 검색" value={query} onChange={(e) => setQuery(e.target.value)} aria-label="검색" />
-        {onImportSuccess && <><input ref={fileInputRef} type="file" accept=".xlsx" style={{ display: 'none' }} onChange={handleFileChange} />
-        <button type="button" className="button" onClick={() => fileInputRef.current?.click()} disabled={importing}>
-          {importing ? '엑셀 가져오는 중…' : '내 계좌 엑셀 가져오기'}
-        </button></>}
       </div>
-      {importStatus && (
-        <div role="status" className={importStatus.startsWith('오류') ? 'error-banner' : 'meta'} style={{ margin: '8px 0', fontSize: '13px' }}>
-          {importStatus}
-        </div>
+      {rows.length === 0 && (
+        <p className="empty" role="status">{holdings.length === 0 ? '보유 종목이 없습니다.' : '필터에 맞는 보유 종목이 없습니다.'}</p>
       )}
-      {onImportSuccess && pendingImport && (
-        <form className="filters import-fx-rates" onSubmit={retryImport}>
-          {pendingImport.currencies.map((code) => (
-            <label key={code}>
-              {code} 1단위당 원화 환율
-              <input name={code} type="number" step="any" required disabled={importing} />
-            </label>
-          ))}
-          <button className="button" type="submit" disabled={importing}>환율 저장 및 가져오기</button>
-          <button className="button" type="button" disabled={importing} onClick={() => {
-            setPendingImport(null)
-            setImportStatus(null)
-          }}>취소</button>
-        </form>
-      )}
-      <div className="table-wrap">
+      {rows.length > 0 && <div className="table-wrap">
         <table className="data holdings">
           <thead>
             <tr>
@@ -317,7 +228,7 @@ export function HoldingsTable({
             </tr>
           </tfoot>
         </table>
-      </div>
+      </div>}
     </Card>
   )
 }

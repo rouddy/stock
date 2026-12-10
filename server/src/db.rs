@@ -158,9 +158,17 @@ async fn migrate_mysql(db: &DatabaseConnection, target: &DatabaseTarget) -> Resu
     )
     .await?;
     let version = mysql_version(db).await?;
-    if version >= 3 {
-        return Ok(());
+    if version < 3 {
+        migrate_mysql_portfolios(db, target, version).await?;
     }
+    if version < 4 {
+        db.execute_unprepared(include_str!("../migrations/mysql/004_integrations.sql")).await?;
+        db.execute_unprepared("INSERT IGNORE INTO schema_migrations VALUES (4)").await?;
+    }
+    Ok(())
+}
+
+async fn migrate_mysql_portfolios(db: &DatabaseConnection, target: &DatabaseTarget, version: i32) -> Result<()> {
     if version == 0 {
         db.execute_unprepared(include_str!("../migrations/mysql/bootstrap_users.sql"))
             .await?;
@@ -229,7 +237,7 @@ async fn sqlite_version(db: &impl ConnectionTrait) -> Result<i64> {
 }
 
 async fn migrate_sqlite(db: &DatabaseConnection, target: &DatabaseTarget) -> Result<()> {
-    if sqlite_version(db).await? >= 9 {
+    if sqlite_version(db).await? >= 10 {
         return Ok(());
     }
     let txn = db.begin().await?;
@@ -248,6 +256,8 @@ async fn migrate_sqlite(db: &DatabaseConnection, target: &DatabaseTarget) -> Res
         db_merge::migrate(&txn, target, version != 0).await?;
         txn.execute_unprepared("PRAGMA user_version = 9").await?;
     }
+    txn.execute_unprepared(include_str!("../migrations/010_integrations.sql")).await?;
+    txn.execute_unprepared("PRAGMA user_version = 10").await?;
     txn.commit().await?;
     Ok(())
 }

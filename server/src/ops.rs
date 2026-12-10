@@ -832,6 +832,8 @@ pub struct AccountInput {
     pub company: Option<String>,
     pub account_number: Option<String>,
     pub account_type: Option<String>,
+    #[serde(default)]
+    pub create_only: bool,
 }
 
 /// "general(종합), isa(ISA), ..."
@@ -899,6 +901,11 @@ async fn upsert_account(db: &PortfolioDb<DatabaseTransaction>, input: AccountInp
             }
         }
     };
+    if input.create_only
+        && let Some(old) = &existing
+    {
+        bail!("{} 계좌가 이미 있습니다", old.label());
+    }
     let existing_id = existing.as_ref().map(|a| a.id);
     if let Some(dup) = accounts.iter().find(|a| Some(a.id) != existing_id && same_account(a, &company, &number)) {
         bail!("{} 계좌가 이미 있습니다 (id={})", dup.label(), dup.id);
@@ -2132,7 +2139,7 @@ mod tests {
             .unwrap()
             .try_get_by_index(0)
             .unwrap();
-        assert_eq!(ver, 9);
+        assert_eq!(ver, 10);
 
         let stocks = model::load_stocks(&db).await.unwrap();
         let holdings = model::load_holdings(&db).await.unwrap();

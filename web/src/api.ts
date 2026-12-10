@@ -230,7 +230,7 @@ export interface StrategyConfig {
 export interface Dashboard {
   summary: Summary
   stocks: StockView[]
-  holdings: HoldingView[]
+  holdings?: HoldingView[]
   sectorChanges: SectorChange[]
   strategy: StrategyConfig
 }
@@ -243,7 +243,7 @@ const DASHBOARD_QUERY = /* GraphQL */ `
     holdings
   }
 
-  query Dashboard($changeLimit: Int!) {
+  query Dashboard($changeLimit: Int!, $includeHoldings: Boolean!) {
     summary {
       settings {
         title
@@ -373,7 +373,7 @@ const DASHBOARD_QUERY = /* GraphQL */ `
       note
       updatedAt
     }
-    holdings {
+    holdings @include(if: $includeHoldings) {
       id
       stockId
       name
@@ -509,6 +509,12 @@ export interface StockUpsertPayload {
   sector_change_reason?: string
 }
 
+export interface AccountCreatePayload {
+  company: string
+  account_number: string
+  account_type: Lowercase<AccountType>
+}
+
 export interface SaveAllocationResult {
   warnings: string[]
 }
@@ -541,7 +547,11 @@ async function requestJson<T>(method: 'POST' | 'DELETE', url: string, body: unkn
 }
 
 export const api = {
-  dashboard: (view: PortfolioView) => graphql<Dashboard>(view, DASHBOARD_QUERY, { changeLimit: 20 }),
+  dashboard: (view: PortfolioView, includeHoldings: boolean) =>
+    graphql<Dashboard>(view, DASHBOARD_QUERY, { changeLimit: 20, includeHoldings }),
+  createAccount: (account: AccountCreatePayload) =>
+    requestJson<unknown>('POST', '/api/accounts', { accounts: [{ ...account, create_only: true }] }),
+  deleteAccount: (id: number) => requestJson<DeleteResult>('DELETE', '/api/accounts', { ids: [id] }),
   saveAssetClasses: (payload: { upsert: AssetClassSavePayload[]; delete: string[] }) =>
     requestJson<SaveAllocationResult>('POST', '/api/allocation/asset-classes', payload),
   saveSectors: (payload: { upsert: SectorSavePayload[]; delete_ids: number[] }) =>
