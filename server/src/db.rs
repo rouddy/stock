@@ -13,8 +13,8 @@ use reqwest::Url;
 use crate::db_merge;
 use sea_orm::sqlx::sqlite::SqliteJournalMode;
 use sea_orm::{
-    ConnectOptions, ConnectionTrait, Database, DatabaseConnection, DbBackend, Statement,
-    TransactionTrait,
+    ConnectOptions, ConnectionTrait, Database, DatabaseConnection, DbBackend, DbErr, RuntimeErr,
+    SqliteTransactionMode, Statement, TransactionOptions, TransactionTrait,
 };
 
 /// 스키마 버전은 PRAGMA user_version에 기록한다. 변경 시 SQL 파일을 추가하고 여기에 등록한다.
@@ -165,6 +165,19 @@ async fn migrate_mysql(db: &DatabaseConnection, target: &DatabaseTarget) -> Resu
         db.execute_unprepared(include_str!("../migrations/mysql/004_integrations.sql")).await?;
         db.execute_unprepared("INSERT IGNORE INTO schema_migrations VALUES (4)").await?;
     }
+    if version < 5 {
+        match db
+            .execute_unprepared(include_str!("../migrations/mysql/005_account_sync.sql"))
+            .await
+        {
+            Ok(_) => {}
+            // MySQL은 DDL을 별도로 커밋하므로 재시도 시 이미 추가된 컬럼을 허용한다.
+            Err(DbErr::Exec(RuntimeErr::SqlxError(err)))
+                if err.as_database_error().and_then(|err| err.code()).as_deref() == Some("42S21") => {}
+            Err(err) => return Err(err.into()),
+        }
+        db.execute_unprepared("INSERT IGNORE INTO schema_migrations VALUES (5)").await?;
+    }
     Ok(())
 }
 
@@ -237,14 +250,19 @@ async fn sqlite_version(db: &impl ConnectionTrait) -> Result<i64> {
 }
 
 async fn migrate_sqlite(db: &DatabaseConnection, target: &DatabaseTarget) -> Result<()> {
-    if sqlite_version(db).await? >= 10 {
+    if sqlite_version(db).await? >= 11 {
         return Ok(());
     }
-    let txn = db.begin().await?;
-    txn.execute_unprepared(include_str!("../migrations/009_portfolios.sql"))
+    let txn = db
+        .begin_with_options(TransactionOptions {
+            sqlite_transaction_mode: Some(SqliteTransactionMode::Immediate),
+            ..Default::default()
+        })
         .await?;
     let version = sqlite_version(&txn).await?;
     if version < 9 {
+        txn.execute_unprepared(include_str!("../migrations/009_portfolios.sql"))
+            .await?;
         // Fresh databases need the auth tables only. Older databases first upgrade
         // their original portfolio schema so all source columns can be copied.
         let start = if version == 0 { 5 } else { version as usize };
@@ -256,8 +274,14 @@ async fn migrate_sqlite(db: &DatabaseConnection, target: &DatabaseTarget) -> Res
         db_merge::migrate(&txn, target, version != 0).await?;
         txn.execute_unprepared("PRAGMA user_version = 9").await?;
     }
-    txn.execute_unprepared(include_str!("../migrations/010_integrations.sql")).await?;
-    txn.execute_unprepared("PRAGMA user_version = 10").await?;
+    if version < 10 {
+        txn.execute_unprepared(include_str!("../migrations/010_integrations.sql")).await?;
+        txn.execute_unprepared("PRAGMA user_version = 10").await?;
+    }
+    if version < 11 {
+        txn.execute_unprepared(include_str!("../migrations/011_account_sync.sql")).await?;
+        txn.execute_unprepared("PRAGMA user_version = 11").await?;
+    }
     txn.commit().await?;
     Ok(())
 }

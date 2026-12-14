@@ -15,6 +15,7 @@ use std::path::Path;
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use calamine::{Data, Reader, Xlsx, open_workbook_auto};
+use chrono::{SecondsFormat, Utc};
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, ConnectionTrait, DatabaseTransaction, EntityTrait,
     QueryFilter, Set,
@@ -1395,6 +1396,7 @@ pub async fn apply_snapshot(
                     account_type: Set(account_data.account_type.code().to_string()),
                     created_at: Set(ts.clone()),
                     updated_at: Set(ts.clone()),
+                    last_synced_at: Set(None),
                 };
                 let inserted_acc = active.insert(&db.conn).await?;
                 let id = inserted_acc.id;
@@ -1542,6 +1544,15 @@ pub async fn apply_snapshot(
                 ));
             }
         }
+
+        account::ActiveModel {
+            portfolio_id: Set(db.id),
+            id: Set(account_id),
+            last_synced_at: Set(Some(Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true))),
+            ..Default::default()
+        }
+        .update(&db.conn)
+        .await?;
 
         summaries.push(ImportAccountSummary {
             company: account_data.company.clone(),
@@ -1729,6 +1740,7 @@ mod tests {
         assert_eq!(preview.accounts[0].inserted, 1);
         assert_eq!(preview.accounts[0].created_stocks, 0); // 기존 NVDA와 매칭됨
         assert_eq!(crate::model::load_holdings(&db).await.unwrap().len(), 0);
+        assert!(crate::model::load_accounts(&db).await.unwrap()[0].last_synced_at.is_none());
 
         // 4) 실제 반영: 기존 모니터링 종목(NVDA)에 연결되고 valuation_date가 갱신됨
         {

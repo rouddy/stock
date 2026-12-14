@@ -925,6 +925,7 @@ async fn upsert_account(db: &PortfolioDb<DatabaseTransaction>, input: AccountInp
         account_type: Set(account_type.code().to_string()),
         created_at: NotSet,
         updated_at: Set(ts.clone()),
+        last_synced_at: NotSet,
     };
     match existing_id {
         None => {
@@ -2125,8 +2126,11 @@ mod tests {
             .unwrap()
             .try_get_by_index(0)
             .unwrap();
-        assert_eq!(ver, 10);
+        assert_eq!(ver, 11);
 
+        let accounts = model::load_accounts(&db).await.unwrap();
+        assert_eq!(accounts.len(), 2);
+        assert!(accounts.iter().all(|account| account.last_synced_at.is_none()));
         let stocks = model::load_stocks(&db).await.unwrap();
         let holdings = model::load_holdings(&db).await.unwrap();
         let changes = model::load_sector_changes(&db, None, 10).await.unwrap();

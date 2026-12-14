@@ -462,6 +462,7 @@ HTTP MCP에서는 토큰을 발급한 계정의 KB 연결을 사용합니다. �
 | `account_number` | 계좌번호 (입력한 형식 그대로) |
 | `account_type`, `account_type_name` | 계좌 종류 코드와 이름 (아래 표) |
 | `updated_at` | 마지막 수정 시각(UTC) |
+| `last_synced_at` | 보유종목 조회 또는 엑셀 가져오기가 마지막으로 반영된 시각 (RFC 3339, UTC). 기록이 없으면 `null` |
 | `holding_count`, `value`, `weight` | 이 계좌의 종목 행 수, 원화 평가액, 가족 전체 대비 비중 |
 
 | `account_type` | 이름 |

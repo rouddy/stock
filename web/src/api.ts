@@ -77,6 +77,7 @@ export interface AccountView {
   accountType: AccountType
   accountTypeName: string
   updatedAt: string
+  lastSyncedAt: string | null
   holdingCount: number
   value: number
   weight: number
@@ -323,6 +324,7 @@ const DASHBOARD_QUERY = /* GraphQL */ `
         accountType
         accountTypeName
         updatedAt
+        lastSyncedAt
         holdingCount
         value
         weight

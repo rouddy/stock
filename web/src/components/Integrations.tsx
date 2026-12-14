@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState } from 'react'
 import { portfolioFetch } from '../api'
+import { fmtDateTimeKst } from '../format'
 import { Card } from './Cards'
 import { KbConnection, type KbConnectionStatus } from './KbConnection'
 
@@ -282,9 +283,7 @@ export function Integrations({ onSaved, onDirtyChange }: {
         {saved && <p role="status">{saved}</p>}
         {error && <div className="error-banner" role="alert">{error}</div>}
         {report && status?.last_run && <div className="integration-report" role="status">
-          <p>최근 완료 {new Intl.DateTimeFormat('ko-KR', {
-            dateStyle: 'short', timeStyle: 'short', timeZone: 'Asia/Seoul',
-          }).format(new Date(status.last_run.completed_at))} KST</p>
+          <p>최근 완료 {fmtDateTimeKst(status.last_run.completed_at)}</p>
           <p>환율 {report.fx_rates.toLocaleString('ko-KR')}개 · 현재가 {report.prices.toLocaleString('ko-KR')}개 · 보유계좌 {report.accounts.toLocaleString('ko-KR')}개</p>
           {report.errors.length > 0 && <ul>{report.errors.map((entry, i) => <li key={i}>{entry.replace(/\((\w+)\)/, (match, id: Provider) => labels[id] ? '(' + labels[id] + ')' : match)}</li>)}</ul>}
         </div>}

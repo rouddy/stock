@@ -856,6 +856,21 @@ mod tests {
         assert_eq!(rates["USD"], 1400.0);
         assert_eq!(rates["JPY"], 9.0);
         assert_eq!(crate::model::load_holdings(&db).await.unwrap().len(), 2);
+
+        let response = client
+            .post("/api/graphql")
+            .cookie(session)
+            .header(ContentType::JSON)
+            .body(r#"{"query":"{ summary { accounts { lastSyncedAt } } }"}"#)
+            .dispatch()
+            .await
+            .into_json::<Value>()
+            .await
+            .unwrap();
+        let accounts = response["data"]["summary"]["accounts"].as_array().unwrap();
+        assert_eq!(accounts.len(), 1);
+        let synced_at = accounts[0]["lastSyncedAt"].as_str().unwrap();
+        assert!(chrono::DateTime::parse_from_rfc3339(synced_at).is_ok());
     }
 
     #[tokio::test]

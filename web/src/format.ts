@@ -1,5 +1,13 @@
 const int = new Intl.NumberFormat('ko-KR', { maximumFractionDigits: 0 })
 
+const kstDateTime = new Intl.DateTimeFormat('ko-KR', {
+  dateStyle: 'short', timeStyle: 'short', timeZone: 'Asia/Seoul',
+})
+
+export function fmtDateTimeKst(isoDate: string): string {
+  return `${kstDateTime.format(new Date(isoDate))} KST`
+}
+
 /** 74728665 → "74,728,665원" */
 export function fmtKrw(n: number): string {
   return `${int.format(n)}원`

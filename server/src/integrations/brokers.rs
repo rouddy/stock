@@ -702,6 +702,15 @@ mod tests {
                 .0,
             2
         );
+        let accounts = model::load_accounts(&store.db).await.unwrap();
+        assert_eq!(accounts.len(), 2);
+        assert!(accounts.iter().all(|account| account.last_synced_at.is_some()));
+        let previous_sync = "2026-01-01T00:00:00.000Z";
+        store.db.conn.execute_raw(sql(
+            &store.db.conn,
+            "UPDATE portfolio_accounts SET last_synced_at=? WHERE portfolio_id=?",
+            [previous_sync.into(), store.db.id.into()],
+        )).await.unwrap();
         let second = json!({"count":1,"holdings":[row("111-111", "005930")]});
         assert_eq!(
             apply_mcp_holdings(&store, "samsungpop", &fields, &second)
@@ -721,6 +730,11 @@ mod tests {
         assert_eq!(rows[1].try_get_by_index::<String>(1).unwrap(), "035720");
         assert_eq!(rows[1].try_get_by_index::<f64>(2).unwrap(), 200.0);
         assert_eq!(model::load_stocks(&store.db).await.unwrap().len(), 3);
+        let synced_accounts = model::load_accounts(&store.db).await.unwrap();
+        for account in &synced_accounts {
+            let synced_at = account.last_synced_at.as_deref().unwrap();
+            assert_eq!(synced_at == previous_sync, account.account_number == "222222");
+        }
 
         let masked = json!({"count":1,"holdings":[row("111-***", "000660")]});
         assert!(
@@ -735,5 +749,9 @@ mod tests {
         assert_eq!(updated, 0);
         assert_eq!(errors.len(), 1);
         assert_eq!(model::load_holdings(&store.db).await.unwrap().len(), 2);
+        for account in synced_accounts {
+            let current = model::load_account(&store.db, account.id).await.unwrap().unwrap();
+            assert_eq!(current.last_synced_at, account.last_synced_at);
+        }
     }
 }

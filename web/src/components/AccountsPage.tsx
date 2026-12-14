@@ -1,6 +1,6 @@
 import { useState, type FormEvent } from 'react'
 import { api, type AccountCreatePayload, type AccountView, type PortfolioView } from '../api'
-import { fmtKrw, fmtNum, fmtPct } from '../format'
+import { fmtDateTimeKst, fmtKrw, fmtNum, fmtPct } from '../format'
 import { Card } from './Cards'
 
 const ACCOUNT_TYPES: Record<AccountCreatePayload['account_type'], string> = {
@@ -121,6 +121,7 @@ export function AccountsPage({ accounts, unassignedValue, view, editable, onSave
                   <th scope="col" className="num">보유 건수</th>
                   <th scope="col" className="num">원화 평가액</th>
                   <th scope="col" className="num">포트폴리오 비중</th>
+                  <th scope="col">마지막 동기화</th>
                   {editable && <th scope="col">관리</th>}
                 </tr>
               </thead>
@@ -138,6 +139,9 @@ export function AccountsPage({ accounts, unassignedValue, view, editable, onSave
                     ) : '0건'}</td>
                     <td className="num strong">{fmtKrw(account.value)}</td>
                     <td className="num">{fmtPct(account.weight)}</td>
+                    <td className="nowrap">{account.lastSyncedAt ? (
+                      <time dateTime={account.lastSyncedAt}>{fmtDateTimeKst(account.lastSyncedAt)}</time>
+                    ) : '—'}</td>
                     {editable && <td className="nowrap">{account.id < 0 ? '—' : (
                       <button type="button" className="button sm danger" aria-label={`${account.company} ${account.accountNumber} 계좌 삭제`} disabled={busy}
                         onClick={() => void deleteAccount(account)}>삭제</button>

@@ -358,6 +358,7 @@ erDiagram
         TEXT account_type "general, isa, pension_savings, cma, gold"
         TEXT created_at "UTC"
         TEXT updated_at "UTC"
+        TEXT last_synced_at "UTC, NULL 가능"
     }
     stocks {
         INTEGER id PK "원장별 ID"
@@ -488,6 +489,7 @@ erDiagram
 | `account_number` | TEXT | | — | 계좌번호. 입력한 형식 그대로 저장 |
 | `account_type` | TEXT | | — | 계좌 종류. `CHECK`로 아래 5개만 허용 |
 | `created_at`, `updated_at` | TEXT | | `datetime('now')` | 앱이 쓰기마다 `updated_at`을 갱신 |
+| `last_synced_at` | TEXT | ✓ | `NULL` | 보유종목 조회 또는 엑셀 가져오기가 마지막으로 반영된 시각 (RFC 3339, UTC) |
 
 제약: `UNIQUE (portfolio_id, company, account_number)`.
 
@@ -628,6 +630,7 @@ MySQL은 `schema_migrations`, SQLite는 `PRAGMA user_version`에 스키마 버�
 | 6–8 | [migrations/](migrations/) | 로그인, 가족 관계, MCP 토큰과 OAuth |
 | 9 | [009_portfolios.sql](migrations/009_portfolios.sql) | 단일 SQLite DB와 원장별 키·외래 키 |
 | 10 | [010_integrations.sql](migrations/010_integrations.sql) | 원장별 연동과 최신 시세 (MySQL 버전 4) |
+| 11 | [011_account_sync.sql](migrations/011_account_sync.sql) | 계좌별 마지막 동기화 시각 (MySQL 버전 5) |
 
 **규칙**
 

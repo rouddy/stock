@@ -14,6 +14,7 @@ pub struct Model {
     pub account_type: String,
     pub created_at: String,
     pub updated_at: String,
+    pub last_synced_at: Option<String>,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
