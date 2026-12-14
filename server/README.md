@@ -136,7 +136,7 @@ MySQL은 8.0.16 이상을 지원합니다. DB 준비, 이관에 필요한 권한
 
 - **한국수출입은행**은 화면에 등록한 인증키로 매매기준율을 조회합니다. 당일 고시 전이나 휴일에는 이전 고시일을 조회합니다. `JPY(100)`처럼 묶음 단위로 표시되는 환율은 1단위당 원화로 변환합니다. [한국수출입은행 환율 정보](https://www.data.go.kr/data/3068846/openapi.do)
 - **하나은행**은 승인받은 호출 명세를 서버에 지정하고 화면에 발급받은 API Key를 저장합니다. 아래 서버 설정 예를 참조하세요. [하나은행 환율정보조회](https://apiportal.hanabank.com/dev/api/api/a204c224-3240-45ed-8ae2-9c844ec15a12)
-- **KB증권**은 기존 Open API 키를 사용합니다. 보유종목을 조회하려면 키에 연결된 계좌를 원장에 등록하고 같은 계좌번호를 연동 설정에 저장하세요. API가 국내·해외 보유종목 응답에 계좌번호를 제공하지 않는 경우 이 연결을 사용합니다. 키를 교체한 뒤에는 계좌번호를 다시 저장하세요. [KB Open API 문서](https://openapi.kbsec.com/apidoc_b2c)
+- **KB증권**은 설정 → 연동 → API 연결 → KB증권에서 Open API 키를 등록합니다. 국내·해외 보유종목은 인증된 계좌를 조회합니다. 잔고 API는 요청과 응답에 계좌번호가 없으며, 공개 명세에는 연결 가능한 계좌를 열거하는 API가 없습니다. 보유종목을 원장에 반영하려면 키에 연결된 계좌를 원장에 등록하고 같은 계좌번호를 연동 설정에 저장하세요. 키를 교체한 뒤에는 계좌번호를 다시 저장하세요. [KB Open API 문서](https://openapi.kbsec.com/apidoc_b2c)
 - **삼성·신한·미래에셋·NH·한국투자·키움증권** 보유종목은 Oh-My-Stock-MCP의 `get_normalized_holdings`를 사용합니다. 한국투자는 App Key·Secret과 계좌번호 앞 8자리·상품코드 2자리, 키움은 App Key·Secret을 등록합니다. 삼성·신한·미래에셋·NH는 조회용 로그인 또는 서버에 저장한 브라우저 세션을 사용합니다. [Oh-My-Stock-MCP](https://github.com/rootnix/oh-my-stock-mcp)
 
 보유종목은 응답에서 계좌를 식별할 수 있을 때 계좌별 트랜잭션으로 반영합니다. API가 반환하지 않은 계좌의 수량과 보유 목록은 유지합니다. 잔고 응답에 계좌 식별자가 없거나 마스킹되어 있으면 기존 보유 내역을 유지합니다. KB는 API가 확인한 빈 잔고도 적용합니다. KB·한국투자·키움의 주식 잔고 조회는 API가 제공하는 시장 범위에만 적용합니다. 해외 보유종목을 가져오려면 원장에 거래 통화의 환율이 있어야 합니다. 현재가 조회는 종목의 티커를 사용하며, 해외 티커는 `7974.T`, `0700.HK`, `NVDA`, `VTI.AMX` 등의 형식을 지원합니다. 현재가는 거래 통화가 일치하고 수량이 있는 보유분을 재평가합니다.
@@ -248,7 +248,7 @@ flowchart LR
 | `GET` | `/api/graphiql` | `graphiql` | GraphQL IDE |
 | `GET` | `/api/health` | `health` | `ok` — 생존 확인용 |
 | `POST` | `/api/accounts` | `api_upsert_accounts` | 증권 계좌 추가/수정 (`{"accounts":[...]}`). 항목에 `create_only: true`를 지정하면 이미 등록된 계좌에 대해 오류를 반환합니다. |
-| `DELETE` | `/api/accounts`, `/api/accounts/<id>` | `api_delete_accounts`, `api_delete_account_one` | 증권 계좌 삭제 (보유 잔고가 없는 계좌만 가능) |
+| `DELETE` | `/api/accounts`, `/api/accounts/<id>` | `api_delete_accounts`, `api_delete_account_one` | 증권 계좌와 해당 계좌의 보유 잔고를 함께 삭제 (`stocks` 마스터 행은 유지) |
 | `POST` | `/api/market-data` | `api_update_market_data` | 환율·시세·평가 기준일 갱신 (사실 데이터 REST 전용) |
 | `POST` | `/api/holdings` | `api_upsert_holdings` | 계좌별 보유 잔고 추가/수정 (사실 데이터 REST 전용, `{"holdings":[...]}`) |
 | `DELETE` | `/api/holdings`, `/api/holdings/<id>` | `api_delete_holdings`, `api_delete_holding_one` | 보유 잔고 행 삭제 (`stocks` 마스터 행은 유지) |
@@ -358,6 +358,7 @@ erDiagram
         TEXT account_type "general, isa, pension_savings, cma, gold"
         TEXT created_at "UTC"
         TEXT updated_at "UTC"
+        TEXT last_synced_at "UTC, NULL 가능"
     }
     stocks {
         INTEGER id PK "원장별 ID"
@@ -488,6 +489,7 @@ erDiagram
 | `account_number` | TEXT | | — | 계좌번호. 입력한 형식 그대로 저장 |
 | `account_type` | TEXT | | — | 계좌 종류. `CHECK`로 아래 5개만 허용 |
 | `created_at`, `updated_at` | TEXT | | `datetime('now')` | 앱이 쓰기마다 `updated_at`을 갱신 |
+| `last_synced_at` | TEXT | ✓ | `NULL` | 보유종목 조회 또는 엑셀 가져오기가 마지막으로 반영된 시각 (RFC 3339, UTC) |
 
 제약: `UNIQUE (portfolio_id, company, account_number)`.
 
@@ -628,6 +630,7 @@ MySQL은 `schema_migrations`, SQLite는 `PRAGMA user_version`에 스키마 버�
 | 6–8 | [migrations/](migrations/) | 로그인, 가족 관계, MCP 토큰과 OAuth |
 | 9 | [009_portfolios.sql](migrations/009_portfolios.sql) | 단일 SQLite DB와 원장별 키·외래 키 |
 | 10 | [010_integrations.sql](migrations/010_integrations.sql) | 원장별 연동과 최신 시세 (MySQL 버전 4) |
+| 11 | [011_account_sync.sql](migrations/011_account_sync.sql) | 계좌별 마지막 동기화 시각 (MySQL 버전 5) |
 
 **규칙**
 

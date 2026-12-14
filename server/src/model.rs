@@ -195,6 +195,8 @@ pub struct Account {
     /// 계좌 종류 표시 이름 (종합, ISA, 연금저축, CMA, 금거래)
     pub account_type_name: String,
     pub updated_at: String,
+    /// 보유종목 조회 또는 엑셀 가져오기가 마지막으로 반영된 시각 (UTC)
+    pub last_synced_at: Option<String>,
 }
 
 impl Account {
@@ -222,6 +224,7 @@ impl TryFrom<account::Model> for Account {
             account_type_name: account_type.label().to_string(),
             portfolio_owner: None,
             updated_at: m.updated_at,
+            last_synced_at: m.last_synced_at,
         })
     }
 }

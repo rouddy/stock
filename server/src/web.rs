@@ -24,7 +24,7 @@ use crate::graphql::{self, AppSchema};
 use crate::{
     auth,
     family::{Editable, Portfolios, Scope},
-    integrations, mcp, mcp_oauth, ops, summary,
+    integrations, mcp, mcp_auth_log, mcp_oauth, ops, summary,
 };
 
 #[derive(Clone, Deserialize)]
@@ -447,27 +447,46 @@ impl<'r> FromRequest<'r> for McpAccess {
     type Error = String;
 
     async fn from_request(req: &'r Request<'_>) -> request::Outcome<Self, Self::Error> {
+        let log = mcp_auth_log::AuthLog::for_request(req);
         let Some(cfg) = req.rocket().state::<AppConfig>() else {
+            log.reason("config_missing");
             return Outcome::Error((Status::InternalServerError, "config missing".into()));
         };
         if let Some(origin) = req.headers().get_one("Origin")
             && !origin_allowed(origin, &cfg.mcp_allowed_origins)
         {
+            log.reason("origin_denied");
             return Outcome::Error((Status::Forbidden, "origin not allowed".into()));
         }
         let Some(token) = bearer(req) else {
+            log.reason(if req.headers().contains("Authorization") {
+                "malformed_authorization"
+            } else {
+                "missing_authorization"
+            });
             return Outcome::Error((Status::Unauthorized, "HTTP MCP 토큰이 필요합니다".into()));
         };
         let db = req.rocket().state::<DatabaseConnection>().unwrap();
         let user = if token.strip_prefix("stock_at_").is_some_and(|value| value.len() == 43) {
-            mcp_oauth::user(cfg, db, token).await
+            mcp_oauth::user(cfg, db, token, log).await
         } else {
-            auth::mcp_user(db, token).await
+            let user = auth::mcp_user(db, token).await;
+            if matches!(user, Ok(None)) {
+                log.reason(if token.starts_with("stock_rt_") {
+                    "refresh_token_as_bearer"
+                } else {
+                    "unrecognized_bearer"
+                });
+            }
+            user
         };
         match user {
             Ok(Some(user)) => Outcome::Success(Self(user)),
             Ok(None) => Outcome::Error((Status::Unauthorized, "토큰을 확인하세요".into())),
-            Err(error) => Outcome::Error(auth::internal(error)),
+            Err(error) => {
+                log.reason("internal_error");
+                Outcome::Error(auth::internal(error))
+            }
         }
     }
 }
@@ -646,9 +665,10 @@ pub fn build(figment: Figment, config: AppConfig, db: DatabaseConnection) -> Roc
             tokio::spawn(async move { integrations::schedule_loop(&stores, shutdown).await });
         })))
         .attach(rocket::fairing::AdHoc::on_response(
-            "개인 데이터 캐시 제한",
+            "응답 보안 헤더와 MCP 인증 로그",
             |req, res| {
                 Box::pin(async move {
+                    mcp_auth_log::write(req, res.status());
                     let path = req.uri().path().as_str();
                     let mcp = path.trim_end_matches('/') == "/mcp";
                     if path.starts_with("/api/") || path.starts_with("/oauth/") || mcp {
@@ -836,6 +856,21 @@ mod tests {
         assert_eq!(rates["USD"], 1400.0);
         assert_eq!(rates["JPY"], 9.0);
         assert_eq!(crate::model::load_holdings(&db).await.unwrap().len(), 2);
+
+        let response = client
+            .post("/api/graphql")
+            .cookie(session)
+            .header(ContentType::JSON)
+            .body(r#"{"query":"{ summary { accounts { lastSyncedAt } } }"}"#)
+            .dispatch()
+            .await
+            .into_json::<Value>()
+            .await
+            .unwrap();
+        let accounts = response["data"]["summary"]["accounts"].as_array().unwrap();
+        assert_eq!(accounts.len(), 1);
+        let synced_at = accounts[0]["lastSyncedAt"].as_str().unwrap();
+        assert!(chrono::DateTime::parse_from_rfc3339(synced_at).is_ok());
     }
 
     #[tokio::test]
@@ -1157,7 +1192,6 @@ mod tests {
             .await;
         assert_eq!(res.status(), Status::Ok);
         let h_body: Value = serde_json::from_str(&res.into_string().await.unwrap()).unwrap();
-        let holding_id = h_body["saved"][0]["id"].as_i64().unwrap();
         assert_eq!(h_body["saved"][0]["value_krw"], 7_000_000.0);
 
         // 5) 시세 재평가 (POST /api/market-data, symbol 기준)
@@ -1172,33 +1206,60 @@ mod tests {
         let md_body: Value = serde_json::from_str(&res.into_string().await.unwrap()).unwrap();
         assert_eq!(md_body["total_value_krw"], 7_700_000.0);
 
-        // 6) 보유 중일 때는 종목 삭제·계좌 삭제 모두 거부
+        // 6) 보유 중인 종목은 삭제 거부
         let bad_del_stock = client
             .delete(format!("/api/stocks/{stock_id}"))
             .cookie(session.clone())
             .dispatch()
             .await;
         assert_eq!(bad_del_stock.status(), Status::BadRequest);
-        let bad_del_acc = client
-            .delete(format!("/api/accounts/{acc_id}"))
+
+        // 7) 계좌를 삭제하면 해당 잔고만 삭제되고 같은 종목의 계좌 미지정 잔고는 유지
+        let res = client
+            .post("/api/holdings")
             .cookie(session.clone())
+            .header(ContentType::JSON)
+            .body(json!({ "holdings": [{ "stock_id": stock_id, "market_value": 100_000.0 }] }).to_string())
             .dispatch()
             .await;
-        assert_eq!(bad_del_acc.status(), Status::BadRequest);
+        assert_eq!(res.status(), Status::Ok);
+        let unassigned: Value = serde_json::from_str(&res.into_string().await.unwrap()).unwrap();
+        let unassigned_id = unassigned["saved"][0]["id"].as_i64().unwrap();
 
-        // 7) 보유 잔고 삭제 (DELETE /api/holdings/<id>) → 계좌 삭제 & 종목 삭제 모두 성공
+        let ok_del_acc = client
+            .delete("/api/accounts")
+            .cookie(session.clone())
+            .header(ContentType::JSON)
+            .body(json!({ "ids": [acc_id] }).to_string())
+            .dispatch()
+            .await;
+        assert_eq!(ok_del_acc.status(), Status::Ok);
+
+        let res = client
+            .post("/api/graphql")
+            .cookie(session.clone())
+            .header(ContentType::JSON)
+            .body(json!({
+                "query": "{ accounts { id } holdings { id stockId accountId valueKrw } summary { totalValue } }"
+            }).to_string())
+            .dispatch()
+            .await;
+        assert_eq!(res.status(), Status::Ok);
+        let result: Value = serde_json::from_str(&res.into_string().await.unwrap()).unwrap();
+        assert_eq!(result["data"]["accounts"], json!([]));
+        assert_eq!(
+            result["data"]["holdings"],
+            json!([{ "id": unassigned_id, "stockId": stock_id, "accountId": null, "valueKrw": 100_000.0 }])
+        );
+        assert_eq!(result["data"]["summary"]["totalValue"], 100_000.0);
+
+        // 8) 남은 보유 잔고를 삭제하면 종목 삭제 성공
         let ok_del_h = client
-            .delete(format!("/api/holdings/{holding_id}"))
+            .delete(format!("/api/holdings/{unassigned_id}"))
             .cookie(session.clone())
             .dispatch()
             .await;
         assert_eq!(ok_del_h.status(), Status::Ok);
-        let ok_del_acc = client
-            .delete(format!("/api/accounts/{acc_id}"))
-            .cookie(session.clone())
-            .dispatch()
-            .await;
-        assert_eq!(ok_del_acc.status(), Status::Ok);
         let ok_del_stock = client
             .delete(format!("/api/stocks/{stock_id}"))
             .cookie(session.clone())

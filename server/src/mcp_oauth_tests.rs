@@ -2,7 +2,9 @@ use crate::{auth, mcp_oauth::PENDING_COOKIE};
 use reqwest::Url;
 use rocket::http::{ContentType, Cookie, Header, Status};
 use rocket::local::asynchronous::{Client, LocalResponse};
+use sea_orm::{ConnectionTrait, DatabaseConnection};
 use serde_json::{Value, json};
+use std::sync::{Arc, Mutex};
 
 const ISSUER: &str = "http://localhost:8000";
 const RESOURCE: &str = "http://localhost:8000/mcp";
@@ -262,7 +264,6 @@ pub(super) async fn check_oauth(client: &Client, owner: Cookie<'static>) {
     let tokens: Value = response.into_json().await.unwrap();
     let access = tokens["access_token"].as_str().unwrap();
     let refresh = tokens["refresh_token"].as_str().unwrap();
-
     let initialized = rpc(client, Some(access), "initialize", json!({
         "protocolVersion": "2025-11-25", "capabilities": {}, "clientInfo": {"name": "test", "version": "1"}
     })).await;
@@ -415,7 +416,16 @@ async fn dynamic_callbacks_are_bound_to_client_and_user_consent() {
     cfg.public_url = ISSUER.into();
     cfg.mcp_oauth_allow_dynamic_redirects = true;
     let db = crate::db::connect(&path).await.unwrap().conn;
-    let client = Client::tracked(super::build(figment, cfg, db))
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let captured = Arc::clone(&events);
+    let capture = rocket::fairing::AdHoc::on_response("인증 로그 검증", move |req, res| {
+        let event = crate::mcp_auth_log::event(req, res.status());
+        if let Some(event) = event {
+            captured.lock().unwrap().push(event);
+        }
+        Box::pin(async {})
+    });
+    let client = Client::tracked(super::build(figment, cfg, db.clone()).attach(capture))
         .await
         .unwrap();
 
@@ -536,5 +546,130 @@ async fn dynamic_callbacks_are_bound_to_client_and_user_consent() {
                 .status(),
             Status::Ok
         );
+        if target == callback {
+            verify_refresh_diagnostics(&client, &db, id, &code, &tokens, &events).await;
+        }
+    }
+}
+
+async fn verify_refresh_diagnostics(
+    client: &Client,
+    db: &DatabaseConnection,
+    id: &str,
+    code: &str,
+    tokens: &Value,
+    events: &Mutex<Vec<Value>>,
+) {
+    let access = tokens["access_token"].as_str().unwrap();
+    let refresh = tokens["refresh_token"].as_str().unwrap();
+    let blocked = client
+        .post("/mcp")
+        .header(Header::new("Origin", "https://private-origin.example"))
+        .cookie(Cookie::new("portfolio_session", "private-cookie"))
+        .dispatch()
+        .await;
+    assert_eq!(blocked.status(), Status::Forbidden);
+    db.execute_raw(auth::sql(
+        db,
+        "UPDATE mcp_oauth_tokens SET access_expires=1 WHERE access_hash=?",
+        [auth::hash(access).into()],
+    ))
+    .await
+    .unwrap();
+    let denied = client
+        .get("/mcp?marker=private-query")
+        .header(Header::new("Authorization", format!("Bearer {access}")))
+        .header(Header::new("User-Agent", "Google private-agent-value"))
+        .dispatch()
+        .await;
+    assert_eq!(denied.status(), Status::Unauthorized);
+
+    let renew = |client_id, token| {
+        [
+            ("grant_type", "refresh_token"),
+            ("client_id", client_id),
+            ("refresh_token", token),
+        ]
+    };
+    let wrong = post(
+        client,
+        "/oauth/token",
+        &renew("private-wrong-client", refresh),
+    )
+    .await;
+    assert_eq!(wrong.status(), Status::BadRequest);
+    assert_eq!(
+        wrong.into_json::<Value>().await.unwrap(),
+        json!({"error":"invalid_grant"})
+    );
+    let rotated = post(client, "/oauth/token", &renew(id, refresh)).await;
+    assert_eq!(rotated.status(), Status::Ok);
+    let rotated = rotated.into_json::<Value>().await.unwrap();
+    let replacement = rotated["refresh_token"].as_str().unwrap();
+    db.execute_raw(auth::sql(
+        db,
+        "UPDATE mcp_oauth_tokens SET refresh_expires=1 WHERE refresh_hash=?",
+        [auth::hash(replacement).into()],
+    ))
+    .await
+    .unwrap();
+    let expired = post(client, "/oauth/token", &renew(id, replacement)).await;
+    assert_eq!(expired.status(), Status::BadRequest);
+    assert_eq!(
+        expired.into_json::<Value>().await.unwrap(),
+        json!({"error":"invalid_grant"})
+    );
+
+    let events = events.lock().unwrap();
+    let event = |reason| events.iter().find(|e| e["reason"] == reason).unwrap();
+    let issued = event("issued");
+    assert_eq!(event("origin_denied")["status"], 403);
+    assert_eq!(issued["callback_kind"], "google");
+    assert_eq!(event("rotated")["callback_kind"], "mixed");
+    assert!(issued["grant_ref"].is_string() && issued["client_ref"].is_string());
+    for reason in [
+        "access_token_expired",
+        "refresh_client_mismatch",
+        "rotated",
+        "refresh_token_expired",
+    ] {
+        assert_eq!(event(reason)["grant_ref"], issued["grant_ref"]);
+    }
+    assert_eq!(event("access_token_expired")["user_agent_kind"], "google");
+    assert_eq!(event("access_token_expired")["access_expires_at"], 1);
+    assert_ne!(
+        event("refresh_client_mismatch")["client_ref"],
+        issued["client_ref"]
+    );
+    let expired = event("refresh_token_expired");
+    assert_eq!(expired["client_ref"], issued["client_ref"]);
+    assert_eq!(expired["refresh_expires_at"], 1);
+    assert_eq!(expired["grant_type"], "refresh_token");
+    assert_eq!(expired["oauth_error"], "invalid_grant");
+    assert_eq!(expired["status"], 400);
+    assert!(
+        !events
+            .iter()
+            .any(|e| e["path"] == "/mcp" && e["status"] == 200)
+    );
+    let lines = serde_json::to_string(&*events).unwrap();
+    for secret in [
+        access,
+        refresh,
+        replacement,
+        rotated["access_token"].as_str().unwrap(),
+        id,
+        code,
+        VERIFIER,
+        "private-query",
+        "private-agent-value",
+        "private-origin.example",
+        "private-cookie",
+        "private-wrong-client",
+        "test&state",
+        "mcp-member@example.com",
+        "oauth-redirect.googleusercontent.com",
+    ] {
+        assert!(!lines.contains(secret), "인증 로그에 입력값 원문이 포함됨");
     }
 }

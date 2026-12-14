@@ -1,6 +1,6 @@
 import { useState, type FormEvent } from 'react'
 import { api, type AccountCreatePayload, type AccountView, type PortfolioView } from '../api'
-import { fmtKrw, fmtNum, fmtPct } from '../format'
+import { fmtDateTimeKst, fmtKrw, fmtNum, fmtPct } from '../format'
 import { Card } from './Cards'
 
 const ACCOUNT_TYPES: Record<AccountCreatePayload['account_type'], string> = {
@@ -57,7 +57,12 @@ export function AccountsPage({ accounts, unassignedValue, view, editable, onSave
   }
 
   async function deleteAccount(account: AccountView) {
-    if (busy || !window.confirm(`${account.company} ${account.accountNumber} 계좌를 삭제할까요?`)) return
+    if (busy) return
+    const prompt = `${account.company} ${account.accountNumber} 계좌를 삭제할까요?`
+    const warning = account.holdingCount > 0
+      ? `\n\n이 계좌의 보유 잔고 ${fmtNum(account.holdingCount)}건도 함께 삭제됩니다.`
+      : ''
+    if (!window.confirm(prompt + warning)) return
     setBusy(true)
     setMessage('')
     setError('')
@@ -116,6 +121,7 @@ export function AccountsPage({ accounts, unassignedValue, view, editable, onSave
                   <th scope="col" className="num">보유 건수</th>
                   <th scope="col" className="num">원화 평가액</th>
                   <th scope="col" className="num">포트폴리오 비중</th>
+                  <th scope="col">마지막 동기화</th>
                   {editable && <th scope="col">관리</th>}
                 </tr>
               </thead>
@@ -133,9 +139,10 @@ export function AccountsPage({ accounts, unassignedValue, view, editable, onSave
                     ) : '0건'}</td>
                     <td className="num strong">{fmtKrw(account.value)}</td>
                     <td className="num">{fmtPct(account.weight)}</td>
-                    {editable && <td className="nowrap">{account.id < 0 ? '—' : account.holdingCount > 0 ? (
-                      <span className="muted">보유 잔고 있음</span>
-                    ) : (
+                    <td className="nowrap">{account.lastSyncedAt ? (
+                      <time dateTime={account.lastSyncedAt}>{fmtDateTimeKst(account.lastSyncedAt)}</time>
+                    ) : '—'}</td>
+                    {editable && <td className="nowrap">{account.id < 0 ? '—' : (
                       <button type="button" className="button sm danger" aria-label={`${account.company} ${account.accountNumber} 계좌 삭제`} disabled={busy}
                         onClick={() => void deleteAccount(account)}>삭제</button>
                     )}</td>}
@@ -148,9 +155,6 @@ export function AccountsPage({ accounts, unassignedValue, view, editable, onSave
       )}
       {!company && unassignedValue !== 0 && (
         <p className="footnote"><a className="text-link" href={`#holdings?view=${view}&account=none`}>계좌 미지정</a> {fmtKrw(unassignedValue)}</p>
-      )}
-      {editable && rows.some((account) => account.id > 0 && account.holdingCount > 0) && (
-        <p className="footnote">보유 잔고가 없는 계좌만 삭제할 수 있습니다.</p>
       )}
     </Card>
   )

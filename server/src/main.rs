@@ -18,6 +18,7 @@ mod family;
 mod graphql;
 mod kb;
 mod mcp;
+mod mcp_auth_log;
 mod mcp_oauth;
 mod model;
 mod ops;

@@ -46,7 +46,7 @@ npm run preview      # 빌드 결과 미리보기 http://localhost:4173
 | 명령 | 하는 일 | API 연결 |
 |---|---|---|
 | `npm run dev` | Vite 개발 서버. 저장하면 화면에 바로 반영(HMR) | `/api/*` → `http://127.0.0.1:8000` 프록시 ([vite.config.ts](vite.config.ts)) |
-| `npm run build` | `tsc --noEmit`으로 타입 검사 후 `vite build` → `dist/index.html`, `dist/assets/index-[hash].js·css` | — |
+| `npm run build` | `tsc --noEmit`으로 타입 검사 후 `vite build` → `dist/index.html`, `dist/assets/index-[hash].js·css`. `package.json`의 버전을 `dist/version`에 기록 | — |
 | `npm run preview` | `dist/`를 그대로 서빙 | dev와 같은 프록시 |
 
 - dev·preview는 **Rocket 서버가 8000번에서 실행 중이어야** 데이터가 보입니다(`cd ../server && cargo run`).
@@ -121,7 +121,7 @@ web/
 **계좌와 보유 종목**
 
 - 계좌 목록은 원화 평가액, 전체 포트폴리오 대비 비중, 보유 건수를 보여 줍니다. 보유 건수를 누르면 해당 계좌의 보유 종목이 열립니다.
-- 본인의 계좌를 추가할 수 있으며, 삭제는 보유 잔고가 없는 계좌에서 가능합니다.
+- 본인의 계좌를 추가하거나 삭제할 수 있습니다. 보유 잔고가 있는 계좌는 삭제 전에 경고를 표시하며, 확인하면 해당 계좌의 보유 잔고도 함께 삭제됩니다.
 - 보유 종목 화면은 잔고 표와 모니터링·목표 종목 표를 보여 줍니다.
 
 - 필터: 자산군, 주 섹터, 소유자, 계좌(등록된 계좌가 있을 때, '계좌 미지정' 포함) 선택 + 검색어. 검색은 종목명·티커·메모·**태그**에서 찾습니다

@@ -5,13 +5,14 @@ use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use reqwest::Url;
 use rocket::form::{self, Form, FromForm};
 use rocket::http::{Cookie, CookieJar, Status};
-use rocket::response::{Redirect, content::RawHtml, status::Custom};
+use rocket::response::{self, Redirect, Responder, content::RawHtml, status::Custom};
 use rocket::serde::json::{Json, Value, json};
-use rocket::{Route, State, get, post, routes};
+use rocket::{Request, Route, State, get, post, routes};
 use sea_orm::{ConnectionTrait, DatabaseConnection, TransactionTrait};
 use serde::Deserialize;
 
 use crate::auth::{self, HttpError, User, hash, random, sql};
+use crate::mcp_auth_log::AuthLog;
 use crate::web::AppConfig;
 
 pub(crate) const PENDING_COOKIE: &str = "stock_mcp_oauth_request";
@@ -23,11 +24,18 @@ const ACCESS_LIFETIME: i64 = 3600;
 const REFRESH_LIFETIME: i64 = 30 * 86400;
 const GRANT_TYPES: [&str; 2] = ["authorization_code", "refresh_token"];
 
-type OAuthError = Custom<Json<Value>>;
+struct OAuthError(Status, &'static str);
 type OAuthResult<T> = std::result::Result<T, OAuthError>;
 
-fn oauth_error(status: Status, error: &str) -> OAuthError {
-    Custom(status, Json(json!({"error": error})))
+impl<'r> Responder<'r, 'static> for OAuthError {
+    fn respond_to(self, req: &'r Request<'_>) -> response::Result<'static> {
+        AuthLog::for_request(req).oauth_error.get_or_init(|| self.1);
+        Custom(self.0, Json(json!({"error": self.1}))).respond_to(req)
+    }
+}
+
+fn oauth_error(status: Status, error: &'static str) -> OAuthError {
+    OAuthError(status, error)
 }
 
 fn internal(error: impl std::fmt::Display) -> OAuthError {
@@ -184,38 +192,53 @@ fn scope_allowed(scope: Option<&str>) -> bool {
 async fn register(
     cfg: &State<AppConfig>,
     db: &State<DatabaseConnection>,
+    log: &AuthLog,
     input: Result<Json<Registration>, rocket::serde::json::Error<'_>>,
 ) -> OAuthResult<Custom<Json<Value>>> {
     enabled(cfg)?;
     let input = input
         .map_err(|_| oauth_error(Status::BadRequest, "invalid_client_metadata"))?
         .into_inner();
-    if input.redirect_uris.is_empty()
-        || input.redirect_uris.len() > 8
-        || !input
-            .redirect_uris
-            .iter()
-            .all(|uri| redirect_policy(uri, cfg).is_some())
+    if input.redirect_uris.is_empty() || input.redirect_uris.len() > 8 {
+        log.reason("invalid_redirect_count");
+        return Err(oauth_error(Status::BadRequest, "invalid_redirect_uri"));
+    }
+    log.registered_callbacks(&input.redirect_uris);
+    if !input
+        .redirect_uris
+        .iter()
+        .all(|uri| redirect_policy(uri, cfg).is_some())
     {
         return Err(oauth_error(Status::BadRequest, "invalid_redirect_uri"));
     }
     let grants = input
         .grant_types
         .unwrap_or_else(|| vec!["authorization_code".into()]);
-    if input
+    let invalid_metadata = if input
         .token_endpoint_auth_method
         .as_deref()
         .is_some_and(|method| method != "none")
-        || input
-            .response_types
-            .as_deref()
-            .is_some_and(|types| types != ["code"])
-        || !grants.iter().any(|grant| grant == "authorization_code")
+    {
+        Some("unsupported_client_auth_method")
+    } else if input
+        .response_types
+        .as_deref()
+        .is_some_and(|types| types != ["code"])
+    {
+        Some("unsupported_response_types")
+    } else if !grants.iter().any(|grant| grant == "authorization_code")
         || !grants
             .iter()
             .all(|grant| GRANT_TYPES.contains(&grant.as_str()))
-        || !scope_allowed(input.scope.as_deref())
     {
+        Some("invalid_grant_types")
+    } else if !scope_allowed(input.scope.as_deref()) {
+        Some("invalid_scope")
+    } else {
+        None
+    };
+    if let Some(reason) = invalid_metadata {
+        log.reason(reason);
         return Err(oauth_error(Status::BadRequest, "invalid_client_metadata"));
     }
     let id = random().map_err(internal)?;
@@ -231,6 +254,8 @@ async fn register(
     ))
     .await
     .map_err(internal)?;
+    log.client(&id);
+    log.reason("registered");
     Ok(Custom(
         Status::Created,
         Json(json!({
@@ -277,10 +302,13 @@ async fn authorize(
     cfg: &State<AppConfig>,
     db: &State<DatabaseConnection>,
     jar: &CookieJar<'_>,
+    log: &AuthLog,
     input: form::Result<'_, Authorization<'_>>,
 ) -> OAuthResult<Redirect> {
     let issuer = enabled(cfg)?;
     let input = input.map_err(|_| oauth_error(Status::BadRequest, "invalid_request"))?;
+    log.client(input.client_id);
+    log.callback(input.redirect_uri);
     let redirects = db
         .query_one_raw(sql(
             db,
@@ -293,9 +321,11 @@ async fn authorize(
     let registered: String = redirects.try_get("", "redirect_uris").map_err(internal)?;
     let registered: Vec<String> = serde_json::from_str(&registered).map_err(internal)?;
     let Some(policy) = redirect_policy(input.redirect_uri, cfg) else {
+        log.reason("redirect_not_allowed");
         return Err(oauth_error(Status::BadRequest, "invalid_request"));
     };
     if !registered.iter().any(|uri| uri == input.redirect_uri) {
+        log.reason("redirect_not_registered");
         return Err(oauth_error(Status::BadRequest, "invalid_request"));
     }
     if input.state.is_some_and(|state| state.len() > 1024) {
@@ -323,6 +353,7 @@ async fn authorize(
         if policy == RedirectPolicy::Dynamic {
             return Err(oauth_error(Status::BadRequest, error));
         }
+        log.oauth_error.get_or_init(|| error);
         return authorization_redirect(input.redirect_uri, &issuer, input.state, ("error", error))
             .map_err(internal);
     }
@@ -440,13 +471,16 @@ async fn submit_consent(
     db: &State<DatabaseConnection>,
     jar: &CookieJar<'_>,
     user: User,
+    log: &AuthLog,
     input: Form<Consent<'_>>,
 ) -> OAuthResult<Redirect> {
     let request = pending(cfg, db, jar).await?;
     if input.csrf != request.cookie {
+        log.reason("csrf_mismatch");
         return Err(oauth_error(Status::Forbidden, "invalid_request"));
     }
     if !input.approve {
+        log.reason("consent_declined");
         return deny(cfg, db, jar, request, true).await;
     }
     let issuer = enabled(cfg)?;
@@ -577,20 +611,30 @@ fn valid_verifier(verifier: &str) -> bool {
 async fn token(
     cfg: &State<AppConfig>,
     db: &State<DatabaseConnection>,
+    log: &AuthLog,
     input: Result<Form<TokenRequest<'_>>, form::Errors<'_>>,
 ) -> OAuthResult<Json<Value>> {
     let issuer = enabled(cfg)?;
-    let input = input.map_err(|_| oauth_error(Status::BadRequest, "invalid_request"))?;
+    let input = input.map_err(|_| {
+        log.reason("malformed_token_request");
+        oauth_error(Status::BadRequest, "invalid_request")
+    })?;
+    log.client(input.client_id);
+    log.grant_type.get_or_init(|| match input.grant_type {
+        "authorization_code" => "authorization_code",
+        "refresh_token" => "refresh_token",
+        _ => "other",
+    });
     let resource = format!("{issuer}/mcp");
     if !scope_allowed(input.scope) {
         return Err(oauth_error(Status::BadRequest, "invalid_scope"));
     }
     match input.grant_type {
         "authorization_code" if input.resource == [resource.as_str()] => {
-            exchange_code(cfg, db, &resource, &input).await
+            exchange_code(cfg, db, &resource, &input, log).await
         }
         "refresh_token" if input.resource.is_empty() || input.resource == [resource.as_str()] => {
-            refresh(db, &resource, &input).await
+            refresh(db, &resource, &input, log).await
         }
         "authorization_code" | "refresh_token" => {
             Err(oauth_error(Status::BadRequest, "invalid_target"))
@@ -604,17 +648,22 @@ async fn exchange_code(
     db: &DatabaseConnection,
     resource: &str,
     input: &TokenRequest<'_>,
+    log: &AuthLog,
 ) -> OAuthResult<Json<Value>> {
     let (Some(code), Some(redirect), Some(verifier)) =
         (input.code, input.redirect_uri, input.code_verifier)
     else {
+        log.reason("missing_code_exchange_fields");
         return Err(oauth_error(Status::BadRequest, "invalid_request"));
     };
+    log.callback(redirect);
     if !valid_verifier(verifier) || redirect_policy(redirect, cfg).is_none() {
+        log.reason("invalid_verifier_or_redirect");
         return Err(invalid_grant());
     }
 
     let code_hash = hash(code);
+    log.grant(&code_hash);
     let at = now();
     let tokens = Tokens::new()?;
     db.execute_raw(sql(
@@ -640,7 +689,7 @@ async fn exchange_code(
         code_binding.clone(),
     )).await.map_err(internal)?;
     if consumed.rows_affected() != 1 {
-        txn.execute_raw(sql(db,
+        let removed = txn.execute_raw(sql(db,
             "DELETE FROM mcp_oauth_tokens WHERE grant_id IN (
                 SELECT code_hash FROM mcp_oauth_requests WHERE code_hash=? AND client_id=? AND redirect_uri=?
                 AND challenge=? AND resource=? AND expires>? AND used=TRUE
@@ -648,6 +697,11 @@ async fn exchange_code(
             code_binding,
         )).await.map_err(internal)?;
         txn.commit().await.map_err(internal)?;
+        log.reason(if removed.rows_affected() > 0 {
+            "code_reused_grant_revoked"
+        } else {
+            "code_invalid_expired_or_unbound"
+        });
         return Err(invalid_grant());
     }
     let client = txn
@@ -673,6 +727,13 @@ async fn exchange_code(
          (at + refresh_lifetime).into(), code_hash.into()],
     )).await.map_err(internal)?;
     txn.commit().await.map_err(internal)?;
+    log.access_expires.get_or_init(|| at + ACCESS_LIFETIME);
+    if refresh_enabled {
+        log.refresh_expires.get_or_init(|| at + refresh_lifetime);
+        log.reason("issued");
+    } else {
+        log.reason("issued_without_refresh");
+    }
     Ok(tokens.response(ACCESS_LIFETIME, refresh_enabled))
 }
 
@@ -680,12 +741,12 @@ async fn refresh(
     db: &DatabaseConnection,
     resource: &str,
     input: &TokenRequest<'_>,
+    log: &AuthLog,
 ) -> OAuthResult<Json<Value>> {
-    let old = hash(
-        input
-            .refresh_token
-            .ok_or_else(|| oauth_error(Status::BadRequest, "invalid_request"))?,
-    );
+    let old = hash(input.refresh_token.ok_or_else(|| {
+        log.reason("missing_refresh_token");
+        oauth_error(Status::BadRequest, "invalid_request")
+    })?);
     let at = now();
     let tokens = Tokens::new()?;
     let txn = db.begin().await.map_err(internal)?;
@@ -706,21 +767,49 @@ async fn refresh(
     let previous = txn
         .query_one_raw(sql(
             db,
-            "SELECT grant_id,refresh_expires FROM mcp_oauth_tokens
-         WHERE refresh_hash=? AND client_id=? AND resource=? AND refresh_expires>?",
-            [
-                old.clone().into(),
-                input.client_id.into(),
-                resource.into(),
-                at.into(),
-            ],
+            "SELECT t.grant_id,t.refresh_expires,t.used,t.client_id=? AS client_matches,
+                    t.resource=? AS resource_matches,c.redirect_uris
+             FROM mcp_oauth_tokens t JOIN mcp_oauth_clients c ON c.id=t.client_id WHERE t.refresh_hash=?",
+            [input.client_id.into(), resource.into(), old.clone().into()],
         ))
         .await
         .map_err(internal)?
-        .ok_or_else(invalid_grant)?;
+        .ok_or_else(|| {
+            log.reason("refresh_token_unknown");
+            invalid_grant()
+        })?;
+    let grant: String = previous.try_get("", "grant_id").map_err(internal)?;
+    let expires: i64 = previous.try_get("", "refresh_expires").map_err(internal)?;
+    if let Ok(uris) = previous.try_get::<String>("", "redirect_uris")
+        && let Ok(uris) = serde_json::from_str::<Vec<String>>(&uris)
+    {
+        log.registered_callbacks(&uris);
+    }
+    log.grant(&grant);
+    log.refresh_expires.get_or_init(|| expires);
     if rotated.rows_affected() == 0 {
+        let reason = if !previous
+            .try_get::<bool>("", "client_matches")
+            .map_err(internal)?
+        {
+            Some("refresh_client_mismatch")
+        } else if !previous
+            .try_get::<bool>("", "resource_matches")
+            .map_err(internal)?
+        {
+            Some("refresh_resource_mismatch")
+        } else if expires <= at {
+            Some("refresh_token_expired")
+        } else if !previous.try_get::<bool>("", "used").map_err(internal)? {
+            Some("refresh_token_unavailable")
+        } else {
+            None
+        };
+        if let Some(reason) = reason {
+            log.reason(reason);
+            return Err(invalid_grant());
+        }
         // 사용한 갱신 토큰이 다시 제출되면 같은 연결에서 발급된 토큰을 모두 폐기한다.
-        let grant: String = previous.try_get("", "grant_id").map_err(internal)?;
         txn.execute_raw(sql(
             db,
             "DELETE FROM mcp_oauth_tokens WHERE grant_id=?",
@@ -729,9 +818,9 @@ async fn refresh(
         .await
         .map_err(internal)?;
         txn.commit().await.map_err(internal)?;
+        log.reason("refresh_reused_grant_revoked");
         return Err(invalid_grant());
     }
-    let expires: i64 = previous.try_get("", "refresh_expires").map_err(internal)?;
     let access_expires = (at + ACCESS_LIFETIME).min(expires);
     txn.execute_raw(sql(db,
         "INSERT INTO mcp_oauth_tokens
@@ -740,6 +829,8 @@ async fn refresh(
         [hash(&tokens.refresh).into(), hash(&tokens.access).into(), access_expires.into(), old.into()],
     )).await.map_err(internal)?;
     txn.commit().await.map_err(internal)?;
+    log.access_expires.get_or_init(|| access_expires);
+    log.reason("rotated");
     Ok(tokens.response(access_expires - at, true))
 }
 
@@ -757,9 +848,11 @@ struct Revocation<'r> {
 async fn revoke(
     cfg: &State<AppConfig>,
     db: &State<DatabaseConnection>,
+    log: &AuthLog,
     input: Form<Revocation<'_>>,
 ) -> OAuthResult<Status> {
     let issuer = enabled(cfg)?;
+    log.client(input.client_id);
     let token = hash(input.token);
     let row = db.query_one_raw(sql(db,
         "SELECT grant_id FROM mcp_oauth_tokens WHERE (refresh_hash=? OR access_hash=?) AND client_id=? AND resource=?",
@@ -767,6 +860,7 @@ async fn revoke(
     )).await.map_err(internal)?;
     if let Some(row) = row {
         let grant: String = row.try_get("", "grant_id").map_err(internal)?;
+        log.grant(&grant);
         db.execute_raw(sql(
             db,
             "DELETE FROM mcp_oauth_tokens WHERE grant_id=?",
@@ -774,6 +868,9 @@ async fn revoke(
         ))
         .await
         .map_err(internal)?;
+        log.reason("revoked");
+    } else {
+        log.reason("token_unknown_or_unbound");
     }
     Ok(Status::Ok)
 }
@@ -782,24 +879,40 @@ pub(crate) async fn user(
     cfg: &AppConfig,
     db: &DatabaseConnection,
     token: &str,
+    log: &AuthLog,
 ) -> Result<Option<User>> {
     let Some(issuer) = issuer(cfg) else {
+        log.reason("oauth_disabled");
         return Ok(None);
     };
-    db.query_one_raw(sql(
+    let at = now();
+    let row = db.query_one_raw(sql(
         db,
-        "SELECT u.*,p.id AS portfolio_id FROM mcp_oauth_tokens t JOIN users u ON u.id=t.user_id
+        "SELECT u.*,p.id AS portfolio_id,t.client_id,t.grant_id,t.access_expires,t.used,t.resource=? AS resource_matches
+         FROM mcp_oauth_tokens t JOIN users u ON u.id=t.user_id
          JOIN portfolios p ON p.user_id=u.id
-         WHERE t.access_hash=? AND t.resource=? AND t.access_expires>? AND t.used=FALSE",
-        [
-            hash(token).into(),
-            format!("{issuer}/mcp").into(),
-            now().into(),
-        ],
-    ))
-    .await?
-    .map(User::from_row)
-    .transpose()
+         WHERE t.access_hash=?",
+        [format!("{issuer}/mcp").into(), hash(token).into()],
+    )).await?;
+    let Some(row) = row else {
+        log.reason("access_token_unknown");
+        return Ok(None);
+    };
+    let expires: i64 = row.try_get("", "access_expires")?;
+    let reason = if !row.try_get::<bool>("", "resource_matches")? {
+        "access_resource_mismatch"
+    } else if row.try_get::<bool>("", "used")? {
+        "access_token_rotated"
+    } else if expires <= at {
+        "access_token_expired"
+    } else {
+        return Ok(Some(User::from_row(row)?));
+    };
+    log.reason(reason);
+    log.client(&row.try_get::<String>("", "client_id")?);
+    log.grant(&row.try_get::<String>("", "grant_id")?);
+    log.access_expires.get_or_init(|| expires);
+    Ok(None)
 }
 
 pub(crate) fn routes() -> Vec<Route> {
