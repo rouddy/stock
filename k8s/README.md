@@ -20,7 +20,7 @@
    (umask 077; cp -n k8s/setup/secret.env.example k8s/setup/secret.env)
    ```
 
-4. CircleCI의 성공한 `master` 워크플로에서 **build-web → Artifacts → web/stock-web_<버전>.zip**을 내려받습니다. ZIP 루트에는 `index.html`과 `assets/`가 있습니다. 아래 예의 파일명을 내려받은 버전으로 바꿉니다.
+4. CircleCI의 성공한 `master` 워크플로에서 **build-web → Artifacts → web/stock-web_<버전>.zip**을 내려받습니다. ZIP 루트에는 `index.html`, `assets/`, `version`이 있습니다. 아래 예의 파일명을 내려받은 버전으로 바꿉니다.
 5. 연결된 클러스터를 확인하고 Secret을 등록한 뒤, 웹 ZIP을 먼저 배포하고 서버를 시작합니다. 노드에서 Longhorn의 ReadWriteMany(NFSv4) 볼륨을 마운트할 수 있어야 합니다.
 
    ```bash
@@ -96,7 +96,9 @@ curl -fsS https://stock.ster.pe.kr/ -o /dev/null
 
 ## CircleCI 빌드와 이미지 게시
 
-CircleCI에 `rouddy/stock` GitHub 저장소를 연결하고 GitHub 푸시 트리거를 설정합니다. 프로젝트 환경 변수 `DOCKERHUB_TOKEN`에는 `rouddy` 계정의 쓰기 권한이 있는 Docker Hub 액세스 토큰을 등록합니다. 빌드는 `master` 브랜치에서만 실행합니다. `web/package.json`의 `version`을 읽어 React 빌드 결과를 `stock-web_{version}.zip`으로 묶고 빌드 잡의 **Artifacts**에 저장합니다.
+CircleCI에 `rouddy/stock` GitHub 저장소를 연결하고 GitHub 푸시 트리거를 설정합니다. 프로젝트 환경 변수 `DOCKERHUB_TOKEN`에는 `rouddy` 계정의 쓰기 권한이 있는 Docker Hub 액세스 토큰을 등록합니다. 빌드는 `master` 브랜치에서만 실행합니다.
+
+`build-web`은 [운영 웹 버전](https://stock.ster.pe.kr/version)을 조회해 `web/package.json`의 `version`과 같으면 빌드와 ZIP 생성을 건너뜁니다. 버전이 다르거나 조회에 실패하면 `npm run build`를 실행하고 결과를 `stock-web_{version}.zip`으로 묶어 **Artifacts**에 저장합니다. 빌드가 `dist/version`에 기록한 버전은 ZIP에 포함되며, 배포 후 `/version`에서 조회할 수 있습니다. 이전 ZIP에 `version` 파일이 없으면 해당 배포가 활성화된 동안 CI는 빌드를 실행합니다.
 
 Docker Hub에는 `linux/amd64`와 `linux/arm64` 이미지를 `rouddy/stock:<version>` 태그 하나로 게시합니다. 태그는 `server/Cargo.toml`의 `[package].version`을 사용하며, 이미 게시된 서버 태그는 건너뜁니다. 서버 변경을 릴리스할 때는 Cargo 패키지 버전과 잠금 파일을 함께 갱신합니다. CI에서 게시한 이미지를 배포하려면 `app/kustomization.yaml`의 `newTag`에 이 버전을 넣고 `k8s/scripts/deploy.sh`를 실행합니다.
 

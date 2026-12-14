@@ -46,7 +46,7 @@ npm run preview      # 빌드 결과 미리보기 http://localhost:4173
 | 명령 | 하는 일 | API 연결 |
 |---|---|---|
 | `npm run dev` | Vite 개발 서버. 저장하면 화면에 바로 반영(HMR) | `/api/*` → `http://127.0.0.1:8000` 프록시 ([vite.config.ts](vite.config.ts)) |
-| `npm run build` | `tsc --noEmit`으로 타입 검사 후 `vite build` → `dist/index.html`, `dist/assets/index-[hash].js·css` | — |
+| `npm run build` | `tsc --noEmit`으로 타입 검사 후 `vite build` → `dist/index.html`, `dist/assets/index-[hash].js·css`. `package.json`의 버전을 `dist/version`에 기록 | — |
 | `npm run preview` | `dist/`를 그대로 서빙 | dev와 같은 프록시 |
 
 - dev·preview는 **Rocket 서버가 8000번에서 실행 중이어야** 데이터가 보입니다(`cd ../server && cargo run`).

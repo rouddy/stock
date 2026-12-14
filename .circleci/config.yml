@@ -38,12 +38,21 @@ jobs:
     steps:
       - checkout
       - run:
-          name: Build and archive web assets
+          name: Build and archive web assets if needed
           command: |
+            web_version="$(node -p 'require("./web/package.json").version')"
+            if deployed_version="$(curl --fail --silent --show-error --connect-timeout 5 --max-time 10 \
+              --header 'Cache-Control: no-cache' https://stock.ster.pe.kr/version)" && \
+              [[ "$deployed_version" == "$web_version" ]]; then
+              echo "Web version $web_version is already deployed. Skipping the build."
+              circleci-agent step halt
+              exit 0
+            fi
+
             npm --prefix web ci
             npm --prefix web run build
             test -s web/dist/index.html
-            web_version="$(node -p 'require("./web/package.json").version')"
+            test "$(cat web/dist/version)" = "$web_version"
             mkdir -p artifacts/web-archive
             (cd web/dist && zip -qr "../../artifacts/web-archive/stock-web_$web_version.zip" .)
       - store_artifacts:
