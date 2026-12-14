@@ -1177,7 +1177,6 @@ mod tests {
             .await;
         assert_eq!(res.status(), Status::Ok);
         let h_body: Value = serde_json::from_str(&res.into_string().await.unwrap()).unwrap();
-        let holding_id = h_body["saved"][0]["id"].as_i64().unwrap();
         assert_eq!(h_body["saved"][0]["value_krw"], 7_000_000.0);
 
         // 5) 시세 재평가 (POST /api/market-data, symbol 기준)
@@ -1192,33 +1191,60 @@ mod tests {
         let md_body: Value = serde_json::from_str(&res.into_string().await.unwrap()).unwrap();
         assert_eq!(md_body["total_value_krw"], 7_700_000.0);
 
-        // 6) 보유 중일 때는 종목 삭제·계좌 삭제 모두 거부
+        // 6) 보유 중인 종목은 삭제 거부
         let bad_del_stock = client
             .delete(format!("/api/stocks/{stock_id}"))
             .cookie(session.clone())
             .dispatch()
             .await;
         assert_eq!(bad_del_stock.status(), Status::BadRequest);
-        let bad_del_acc = client
-            .delete(format!("/api/accounts/{acc_id}"))
+
+        // 7) 계좌를 삭제하면 해당 잔고만 삭제되고 같은 종목의 계좌 미지정 잔고는 유지
+        let res = client
+            .post("/api/holdings")
             .cookie(session.clone())
+            .header(ContentType::JSON)
+            .body(json!({ "holdings": [{ "stock_id": stock_id, "market_value": 100_000.0 }] }).to_string())
             .dispatch()
             .await;
-        assert_eq!(bad_del_acc.status(), Status::BadRequest);
+        assert_eq!(res.status(), Status::Ok);
+        let unassigned: Value = serde_json::from_str(&res.into_string().await.unwrap()).unwrap();
+        let unassigned_id = unassigned["saved"][0]["id"].as_i64().unwrap();
 
-        // 7) 보유 잔고 삭제 (DELETE /api/holdings/<id>) → 계좌 삭제 & 종목 삭제 모두 성공
+        let ok_del_acc = client
+            .delete("/api/accounts")
+            .cookie(session.clone())
+            .header(ContentType::JSON)
+            .body(json!({ "ids": [acc_id] }).to_string())
+            .dispatch()
+            .await;
+        assert_eq!(ok_del_acc.status(), Status::Ok);
+
+        let res = client
+            .post("/api/graphql")
+            .cookie(session.clone())
+            .header(ContentType::JSON)
+            .body(json!({
+                "query": "{ accounts { id } holdings { id stockId accountId valueKrw } summary { totalValue } }"
+            }).to_string())
+            .dispatch()
+            .await;
+        assert_eq!(res.status(), Status::Ok);
+        let result: Value = serde_json::from_str(&res.into_string().await.unwrap()).unwrap();
+        assert_eq!(result["data"]["accounts"], json!([]));
+        assert_eq!(
+            result["data"]["holdings"],
+            json!([{ "id": unassigned_id, "stockId": stock_id, "accountId": null, "valueKrw": 100_000.0 }])
+        );
+        assert_eq!(result["data"]["summary"]["totalValue"], 100_000.0);
+
+        // 8) 남은 보유 잔고를 삭제하면 종목 삭제 성공
         let ok_del_h = client
-            .delete(format!("/api/holdings/{holding_id}"))
+            .delete(format!("/api/holdings/{unassigned_id}"))
             .cookie(session.clone())
             .dispatch()
             .await;
         assert_eq!(ok_del_h.status(), Status::Ok);
-        let ok_del_acc = client
-            .delete(format!("/api/accounts/{acc_id}"))
-            .cookie(session.clone())
-            .dispatch()
-            .await;
-        assert_eq!(ok_del_acc.status(), Status::Ok);
         let ok_del_stock = client
             .delete(format!("/api/stocks/{stock_id}"))
             .cookie(session.clone())

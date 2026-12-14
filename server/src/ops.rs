@@ -940,34 +940,20 @@ async fn upsert_account(db: &PortfolioDb<DatabaseTransaction>, input: AccountInp
     }
 }
 
-/// 보유 잔고가 남아 있는 계좌는 지울 수 없다 (먼저 보유 내역의 account_id를 바꾸거나 비운다)
+/// 계좌와 연결된 보유 잔고를 함께 삭제한다.
 pub async fn delete_accounts(db: &PortfolioDb, ids: &[i64]) -> Result<Vec<String>> {
     if ids.is_empty() {
         bail!("ids 배열이 비어 있습니다");
     }
     let txn = db.begin_write().await?;
-    let stocks = model::load_stocks(&txn).await?;
     let mut deleted = Vec::new();
     for &id in ids {
         let a = model::load_account(&txn, id).await?.ok_or_else(|| anyhow!("id={id} 계좌가 없습니다"))?;
-        let used_rows = holding::Entity::find().filter(holding::Column::PortfolioId.eq(txn.id)).filter(holding::Column::AccountId.eq(id)).all(&txn.conn).await?;
-        if !used_rows.is_empty() {
-            let names: Vec<String> = used_rows
-                .iter()
-                .map(|h| {
-                    stocks
-                        .iter()
-                        .find(|s| s.id == h.stock_id)
-                        .map(|s| s.name.clone())
-                        .unwrap_or_else(|| format!("holding#{}", h.id))
-                })
-                .collect();
-            bail!(
-                "계좌 '{}'에 보유 잔고가 있어 삭제할 수 없습니다: {}. 먼저 보유 내역의 계좌를 변경하거나 삭제하세요",
-                a.label(),
-                names.join(", ")
-            );
-        }
+        holding::Entity::delete_many()
+            .filter(holding::Column::PortfolioId.eq(txn.id))
+            .filter(holding::Column::AccountId.eq(id))
+            .exec(&txn.conn)
+            .await?;
         account::Entity::delete_by_id((txn.id, id)).exec(&txn.conn).await?;
         deleted.push(format!("{} (id={id})", a.label()));
     }
