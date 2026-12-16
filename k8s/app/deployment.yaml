@@ -90,6 +90,12 @@ spec:
               mountPath: /data
             - name: tmp
               mountPath: /tmp
+            - name: broker-ca
+              mountPath: /run/stock-broker-ca
+              readOnly: true
+            - name: broker-auth
+              mountPath: /run/stock-broker-auth
+              readOnly: true
           startupProbe:
             httpGet:
               path: /api/health
@@ -126,3 +132,14 @@ spec:
         - name: tmp
           emptyDir:
             sizeLimit: 128Mi
+        - name: broker-ca
+          secret:
+            secretName: stock-broker-ca
+            optional: true
+            items:
+              - key: tls.crt
+                path: ca.crt
+        - name: broker-auth
+          secret:
+            secretName: stock-broker-worker-auth
+            optional: true

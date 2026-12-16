@@ -1,6 +1,7 @@
 //! 원장별 연결 설정과 자동·수동 동기화.
 mod brokers;
 mod market;
+mod worker;
 pub use market::Session as QuoteSession;
 
 use std::{collections::BTreeMap, sync::Arc, time::Duration};

@@ -7,6 +7,7 @@ resources:
   - service.yaml
   - ingress.yaml
   - middleware.yaml
+  - broker-worker.yaml
 
 configMapGenerator:
   - name: stock-config
@@ -14,6 +15,12 @@ configMapGenerator:
       - ROCKET_PUBLIC_URL=https://stock.ster.pe.kr
       - ROCKET_MCP_ALLOWED_ORIGINS=["https://stock.ster.pe.kr","https://chatgpt.com"]
       - ROCKET_MCP_OAUTH_ALLOW_DYNAMIC_REDIRECTS=true
+      - STOCK_BROKER_WORKER_URL=https://stock-broker-worker.stock.svc:8443
+      - STOCK_BROKER_WORKER_CA_FILE=/run/stock-broker-ca/ca.crt
+      - STOCK_BROKER_WORKER_TOKEN_FILE=/run/stock-broker-auth/token
+  - name: stock-broker-runner
+    files:
+      - broker-worker.mjs
 
 images:
   - name: stock-server
