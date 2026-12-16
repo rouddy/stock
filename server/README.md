@@ -143,7 +143,9 @@ MySQL은 8.0.16 이상을 지원합니다. DB 준비, 이관에 필요한 권한
 
 #### Oh-My-Stock-MCP 실행 준비
 
-Node.js와 upstream의 잠금 파일을 사용해 같은 서버에서 빌드합니다. 브라우저 로그인 증권사를 사용한다면 Playwright Chromium과 OS 의존성도 설치합니다. 컨테이너 배포에서는 실행 파일과 런타임을 서버 컨테이너에 제공해야 합니다.
+Kubernetes 배포는 [내부 증권사 워커](../k8s/README.md#증권사-조회-워커)를 사용합니다. 다른 환경에서 워커에 연결할 때는 `STOCK_BROKER_WORKER_URL`에 내부 HTTPS 주소를, `STOCK_BROKER_WORKER_CA_FILE`과 `STOCK_BROKER_WORKER_TOKEN_FILE`에 워커 CA 인증서와 공유 토큰의 파일 경로를 지정합니다.
+
+서버에서 MCP 프로세스를 직접 실행하려면 아래 명령으로 실행 파일과 브라우저를 준비하고 워커 URL을 생략합니다.
 
 ```bash
 git clone https://github.com/rootnix/oh-my-stock-mcp.git
@@ -151,11 +153,11 @@ cd oh-my-stock-mcp
 git checkout 192756885b2eb8a81a1029744130dc977179ac59
 npm ci
 npm run build
-npx playwright install chromium
+npx playwright install --with-deps chromium
 export STOCK_BROKER_MCP_ENTRY="$PWD/dist/index.js"
 ```
 
-`STOCK_BROKER_MCP_ENTRY`를 stock 서버 프로세스 환경에 지정합니다. 기존 브라우저 세션을 쓰려면 upstream의 증권사별 `auth:*` 명령을 실행할 때 `STOCK_MCP_DATA_DIR`를 대상 원장의 `<DB 경로>.brokers`로 설정합니다. SQLite 개인 원장의 세션 디렉터리는 `<기본 DB>.members/<portfolio_key>.db.brokers`입니다. MySQL은 키 보관 디렉터리 아래의 DB 이름을 같은 방식으로 사용합니다. 세션 디렉터리에는 인증 토큰과 잔고 조회 자료가 저장될 수 있으므로 접근을 제한합니다. [Upstream 실행·세션 안내](https://github.com/rootnix/oh-my-stock-mcp#readme)
+서버 바이너리를 직접 실행할 때는 `STOCK_BROKER_MCP_ENTRY`를 stock 서버 프로세스 환경에 지정합니다. 기존 브라우저 세션을 쓰려면 upstream의 증권사별 `auth:*` 명령을 실행할 때 `STOCK_MCP_DATA_DIR`를 대상 원장의 `<DB 경로>.brokers`로 설정합니다. SQLite 개인 원장의 세션 디렉터리는 `<기본 DB>.members/<portfolio_key>.db.brokers`입니다. MySQL은 키 보관 디렉터리 아래의 DB 이름을 같은 방식으로 사용합니다. 세션 디렉터리에는 인증 토큰과 잔고 조회 자료가 저장될 수 있으므로 접근을 제한합니다. [Upstream 실행·세션 안내](https://github.com/rootnix/oh-my-stock-mcp#readme)
 
 #### 하나은행 승인 명세 지정
 

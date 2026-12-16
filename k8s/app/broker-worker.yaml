@@ -1,0 +1,173 @@
+apiVersion: cert-manager.io/v1
+kind: Issuer
+metadata:
+  name: stock-broker-selfsigned
+spec:
+  selfSigned: {}
+---
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: stock-broker-ca
+spec:
+  secretName: stock-broker-ca
+  commonName: stock-broker-ca
+  isCA: true
+  duration: 87600h
+  privateKey:
+    algorithm: ECDSA
+    size: 256
+    rotationPolicy: Never
+  issuerRef:
+    name: stock-broker-selfsigned
+    kind: Issuer
+---
+apiVersion: cert-manager.io/v1
+kind: Issuer
+metadata:
+  name: stock-broker-ca
+spec:
+  ca:
+    secretName: stock-broker-ca
+---
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: stock-broker-worker-tls
+spec:
+  secretName: stock-broker-worker-tls
+  dnsNames:
+    - stock-broker-worker.stock.svc
+  usages:
+    - server auth
+  privateKey:
+    algorithm: ECDSA
+    size: 256
+    rotationPolicy: Always
+  issuerRef:
+    name: stock-broker-ca
+    kind: Issuer
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: stock-broker-worker
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: stock
+      app.kubernetes.io/component: broker-worker
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: stock
+        app.kubernetes.io/component: broker-worker
+    spec:
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      nodeSelector:
+        kubernetes.io/arch: amd64
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        fsGroupChangePolicy: OnRootMismatch
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: broker-worker
+          image: ghcr.io/rootnix/oh-my-stock-mcp@sha256:eb756a6f3e42691eaf2a06f1cddf684f84358876021ec4976f9da92117c04094
+          imagePullPolicy: IfNotPresent
+          command: ["node", "/runner/broker-worker.mjs"]
+          ports:
+            - name: https
+              containerPort: 8443
+          readinessProbe:
+            httpGet:
+              scheme: HTTPS
+              path: /health
+              port: https
+          livenessProbe:
+            httpGet:
+              scheme: HTTPS
+              path: /health
+              port: https
+          resources:
+            requests:
+              cpu: 100m
+              memory: 256Mi
+            limits:
+              memory: 512Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+          volumeMounts:
+            - name: runner
+              mountPath: /runner
+              readOnly: true
+            - name: tls
+              mountPath: /run/stock-tls
+              readOnly: true
+            - name: auth
+              mountPath: /run/stock-auth
+              readOnly: true
+            - name: sessions
+              mountPath: /data
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: runner
+          configMap:
+            name: stock-broker-runner
+        - name: tls
+          secret:
+            secretName: stock-broker-worker-tls
+        - name: auth
+          secret:
+            secretName: stock-broker-worker-auth
+        - name: sessions
+          persistentVolumeClaim:
+            claimName: stock-broker-sessions
+        - name: tmp
+          emptyDir:
+            sizeLimit: 256Mi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: stock-broker-worker
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: stock
+    app.kubernetes.io/component: broker-worker
+  ports:
+    - name: https
+      port: 8443
+      targetPort: https
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: stock-broker-worker
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: stock
+      app.kubernetes.io/component: broker-worker
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: stock
+              app.kubernetes.io/component: server
+      ports:
+        - protocol: TCP
+          port: 8443

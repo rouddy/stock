@@ -18,7 +18,7 @@ use tokio::{
 use super::{
     Fields, kst,
     market::{kb_domestic_price, number},
-    sealed_credentials,
+    sealed_credentials, worker,
 };
 use crate::{
     family::Store,
@@ -421,60 +421,23 @@ fn account_error(error: &anyhow::Error) -> anyhow::Error {
     anyhow::anyhow!("계좌 스냅샷을 원장에 반영할 수 없습니다")
 }
 
-fn broker_command(
-    store: &Store,
-    provider: &str,
-    fields: &Fields,
-    sealed: &[u8],
-) -> Result<Command> {
-    let script = std::env::var_os("STOCK_BROKER_MCP_ENTRY")
-        .map(PathBuf::from)
-        .filter(|p| p.is_absolute() && p.is_file())
-        .context("서버에 Oh-My-Stock-MCP 실행 파일을 설정하세요")?;
-    std::fs::create_dir_all(&store.broker_dir)?;
-    let directory = store.broker_dir.canonicalize()?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o700))?;
-    }
-    let mut command = Command::new("node");
-    // API 키나 로그인 계정이 바뀌면 이전 토큰과 브라우저 세션을 재사용하지 않는다.
-    let directory = if fields.contains_key("app_key") || fields.contains_key("user_id") {
+fn credential_version(fields: &Fields, sealed: &[u8]) -> Option<String> {
+    (fields.contains_key("app_key") || fields.contains_key("user_id")).then(|| {
         use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
         use ring::digest::{SHA256, digest};
 
-        let identity = URL_SAFE_NO_PAD.encode(digest(&SHA256, sealed));
-        let directory = directory.join(format!("{provider}-{identity}"));
-        std::fs::create_dir_all(&directory)?;
-        directory
-    } else {
-        directory
-    };
-    command.arg(script).current_dir(&directory).env_clear();
-    for name in [
-        "PATH",
-        "HOME",
-        "PLAYWRIGHT_BROWSERS_PATH",
-        "NODE_EXTRA_CA_CERTS",
-        "BROWSER_EXECUTABLE_PATH",
-    ] {
-        if let Some(value) = std::env::var_os(name) {
-            command.env(name, value);
-        }
-    }
+        URL_SAFE_NO_PAD.encode(digest(&SHA256, sealed))
+    })
+}
+
+fn broker_environment(provider: &str, fields: &Fields) -> Fields {
     let prefix = provider.to_ascii_uppercase();
-    command
-        .env("STOCK_MCP_DATA_DIR", directory)
-        .env("BROWSER_HEADLESS", "true")
-        .env(
-            format!("{prefix}_AUTH_MODE"),
-            match provider {
-                "korsec" | "kiwoom" => "api",
-                _ if fields.contains_key("user_id") => "credentials",
-                _ => "manual_session",
-            },
-        );
+    let mode = match provider {
+        "korsec" | "kiwoom" => "api",
+        _ if fields.contains_key("user_id") => "credentials",
+        _ => "manual_session",
+    };
+    let mut environment = Fields::from([(format!("{prefix}_AUTH_MODE"), mode.into())]);
     for (key, suffix) in [
         ("app_key", "APP_KEY"),
         ("app_secret", "SECRET_KEY"),
@@ -492,10 +455,54 @@ fn broker_command(
         ("product_code", "ACCOUNT_PRODUCT_CODE"),
     ] {
         if let Some(value) = fields.get(key) {
-            command.env(format!("{prefix}_{suffix}"), value);
+            environment.insert(format!("{prefix}_{suffix}"), value.clone());
+        }
+    }
+    environment
+}
+
+fn broker_command(
+    store: &Store,
+    provider: &str,
+    version: Option<&str>,
+    environment: &Fields,
+) -> Result<Command> {
+    let script = std::env::var_os("STOCK_BROKER_MCP_ENTRY")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute() && p.is_file())
+        .context("서버에 Oh-My-Stock-MCP 실행 파일을 설정하세요")?;
+    std::fs::create_dir_all(&store.broker_dir)?;
+    let directory = store.broker_dir.canonicalize()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o700))?;
+    }
+    let directory = match version {
+        Some(version) => {
+            let path = directory.join(format!("{provider}-{version}"));
+            std::fs::create_dir_all(&path)?;
+            path
+        }
+        None => directory,
+    };
+    let mut command = Command::new("node");
+    command.arg(script).current_dir(&directory).env_clear();
+    for name in [
+        "PATH",
+        "HOME",
+        "PLAYWRIGHT_BROWSERS_PATH",
+        "NODE_EXTRA_CA_CERTS",
+        "BROWSER_EXECUTABLE_PATH",
+    ] {
+        if let Some(value) = std::env::var_os(name) {
+            command.env(name, value);
         }
     }
     command
+        .envs(environment)
+        .env("STOCK_MCP_DATA_DIR", directory)
+        .env("BROWSER_HEADLESS", "true")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -506,10 +513,10 @@ fn broker_command(
 async fn mcp_holdings(
     store: &Store,
     provider: &str,
-    fields: &Fields,
-    sealed: &[u8],
+    version: Option<&str>,
+    environment: &Fields,
 ) -> Result<Value> {
-    let mut child = broker_command(store, provider, fields, sealed)?
+    let mut child = broker_command(store, provider, version, environment)?
         .spawn()
         .context("Oh-My-Stock-MCP를 실행할 수 없습니다")?;
     let mut stdin = child
@@ -601,7 +608,12 @@ pub(super) async fn sync(store: &Store, provider: &str) -> Result<(usize, Vec<St
     if provider == "kb" {
         return kb_holdings(store, &fields).await;
     }
-    let data = mcp_holdings(store, provider, &fields, &sealed).await?;
+    let version = credential_version(&fields, &sealed);
+    let environment = broker_environment(provider, &fields);
+    let data = match worker::holdings(store.db.id, provider, version.as_deref(), &environment).await? {
+        Some(data) => data,
+        None => mcp_holdings(store, provider, version.as_deref(), &environment).await?,
+    };
     apply_mcp_holdings(store, provider, &fields, &data).await
 }
 

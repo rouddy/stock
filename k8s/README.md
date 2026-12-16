@@ -6,7 +6,7 @@
 |---|---|
 | `docker/` | 서버 이미지와 웹 ZIP에 쓰는 별도 빌드 스테이지가 있는 Dockerfile, 빌드 컨텍스트 허용 목록, 이미지 게시 스크립트 |
 | `app/` | Kustomize 구성, Deployment, Service, Ingress, Traefik Middleware |
-| `setup/` | `stock` 네임스페이스, Longhorn `stock-data`·`stock-web` PVC, Secret 환경 변수 예제 |
+| `setup/` | `stock` 네임스페이스, Longhorn 원장·웹·증권사 세션 PVC, Secret 환경 변수 예제 |
 | `scripts/` | Secret 등록, 서버·웹 배포, SQLite 원장 백업 |
 | `tools/` | 데이터 백업·복구 및 웹 ZIP 설치용 Pod |
 
@@ -59,6 +59,14 @@ curl -sSI https://stock.ster.pe.kr/mcp
 ```
 
 마지막 요청의 `401` 응답에 `WWW-Authenticate` 헤더와 OAuth 리소스 메타데이터 주소가 표시됩니다. 수동 토큰을 사용하는 클라이언트는 **설정 → MCP 토큰**에서 계정별 토큰을 발급받습니다.
+
+## 증권사 조회 워커
+
+Stock 서버의 자동 조회와 수동 `Sync`는 `stock-broker-worker` 내부 서비스에 원장별 보유종목 조회를 한 건씩 요청합니다. 워커는 다이제스트로 고정한 [Oh-My-Stock-MCP GHCR 이미지](https://github.com/rootnix/Oh-My-Stock-MCP/pkgs/container/oh-my-stock-mcp)를 사용합니다. 외부 API 연동 결과의 검증과 원장 쓰기는 Stock 서버에서 수행합니다. KB증권은 Stock 서버가 직접 조회합니다.
+
+워커 이미지는 `linux/amd64`이므로 클러스터에 amd64 노드가 필요합니다. `deploy.sh`는 첫 배포 때 OpenSSL로 공유 토큰을 생성하고, cert-manager가 내부 HTTPS 인증서를 발급합니다. 기존 설치를 업데이트하려면 워커 연동 코드가 포함된 서버 이미지를 먼저 게시하고 `k8s/app/kustomization.yaml`의 태그를 해당 이미지로 바꾼 뒤 `deploy.sh`를 실행합니다.
+
+브라우저 세션과 API 토큰 캐시는 워커 전용 `stock-broker-sessions` PVC에 저장됩니다. 화면에서 증권사 로그인 정보를 등록한 원장은 다음 조회에서 그 정보를 사용합니다. 기존에 수동 브라우저 세션만 사용한 원장은 세션 파일을 워커 볼륨의 `/data/<원장 ID>/<증권사 ID>/manual/sessions/<증권사 ID>.storage.json`으로 옮길 수 있습니다. 예를 들어 기본 원장의 삼성증권 세션 경로는 `/data/0/samsungpop/manual/sessions/samsungpop.storage.json`입니다.
 
 ## DB 선택 및 기존 배포 업데이트
 

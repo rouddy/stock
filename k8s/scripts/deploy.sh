@@ -15,9 +15,15 @@ if [[ "$secret_status" != ready ]]; then
   exit 1
 fi
 
+broker_auth="$(kubectl -n stock get secret stock-broker-worker-auth --ignore-not-found -o name)"
+if [[ -z "$broker_auth" ]]; then
+  openssl rand -hex 32 | kubectl -n stock create secret generic stock-broker-worker-auth --from-file=token=/dev/stdin
+fi
+
 kubectl apply -f "$k8s_dir/setup/storage.yaml"
 kubectl apply -f "$k8s_dir/setup/web-storage.yaml"
 kubectl apply -k "$k8s_dir/app"
 kubectl -n stock rollout status deployment/stock --timeout=5m
+kubectl -n stock rollout status deployment/stock-broker-worker --timeout=8m
 kubectl -n stock wait --for=create certificate/stock-tls --timeout=90s
 kubectl -n stock wait --for=condition=Ready certificate/stock-tls --timeout=5m
