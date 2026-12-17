@@ -946,7 +946,16 @@ mod tests {
         assert_eq!(response.status(), Status::Ok);
         let body = response.into_string().await.unwrap();
         assert!(!body.contains("private-key-value"));
-        assert_eq!(serde_json::from_str::<Value>(&body).unwrap()["connections"]["koreaexim"]["configured"], true);
+        let status: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(
+            status["connections"]["koreaexim"],
+            json!({
+                "configured": true,
+                "sync_holdings": false,
+                "public_fields": {},
+                "saved_secrets": ["api_key"],
+            })
+        );
         assert_eq!(post("sync", json!({})).dispatch().await.status(), Status::BadRequest);
         for hours in [12, 24, 168, 13] {
             let response = post("schedule", json!({"interval_hours":hours,"fx_provider":"koreaexim","quote_provider":"kb"}))

@@ -117,16 +117,35 @@ pub async fn status(store: &Store) -> Result<Value> {
         .conn
         .query_all_raw(sql(
             &store.db.conn,
-            "SELECT provider,sync_holdings FROM integration_connections WHERE portfolio_id=?",
+            "SELECT provider,sync_holdings,sealed FROM integration_connections WHERE portfolio_id=?",
             [store.db.id.into()],
         ))
         .await?;
     let mut connections = BTreeMap::new();
     for row in rows {
         let provider: String = row.try_get_by_index(0)?;
+        let sealed: Vec<u8> = row.try_get_by_index(2)?;
+        // 복호화할 수 없는 연결도 화면에서 해제할 수 있어야 한다.
+        let fields: Fields = store.kb.unseal(&sealed, &provider).unwrap_or_default();
+        let mut public_fields = Fields::new();
+        let mut saved_secrets = Vec::new();
+        for &key in allowed_fields(&provider).unwrap_or_default() {
+            if let Some(value) = fields.get(key) {
+                if matches!(key, "user_id" | "product_code") {
+                    public_fields.insert(key.to_owned(), value.clone());
+                } else {
+                    saved_secrets.push(key);
+                }
+            }
+        }
         connections.insert(
             provider,
-            json!({"configured": true, "sync_holdings": row.try_get_by_index::<bool>(1)?}),
+            json!({
+                "configured": true,
+                "sync_holdings": row.try_get_by_index::<bool>(1)?,
+                "public_fields": public_fields,
+                "saved_secrets": saved_secrets,
+            }),
         );
     }
     Ok(json!({
@@ -234,10 +253,12 @@ pub async fn save_connection(store: &Store, provider: &str, input: ConnectionInp
             fields.insert(key, value.to_owned());
         }
     }
+    let kb_account_changed =
+        provider == "kb" && fields.contains_key("account_number") && fields != previous;
     let has = |key| fields.contains_key(key);
     match provider {
         "koreaexim" | "hana" => ensure!(has("api_key"), "API Key를 입력하세요"),
-        "kb" if input.sync_holdings => {
+        "kb" if input.sync_holdings || kb_account_changed => {
             let binding = store
                 .kb
                 .connection_binding(&store.db)
@@ -275,10 +296,24 @@ pub async fn save_connection(store: &Store, provider: &str, input: ConnectionInp
             "조회용 ID와 비밀번호를 함께 입력하세요"
         ),
     }
+    let changed = stored.is_none() || fields != previous;
     let sealed = match stored {
-        Some(sealed) if fields == previous => sealed,
+        Some(sealed) if !changed => sealed,
         _ => store.kb.seal(&fields, provider)?,
     };
+    let api_broker = matches!(provider, "korsec" | "kiwoom");
+    let verify_holdings = input.sync_holdings
+        || kb_account_changed
+        || (changed && !api_broker && provider != "kb" && BROKERS.contains(&provider));
+    let verified_quote = if verify_holdings {
+        brokers::verify_connection(store, provider, &fields, &sealed).await?;
+        None
+    } else if api_broker && changed {
+        Some(market::issue_quote_session(provider, &fields).await?)
+    } else {
+        None
+    };
+
     let query = if store.db.conn.get_database_backend() == DbBackend::MySql {
         "INSERT INTO integration_connections (portfolio_id,provider,sealed,sync_holdings) VALUES (?,?,?,?)
          ON DUPLICATE KEY UPDATE sealed=VALUES(sealed),sync_holdings=VALUES(sync_holdings)"
@@ -286,9 +321,8 @@ pub async fn save_connection(store: &Store, provider: &str, input: ConnectionInp
         "INSERT INTO integration_connections (portfolio_id,provider,sealed,sync_holdings) VALUES (?,?,?,?)
          ON CONFLICT(portfolio_id,provider) DO UPDATE SET sealed=excluded.sealed,sync_holdings=excluded.sync_holdings"
     };
-    store
-        .db
-        .conn
+    let txn = store.db.begin().await?;
+    txn.conn
         .execute_raw(sql(
             &store.db.conn,
             query,
@@ -307,9 +341,7 @@ pub async fn save_connection(store: &Store, provider: &str, input: ConnectionInp
             "INSERT INTO integration_schedule (portfolio_id,interval_hours,active_since) VALUES (?,24,?)
              ON CONFLICT(portfolio_id) DO NOTHING"
         };
-        store
-            .db
-            .conn
+        txn.conn
             .execute_raw(sql(
                 &store.db.conn,
                 query,
@@ -317,8 +349,9 @@ pub async fn save_connection(store: &Store, provider: &str, input: ConnectionInp
             ))
             .await?;
     }
-    if fields != previous && ["korsec", "kiwoom"].contains(&provider) {
-        *store.quote_session.lock().await = None;
+    txn.commit().await?;
+    if changed && api_broker {
+        *store.quote_session.lock().await = verified_quote;
     }
     Ok(())
 }

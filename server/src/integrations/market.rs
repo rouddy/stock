@@ -269,20 +269,13 @@ pub struct Session {
     expires: Instant,
 }
 
-async fn quote_session(store: &Store, provider: &str, keys: &Fields) -> Result<Session> {
+pub(super) async fn issue_quote_session(provider: &str, keys: &Fields) -> Result<Session> {
     let key = keys
         .get("app_key")
         .context("설정에서 App Key를 등록하세요")?;
     let secret = keys
         .get("app_secret")
         .context("설정에서 App Secret을 등록하세요")?;
-    let mut cached = store.quote_session.lock().await;
-    if let Some(session) = &*cached
-        && session.provider == provider
-        && session.expires > Instant::now()
-    {
-        return Ok(session.clone());
-    }
     let client = http_client();
     let (request, field) = if provider == "korsec" {
         (
@@ -305,11 +298,22 @@ async fn quote_session(store: &Store, provider: &str, keys: &Fields) -> Result<S
         .filter(|s| !s.is_empty())
         .context("토큰 발급에 실패했습니다. API 키와 사용 권한을 확인하세요")?;
     let ttl = data["expires_in"].as_u64().unwrap_or(1800).clamp(60, 86400);
-    let session = Session {
+    Ok(Session {
         provider: provider.into(),
         token: token.into(),
         expires: Instant::now() + Duration::from_secs(ttl - 30),
-    };
+    })
+}
+
+async fn quote_session(store: &Store, provider: &str, keys: &Fields) -> Result<Session> {
+    let mut cached = store.quote_session.lock().await;
+    if let Some(session) = &*cached
+        && session.provider == provider
+        && session.expires > Instant::now()
+    {
+        return Ok(session.clone());
+    }
+    let session = issue_quote_session(provider, keys).await?;
     *cached = Some(session.clone());
     Ok(session)
 }
