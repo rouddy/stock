@@ -9,3 +9,5 @@
 /example
 set_env.sh
 *.brokers/
+
+*.metadata-key

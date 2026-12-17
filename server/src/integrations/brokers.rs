@@ -615,12 +615,14 @@ async fn fetch_holdings(
     fields: &Fields,
     sealed: &[u8],
 ) -> Result<Value> {
+    if crate::envelope::enabled() {
+        let data = worker::api(store.db.id, provider, fields, "holdings", Value::Null).await?;
+        ensure!(data["brokerId"] == provider, "증권사가 일치하지 않습니다");
+        return Ok(data);
+    }
     let version = credential_version(fields, sealed);
     let environment = broker_environment(provider, fields);
-    match worker::holdings(store.db.id, provider, version.as_deref(), &environment).await? {
-        Some(data) => Ok(data),
-        None => mcp_holdings(store, provider, version.as_deref(), &environment).await,
-    }
+    mcp_holdings(store, provider, version.as_deref(), &environment).await
 }
 
 pub(super) async fn verify_connection(
@@ -646,7 +648,7 @@ pub(super) async fn sync(store: &Store, provider: &str) -> Result<(usize, Vec<St
     let sealed = sealed_credentials(store, provider)
         .await?
         .context("증권사 연동을 먼저 저장하세요")?;
-    let fields = store.kb.unseal(&sealed, provider)?;
+    let fields = store.kb.unpack(store.db.id, provider, &sealed)?;
     if provider == "kb" {
         return kb_holdings(store, &fields).await;
     }

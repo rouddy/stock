@@ -1,3 +1,4 @@
+import { createCipheriv, createHash, generateKeyPairSync, publicEncrypt, randomBytes } from 'node:crypto';
 import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
 import { once } from 'node:events';
@@ -19,12 +20,19 @@ test('worker authenticates one isolated broker process at a time', { timeout: 10
   const token = 'a'.repeat(64);
   const entry = join(root, 'mcp.mjs');
   const data = join(root, 'sessions');
-  const version = 'v'.repeat(43);
+  const { privateKey, publicKey } = generateKeyPairSync('rsa', { modulusLength: 3072 });
+  const der = publicKey.export({ type: 'spki', format: 'der' });
+  const id = createHash('sha256').update(der).digest('base64');
+  const privateFile = join(root, 'private.pem');
+  const publicFile = join(root, 'public.der');
+  const versions = new Map();
   let worker;
   try {
     execFileSync('openssl', ['req', '-x509', '-newkey', 'ec', '-pkeyopt',
       'ec_paramgen_curve:P-256', '-nodes', '-days', '1', '-subj', '/CN=localhost',
       '-addext', 'subjectAltName=IP:127.0.0.1', '-keyout', key, '-out', cert]);
+    await writeFile(privateFile, privateKey.export({ type: 'pkcs8', format: 'pem' }));
+    await writeFile(publicFile, der);
     await writeFile(tokenPath, token);
     await writeFile(entry, `
       import { createInterface } from 'node:readline';
@@ -37,6 +45,7 @@ test('worker authenticates one isolated broker process at a time', { timeout: 10
         if (message.method === 'tools/call') {
           const { brokerId, forceRefresh } = message.params.arguments;
           const user = process.env.SAMSUNGPOP_USER_ID ?? null;
+          if (user && process.env.SAMSUNGPOP_USER_PASSWORD !== 'pw-' + user) process.exit(1);
           if (user === 'cancelled') process.once('SIGTERM', () => {});
           await writeFile('started', '');
           if (user === 'first') {
@@ -56,6 +65,7 @@ test('worker authenticates one isolated broker process at a time', { timeout: 10
       env: {
         ...process.env, WORKER_PORT: '0', WORKER_DATA_DIR: data, WORKER_MCP_ENTRY: entry,
         WORKER_TLS_CERT_FILE: cert, WORKER_TLS_KEY_FILE: key, WORKER_TOKEN_FILE: tokenPath,
+        WORKER_PRIVATE_KEY_FILE: privateFile, STOCK_PUBLIC_KEY_FILE: publicFile,
         OUTSIDE_SECRET: 'only-on-worker',
       },
       stdio: ['ignore', 'pipe', 'inherit'],
@@ -69,7 +79,7 @@ test('worker authenticates one isolated broker process at a time', { timeout: 10
     assert.ok(port > 0);
 
     const lookup = (body, authorization = token, signal) => new Promise((resolve, reject) => {
-      const client = request({ host: '127.0.0.1', port, ca, method: 'POST', path: '/holdings',
+      const client = request({ host: '127.0.0.1', port, ca, method: 'POST', path: '/integration',
         headers: { authorization: `Bearer ${authorization}`, 'content-type': 'application/json' },
         signal,
       }, async response => {
@@ -84,14 +94,23 @@ test('worker authenticates one isolated broker process at a time', { timeout: 10
       client.on('error', reject);
       client.end(JSON.stringify(body));
     });
-    const credentials = (portfolioId, user) => ({
-      portfolioId, brokerId: 'samsungpop', credentialVersion: version,
-      environment: { SAMSUNGPOP_AUTH_MODE: 'credentials', SAMSUNGPOP_USER_ID: user, SAMSUNGPOP_USER_PASSWORD: `pw-${user}` },
-    });
+    const credentials = (portfolioId, user) => {
+      const dek = randomBytes(32);
+      const nonce = randomBytes(12);
+      const cipher = createCipheriv('aes-256-gcm', dek, nonce);
+      cipher.setAAD(Buffer.from(`stock:v1:${id}:${portfolioId}:samsungpop:user_password`));
+      const data = Buffer.concat([cipher.update('pw-' + user), cipher.final(), cipher.getAuthTag()]);
+      const wrapped = publicEncrypt({ key: publicKey, oaepHash: 'sha256' }, dek);
+      const password = ['v1', id, ...[wrapped, nonce, data].map(v => v.toString('base64'))].join('.');
+      const fields = { user_id: user, user_password: password };
+      const provider = 'samsungpop';
+      versions.set(portfolioId, createHash('sha256').update(JSON.stringify([portfolioId, provider, fields])).digest('base64url'));
+      return { portfolioId, provider, operation: 'holdings', fields };
+    };
     const first = credentials('1', 'first');
     const second = credentials('2', 'second');
     const waitUntilStarted = async portfolioId => {
-      const marker = join(data, portfolioId, 'samsungpop', version, 'started');
+      const marker = join(data, portfolioId, 'samsungpop', versions.get(portfolioId), 'started');
       for (let attempt = 0; ; attempt += 1) {
         if (await access(marker).then(() => true, () => false)) return;
         assert.ok(attempt < 100, 'broker process did not start');
@@ -99,21 +118,27 @@ test('worker authenticates one isolated broker process at a time', { timeout: 10
       }
     };
     assert.equal((await lookup(first, 'b'.repeat(64))).status, 401);
-    assert.equal((await lookup({ ...first, environment: { ...first.environment, NODE_OPTIONS: '--bad' } })).status, 400);
+    assert.equal((await lookup({ ...first, fields: { ...first.fields, NODE_OPTIONS: '--bad' } })).status, 400);
+    for (const invalid of [
+      { ...first, portfolioId: '2' }, { ...first, provider: 'nhsec' },
+      { ...first, fields: { ...first.fields, account_password: first.fields.user_password } },
+      { ...first, fields: { ...first.fields, user_password: 'plaintext' } },
+      { ...first, fields: { ...first.fields, user_password: first.fields.user_password.slice(0, -5) + 'AAAAA' } },
+    ]) assert.equal((await lookup(invalid)).status, 400);
     const firstResult = lookup(first);
     await waitUntilStarted('1');
     assert.equal((await lookup(second)).status, 503);
-    await writeFile(join(data, '1', 'samsungpop', version, 'release'), '');
+    await writeFile(join(data, '1', 'samsungpop', versions.get('1'), 'release'), '');
     assert.deepEqual(await firstResult, { status: 200, body: {
       brokerId: 'samsungpop', user: 'first', forceRefresh: true,
-      directory: join(data, '1', 'samsungpop', version), inheritedSecret: null,
+      directory: join(data, '1', 'samsungpop', versions.get('1')), inheritedSecret: null,
     } });
     assert.deepEqual(await lookup(second), { status: 200, body: {
       brokerId: 'samsungpop', user: 'second', forceRefresh: true,
-      directory: join(data, '2', 'samsungpop', version), inheritedSecret: null,
+      directory: join(data, '2', 'samsungpop', versions.get('2')), inheritedSecret: null,
     } });
     assert.deepEqual(await lookup({
-      ...first, credentialVersion: null, environment: { SAMSUNGPOP_AUTH_MODE: 'manual_session' },
+      ...first, fields: {},
     }), { status: 200, body: {
       brokerId: 'samsungpop', user: null, forceRefresh: false,
       directory: join(data, '1', 'samsungpop', 'manual'), inheritedSecret: null,

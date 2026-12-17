@@ -79,7 +79,26 @@ spec:
         seccompProfile:
           type: RuntimeDefault
       containers:
+        - name: integration-api
+          image: stock-server
+          args: ["integration-worker"]
+          resources:
+            requests:
+              cpu: 25m
+              memory: 32Mi
+            limits:
+              memory: 128Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
         - name: broker-worker
+          env:
+            - name: WORKER_PRIVATE_KEY_FILE
+              value: /run/stock-private/private.pem
+            - name: STOCK_PUBLIC_KEY_FILE
+              value: /run/stock-public/public.der
           image: ghcr.io/rootnix/oh-my-stock-mcp@sha256:eb756a6f3e42691eaf2a06f1cddf684f84358876021ec4976f9da92117c04094
           imagePullPolicy: IfNotPresent
           command: ["node", "/runner/broker-worker.mjs"]
@@ -108,6 +127,12 @@ spec:
             capabilities:
               drop: [ALL]
           volumeMounts:
+            - name: private-key
+              mountPath: /run/stock-private
+              readOnly: true
+            - name: public-key
+              mountPath: /run/stock-public
+              readOnly: true
             - name: runner
               mountPath: /runner
               readOnly: true
@@ -132,10 +157,19 @@ spec:
           secret:
             secretName: stock-broker-worker-auth
         - name: sessions
-          persistentVolumeClaim:
-            claimName: stock-broker-sessions
+          emptyDir:
+            medium: Memory
+            sizeLimit: 128Mi
+        - name: private-key
+          secret:
+            secretName: stock-integration-private
+            defaultMode: 0440
+        - name: public-key
+          configMap:
+            name: stock-integration-public
         - name: tmp
           emptyDir:
+            medium: Memory
             sizeLimit: 256Mi
 ---
 apiVersion: v1

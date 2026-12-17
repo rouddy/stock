@@ -15,6 +15,13 @@ if [[ "$secret_status" != ready ]]; then
   exit 1
 fi
 
+for resource in secret/stock-integration-private configmap/stock-integration-public; do
+  if ! kubectl -n stock get "$resource" -o name >/dev/null; then
+    echo "연동 키를 확인하세요. 최초 설정은 init-integration-key.sh, 기존 설치는 백업한 키를 복원하세요." >&2
+    exit 1
+  fi
+done
+
 broker_auth="$(kubectl -n stock get secret stock-broker-worker-auth --ignore-not-found -o name)"
 if [[ -z "$broker_auth" ]]; then
   openssl rand -hex 32 | kubectl -n stock create secret generic stock-broker-worker-auth --from-file=token=/dev/stdin

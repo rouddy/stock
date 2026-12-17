@@ -1,7 +1,9 @@
 //! 원장별 연결 설정과 자동·수동 동기화.
 mod brokers;
+mod gateway;
 mod market;
-mod worker;
+pub(crate) mod worker;
+pub use gateway::serve;
 pub use market::Session as QuoteSession;
 
 use std::{collections::BTreeMap, sync::Arc, time::Duration};
@@ -126,7 +128,10 @@ pub async fn status(store: &Store) -> Result<Value> {
         let provider: String = row.try_get_by_index(0)?;
         let sealed: Vec<u8> = row.try_get_by_index(2)?;
         // 복호화할 수 없는 연결도 화면에서 해제할 수 있어야 한다.
-        let fields: Fields = store.kb.unseal(&sealed, &provider).unwrap_or_default();
+        let fields: Fields = store
+            .kb
+            .unpack(store.db.id, &provider, &sealed)
+            .unwrap_or_default();
         let mut public_fields = Fields::new();
         let mut saved_secrets = Vec::new();
         for &key in allowed_fields(&provider).unwrap_or_default() {
@@ -219,7 +224,7 @@ async fn sealed_credentials(store: &Store, provider: &str) -> Result<Option<Vec<
 
 async fn credentials(store: &Store, provider: &str) -> Result<Fields> {
     match sealed_credentials(store, provider).await? {
-        Some(sealed) => store.kb.unseal(&sealed, provider),
+        Some(sealed) => store.kb.unpack(store.db.id, provider, &sealed),
         None => Ok(Fields::new()),
     }
 }
@@ -233,7 +238,7 @@ pub async fn save_connection(store: &Store, provider: &str, input: ConnectionInp
     let _lock = store.sync.try_lock().context("동기화가 진행 중입니다")?;
     let stored = sealed_credentials(store, provider).await?;
     let previous = match &stored {
-        Some(sealed) => store.kb.unseal(sealed, provider)?,
+        Some(sealed) => store.kb.unpack(store.db.id, provider, sealed)?,
         None => Fields::new(),
     };
     let mut fields = previous.clone();
@@ -250,7 +255,10 @@ pub async fn save_connection(store: &Store, provider: &str, input: ConnectionInp
         if value.is_empty() {
             fields.remove(&key);
         } else {
-            fields.insert(key, value.to_owned());
+            fields.insert(
+                key.clone(),
+                crate::envelope::protect(store.db.id, provider, &key, value.to_owned())?,
+            );
         }
     }
     let kb_account_changed =
@@ -299,7 +307,7 @@ pub async fn save_connection(store: &Store, provider: &str, input: ConnectionInp
     let changed = stored.is_none() || fields != previous;
     let sealed = match stored {
         Some(sealed) if !changed => sealed,
-        _ => store.kb.seal(&fields, provider)?,
+        _ => store.kb.pack(store.db.id, provider, &fields)?,
     };
     let api_broker = matches!(provider, "korsec" | "kiwoom");
     let verify_holdings = input.sync_holdings
@@ -309,7 +317,12 @@ pub async fn save_connection(store: &Store, provider: &str, input: ConnectionInp
         brokers::verify_connection(store, provider, &fields, &sealed).await?;
         None
     } else if api_broker && changed {
-        Some(market::issue_quote_session(provider, &fields).await?)
+        if crate::envelope::enabled() {
+            worker::api(store.db.id, provider, &fields, "verify", Value::Null).await?;
+            None
+        } else {
+            Some(market::issue_quote_session(provider, &fields).await?)
+        }
     } else {
         None
     };

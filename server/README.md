@@ -143,9 +143,9 @@ MySQL은 8.0.16 이상을 지원합니다. DB 준비, 이관에 필요한 권한
 
 #### Oh-My-Stock-MCP 실행 준비
 
-Kubernetes 배포는 [내부 증권사 워커](../k8s/README.md#증권사-조회-워커)를 사용합니다. 다른 환경에서 워커에 연결할 때는 `STOCK_BROKER_WORKER_URL`에 내부 HTTPS 주소를, `STOCK_BROKER_WORKER_CA_FILE`과 `STOCK_BROKER_WORKER_TOKEN_FILE`에 워커 CA 인증서와 공유 토큰의 파일 경로를 지정합니다.
+Kubernetes 배포는 [내부 증권사 워커](../k8s/README.md#증권사-조회-워커)를 사용합니다. 워커 모드에서는 서버에 DER 형식의 RSA-3072 공개키 경로 `STOCK_PUBLIC_KEY_FILE`을 지정합니다. 워커에는 같은 공개키와 PEM 개인키 경로 `WORKER_PRIVATE_KEY_FILE`이 필요합니다. 서버의 `STOCK_BROKER_WORKER_URL`에 내부 HTTPS 주소를, `STOCK_BROKER_WORKER_CA_FILE`과 `STOCK_BROKER_WORKER_TOKEN_FILE`에 워커 CA 인증서와 공유 토큰의 파일 경로를 지정합니다.
 
-서버에서 MCP 프로세스를 직접 실행하려면 아래 명령으로 실행 파일과 브라우저를 준비하고 워커 URL을 생략합니다.
+서버에서 MCP 프로세스를 직접 실행하려면 아래 명령으로 실행 파일과 브라우저를 준비하고 워커 URL과 공개키 설정을 모두 생략합니다. 이 로컬 모드에서는 기존 대칭키 방식을 사용하며 워커 모드로 이관한 DB는 열 수 없습니다.
 
 ```bash
 git clone https://github.com/rootnix/oh-my-stock-mcp.git
@@ -161,7 +161,7 @@ export STOCK_BROKER_MCP_ENTRY="$PWD/dist/index.js"
 
 #### 하나은행 승인 명세 지정
 
-`STOCK_HANA_FX_SPEC`에 서버에서만 읽을 수 있는 JSON 파일 경로를 지정합니다. 아래 값은 매핑 형식 예시입니다. 실제 HTTPS 주소, 인증 헤더 및 응답 필드는 승인받은 명세의 값으로 바꿉니다. 선택적으로 `"post": true`, 고정 요청 `headers`, JSON `body`, 응답 성공 코드 검사 `success`를 지정할 수 있습니다. `rows`, `currency`, `rate`는 각각 JSON Pointer이며 `units`는 고시 환율이 나타내는 통화 단위 수입니다.
+`STOCK_HANA_FX_SPEC`에 실제 호출 프로세스(워커 모드에서는 `integration-api`)에서만 읽을 수 있는 JSON 파일 경로를 지정합니다. 아래 값은 매핑 형식 예시입니다. 실제 HTTPS 주소, 인증 헤더 및 응답 필드는 승인받은 명세의 값으로 바꿉니다. 선택적으로 `"post": true`, 고정 요청 `headers`, JSON `body`, 응답 성공 코드 검사 `success`를 지정할 수 있습니다. `rows`, `currency`, `rate`는 각각 JSON Pointer이며 `units`는 고시 환율이 나타내는 통화 단위 수입니다.
 
 ```json
 {
@@ -441,11 +441,11 @@ erDiagram
 
 #### kb_connection — KB증권 연결
 
-`id=1` 단일 행의 `sealed` 열에 App Key와 App Secret을 AES-256-GCM으로 봉인해 저장합니다. `verified_at`은 마지막 연결 확인 시각(UTC)입니다. 상태 조회 응답에는 `configured`와 `verified_at`만 포함됩니다. 최초 저장 때 생성되는 `<DB 파일>.kb-key`를 DB와 함께 복구할 수 있도록 접근 권한을 제한해 따로 백업하세요. 파일을 잃어버리면 설정에서 새 키 쌍을 등록할 수 있습니다. 액세스 토큰은 프로세스 메모리에만 캐시하며, HTTP와 stdio는 요청 시 DB의 현재 연결을 확인합니다.
+원장별 `sealed` 열에 App Key와 App Secret을 봉인해 저장합니다. 워커 모드의 이관 및 백업은 [키 등록 절차](../k8s/README.md#최초-키-등록과-이관)를 따릅니다. `verified_at`은 마지막 연결 확인 시각(UTC)입니다. 상태 조회 응답에는 `configured`와 `verified_at`만 포함됩니다. 로컬 모드에서는 최초 저장 때 생성되는 `<DB 파일>.kb-key`를 DB와 함께 복구할 수 있도록 접근 권한을 제한해 따로 백업하세요. 파일을 잃어버리면 설정에서 새 키 쌍을 등록할 수 있습니다. 액세스 토큰은 프로세스 메모리에만 캐시하며, HTTP와 stdio는 요청 시 DB의 현재 연결을 확인합니다.
 
 #### integration_schedule, integration_connections, stock_quotes
 
-`integration_schedule`은 원장별 주기, 환율·현재가 공급자, 최근 예약 회차와 실행 결과를 보관합니다. `integration_connections`는 공급자별 보유종목 조회 여부와 AES-256-GCM으로 봉인한 연결 정보입니다. 복호화 키는 기존 `.kb-key` 파일을 사용합니다. `stock_quotes`에는 관심종목을 포함한 최신 시세를 종목·통화별로 저장합니다.
+`integration_schedule`은 원장별 주기, 환율·현재가 공급자, 최근 예약 회차와 실행 결과를 보관합니다. `integration_connections`는 공급자별 보유종목 조회 여부와 AES-256-GCM으로 봉인한 연결 정보입니다. 워커 모드에서는 비밀번호와 API 키에 필드별 공개키 암호화를 추가하고 서버는 `.metadata-key`로 메타데이터만 읽습니다. 로컬 모드는 `.kb-key`를 사용합니다. `stock_quotes`에는 관심종목을 포함한 최신 시세를 종목·통화별로 저장합니다.
 
 #### fx_rates — 환율
 
@@ -683,7 +683,7 @@ ALTER TABLE portfolio_holdings ADD COLUMN avg_cost REAL;
 
 ### 9.1 백업
 
-전체 가족 데이터를 복원하려면 DB 하나와 각 원장의 `.kb-key` 파일을 보관합니다. SQLite의 개인 원장 키는 `<database_path>.members/` 아래에 있고, MySQL의 키는 `mysql_key_dir` 아래에 있습니다. 통합 전 백업에는 기존 SQLite 개인 원장 파일 또는 MySQL 개인 DB도 포함합니다. 일괄 파일 복사 시 서버와 CLI를 먼저 종료합니다.
+전체 가족 데이터를 복원하려면 DB와 각 원장의 키 파일을 보관합니다. 워커 모드에는 `.metadata-key`와 별도 RSA 개인키 백업이 필요하고 로컬 모드에는 `.kb-key`가 필요합니다. SQLite의 개인 원장 키는 `<database_path>.members/` 아래에 있고, MySQL의 키는 `mysql_key_dir` 아래에 있습니다. 통합 전 백업에는 기존 SQLite 개인 원장 파일 또는 MySQL 개인 DB도 포함합니다. 일괄 파일 복사 시 서버와 CLI를 먼저 종료합니다.
 
 
 서버가 실행 중이어도 SQLite 온라인 백업으로 일관된 사본을 만들 수 있습니다(macOS 기본 `sqlite3` 사용).

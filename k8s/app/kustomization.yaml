@@ -21,6 +21,7 @@ configMapGenerator:
   - name: stock-broker-runner
     files:
       - broker-worker.mjs
+      - envelope.mjs
 
 images:
   - name: stock-server

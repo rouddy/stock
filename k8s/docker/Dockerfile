@@ -4,6 +4,7 @@ FROM --platform=$RUST_BUILD_PLATFORM rust:1.95-trixie AS server-build
 ARG RUST_BUILD_PLATFORM
 ARG TARGETARCH
 WORKDIR /build
+RUN apt-get update && apt-get install -y --no-install-recommends cmake && rm -rf /var/lib/apt/lists/*
 RUN if [ "$RUST_BUILD_PLATFORM/$TARGETARCH" = linux/amd64/arm64 ]; then \
         apt-get update && apt-get install -y --no-install-recommends gcc-aarch64-linux-gnu libc6-dev-arm64-cross \
         && rm -rf /var/lib/apt/lists/* && rustup target add aarch64-unknown-linux-gnu; \

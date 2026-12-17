@@ -1,3 +1,4 @@
+import { integrationRequest, loadKey } from './envelope.mjs';
 import { spawn } from 'node:child_process';
 import { timingSafeEqual } from 'node:crypto';
 import { readFileSync, watchFile } from 'node:fs';
@@ -6,6 +7,7 @@ import { createServer } from 'node:https';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 
+const keys = loadKey(process.env.WORKER_PRIVATE_KEY_FILE, process.env.STOCK_PUBLIC_KEY_FILE);
 const providers = new Set(['samsungpop', 'shinhansec', 'miraeasset', 'nhsec', 'korsec', 'kiwoom']);
 const brokerVariables = [
   'AUTH_MODE', 'USER_ID', 'USER_PASSWORD', 'ACCOUNT_PASSWORD', 'ACCOUNT_NUMBER_HINT',
@@ -190,6 +192,15 @@ function sendJson(response, status, value) {
   response.end(JSON.stringify(value));
 }
 
+async function lookupApi(job, signal) {
+  const response = await fetch('http://127.0.0.1:8123/', {
+    method: 'POST', redirect: 'error', signal,
+    headers: { 'content-type': 'application/json' }, body: JSON.stringify(job),
+  });
+  if (!response.ok) throw new Error('외부 연동 조회 실패');
+  return response.json();
+}
+
 let active;
 let stopping = false;
 async function handle(request, response) {
@@ -197,7 +208,7 @@ async function handle(request, response) {
     sendJson(response, stopping ? 503 : 200, { ready: !stopping });
     return;
   }
-  if (request.method !== 'POST' || request.url !== '/holdings') {
+  if (request.method !== 'POST' || request.url !== '/integration') {
     sendJson(response, 404, { error: 'not found' });
     return;
   }
@@ -207,7 +218,9 @@ async function handle(request, response) {
   }
   let input;
   try {
-    input = brokerRequest(await requestBody(request));
+    const body = await requestBody(request);
+    const job = integrationRequest(keys, body);
+    input = body.operation !== 'holdings' ? { api: job } : brokerRequest(job);
   } catch {
     sendJson(response, 400, { error: 'invalid request' });
     return;
@@ -224,7 +237,8 @@ async function handle(request, response) {
   active = cancellation;
   response.once('close', disconnected);
   try {
-    const data = await fetchHoldings(input, AbortSignal.any([cancellation.signal, deadline]));
+    const signal = AbortSignal.any([cancellation.signal, deadline]);
+    const data = input.api ? await lookupApi(input.api, signal) : await fetchHoldings(input, signal);
     sendJson(response, 200, data);
   } catch {
     sendJson(response, deadline.aborted ? 504 : 502, { error: 'broker lookup failed' });

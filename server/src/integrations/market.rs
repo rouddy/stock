@@ -14,7 +14,7 @@ use sea_orm::{
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use super::{Fields, credentials, kst};
+use super::{Fields, credentials, kst, worker};
 use crate::{
     entity::{holding, settings},
     family::Store,
@@ -220,6 +220,17 @@ fn parse_kb_fx(data: &Value) -> Result<BTreeMap<String, f64>> {
     Ok(rates)
 }
 
+pub(super) async fn rates(provider: &str, keys: &Fields) -> Result<BTreeMap<String, f64>> {
+    let key = keys
+        .get("api_key")
+        .context("설정에서 API Key를 등록하세요")?;
+    match provider {
+        "koreaexim" => exim(key).await,
+        "hana" => hana(key).await,
+        _ => bail!("지원하지 않는 환율 API입니다"),
+    }
+}
+
 pub(super) async fn sync_fx(store: &Store, provider: &str) -> Result<usize> {
     let rate_map = match provider {
         "kb" => {
@@ -239,13 +250,12 @@ pub(super) async fn sync_fx(store: &Store, provider: &str) -> Result<usize> {
         }
         _ => {
             let keys = credentials(store, provider).await?;
-            let key = keys
-                .get("api_key")
-                .context("설정에서 API Key를 등록하세요")?;
-            match provider {
-                "koreaexim" => exim(key).await?,
-                "hana" => hana(key).await?,
-                _ => bail!("지원하지 않는 환율 API입니다"),
+            if crate::envelope::enabled() {
+                serde_json::from_value(
+                    worker::api(store.db.id, provider, &keys, "fx", Value::Null).await?,
+                )?
+            } else {
+                rates(provider, &keys).await?
             }
         }
     };
@@ -266,7 +276,7 @@ pub(super) async fn sync_fx(store: &Store, provider: &str) -> Result<usize> {
 pub struct Session {
     provider: String,
     token: String,
-    expires: Instant,
+    pub(super) expires: Instant,
 }
 
 pub(super) async fn issue_quote_session(provider: &str, keys: &Fields) -> Result<Session> {
@@ -367,7 +377,7 @@ impl QuoteTarget<'_> {
     async fn quote(
         &self,
         client: &reqwest::Client,
-        store: &Store,
+        store: Option<&Store>,
         provider: &str,
         keys: &Fields,
         session: Option<&Session>,
@@ -375,29 +385,32 @@ impl QuoteTarget<'_> {
         for &exchange in self.exchanges {
             let domestic = exchange == "KRX";
             let result = match provider {
-                "kb" => store
-                    .kb
-                    .query(
-                        &store.db,
-                        Inquiry {
-                            kind: "quote".into(),
-                            symbol: Some(self.symbol.to_owned()),
-                            exchange: Some(exchange.into()),
-                            next_key: None,
-                        },
-                    )
-                    .await
-                    .map(|body| {
-                        if domestic {
-                            number(&body["data"]["now_prc"]).map(f64::abs)
-                        } else {
-                            let data = &body["data"];
-                            let currency = data["dl_crncy"].as_str().unwrap_or("").trim();
-                            (currency.is_empty() || currency == self.currency)
-                                .then(|| number(&data["now_prc_p4"]))
-                                .flatten()
-                        }
-                    }),
+                "kb" => {
+                    let store = store.context("KB 원장이 없습니다")?;
+                    store
+                        .kb
+                        .query(
+                            &store.db,
+                            Inquiry {
+                                kind: "quote".into(),
+                                symbol: Some(self.symbol.to_owned()),
+                                exchange: Some(exchange.into()),
+                                next_key: None,
+                            },
+                        )
+                        .await
+                        .map(|body| {
+                            if domestic {
+                                number(&body["data"]["now_prc"]).map(f64::abs)
+                            } else {
+                                let data = &body["data"];
+                                let currency = data["dl_crncy"].as_str().unwrap_or("").trim();
+                                (currency.is_empty() || currency == self.currency)
+                                    .then(|| number(&data["now_prc_p4"]))
+                                    .flatten()
+                            }
+                        })
+                }
                 "korsec" => {
                     let (url, tr) = if domestic {
                         (
@@ -459,22 +472,37 @@ impl QuoteTarget<'_> {
     }
 }
 
+pub(super) async fn worker_price(
+    provider: &str,
+    keys: &Fields,
+    session: &Session,
+    symbol: &str,
+) -> Result<f64> {
+    target(symbol)
+        .context("종목코드 오류")?
+        .quote(&http_client(), None, provider, keys, Some(session))
+        .await
+}
+
 pub(super) async fn kb_domestic_price(store: &Store, symbol: &str) -> Result<f64> {
     target(symbol)
         .filter(|t| t.currency == "KRW")
         .context("KB 국내 종목코드가 올바르지 않습니다")?
-        .quote(&http_client(), store, "kb", &Fields::new(), None)
+        .quote(&http_client(), Some(store), "kb", &Fields::new(), None)
         .await
 }
 
 pub(super) async fn sync_quotes(store: &Store, provider: &str) -> Result<(usize, usize)> {
     let stocks = model::load_stocks(&store.db).await?;
     let keys = credentials(store, provider).await?;
+    let remote = crate::envelope::enabled() && provider != "kb";
     let session = if provider == "kb" {
         ensure!(
             crate::kb::Kb::status(&store.db).await?["configured"] == true,
             "KB증권 Open API 키를 등록하세요"
         );
+        None
+    } else if remote {
         None
     } else {
         Some(quote_session(store, provider, &keys).await?)
@@ -496,10 +524,16 @@ pub(super) async fn sync_quotes(store: &Store, provider: &str) -> Result<(usize,
         if provider == "kiwoom" && target.currency != "KRW" {
             continue;
         }
-        match target
-            .quote(&client, store, provider, &keys, session.as_ref())
-            .await
-        {
+        let result = if remote {
+            worker::api(store.db.id, provider, &keys, "quote", json!(symbol))
+                .await
+                .and_then(|v| number(&v).filter(|n| *n > 0.).context("시세 응답 오류"))
+        } else {
+            target
+                .quote(&client, Some(store), provider, &keys, session.as_ref())
+                .await
+        };
+        match result {
             Ok(price) => prices.push((stock.id, symbol.to_owned(), target.currency, price)),
             Err(_) => failed += 1,
         }

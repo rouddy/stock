@@ -51,6 +51,8 @@ spec:
             - configMapRef:
                 name: stock-config
           env:
+            - name: STOCK_PUBLIC_KEY_FILE
+              value: /run/stock-public/public.der
             - name: ROCKET_DATABASE_PATH
               valueFrom:
                 secretKeyRef:
@@ -90,6 +92,9 @@ spec:
               mountPath: /data
             - name: tmp
               mountPath: /tmp
+            - name: public-key
+              mountPath: /run/stock-public
+              readOnly: true
             - name: broker-ca
               mountPath: /run/stock-broker-ca
               readOnly: true
@@ -132,6 +137,9 @@ spec:
         - name: tmp
           emptyDir:
             sizeLimit: 128Mi
+        - name: public-key
+          configMap:
+            name: stock-integration-public
         - name: broker-ca
           secret:
             secretName: stock-broker-ca

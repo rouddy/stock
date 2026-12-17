@@ -6,7 +6,7 @@
 |---|---|
 | `docker/` | 서버 이미지와 웹 ZIP에 쓰는 별도 빌드 스테이지가 있는 Dockerfile, 빌드 컨텍스트 허용 목록, 이미지 게시 스크립트 |
 | `app/` | Kustomize 구성, Deployment, Service, Ingress, Traefik Middleware |
-| `setup/` | `stock` 네임스페이스, Longhorn 원장·웹·증권사 세션 PVC, Secret 환경 변수 예제 |
+| `setup/` | `stock` 네임스페이스, Longhorn 원장·웹 PVC, Secret 환경 변수 예제 |
 | `scripts/` | Secret 등록, 서버·웹 배포, SQLite 원장 백업 |
 | `tools/` | 데이터 백업·복구 및 웹 ZIP 설치용 Pod |
 
@@ -26,6 +26,7 @@
    ```bash
    kubectl config current-context
    k8s/scripts/configure-secret.sh
+   k8s/scripts/init-integration-key.sh  # 최초 한 번만 실행하고 아래 절차로 개인키 백업
    k8s/scripts/deploy-web.sh "$HOME/Downloads/stock-web_0.1.0.zip"
    k8s/scripts/deploy.sh
    ```
@@ -62,11 +63,26 @@ curl -sSI https://stock.ster.pe.kr/mcp
 
 ## 증권사 조회 워커
 
-Stock 서버의 자동 조회와 수동 `Sync`는 `stock-broker-worker` 내부 서비스에 원장별 보유종목 조회를 한 건씩 요청합니다. 워커는 다이제스트로 고정한 [Oh-My-Stock-MCP GHCR 이미지](https://github.com/rootnix/Oh-My-Stock-MCP/pkgs/container/oh-my-stock-mcp)를 사용합니다. 외부 API 연동 결과의 검증과 원장 쓰기는 Stock 서버에서 수행합니다. KB증권은 Stock 서버가 직접 조회합니다.
+Stock 서버는 새 비밀번호와 API 키를 입력받을 때마다 필드별 AES-256-GCM 키를 생성하고 RSA-3072 OAEP(SHA-256) 공개키로 감쌉니다. 인증 데이터에는 버전, 공개키 지문, 원장 ID, 공급자, 필드명이 들어갑니다. 서버는 목록 표시와 계좌 매칭을 위해 별도 `.metadata-key`로 외부 봉인을 열 수 있습니다. 내부 비밀번호와 API 키는 암호문으로 유지됩니다. 입력 시점에는 서버가 평문을 받으므로 요청 본문을 기록하지 마세요.
 
-워커 이미지는 `linux/amd64`이므로 클러스터에 amd64 노드가 필요합니다. `deploy.sh`는 첫 배포 때 OpenSSL로 공유 토큰을 생성하고, cert-manager가 내부 HTTPS 인증서를 발급합니다. 기존 설치를 업데이트하려면 워커 연동 코드가 포함된 서버 이미지를 먼저 게시하고 `k8s/app/kustomization.yaml`의 태그를 해당 이미지로 바꾼 뒤 `deploy.sh`를 실행합니다.
+서버는 내부 HTTPS와 공유 토큰으로 `stock-broker-worker`에 연동 조회를 요청합니다. 워커의 Node 컨테이너만 개인키를 읽고 조회에 필요한 필드를 복호화합니다. [Oh-My-Stock-MCP](https://github.com/rootnix/Oh-My-Stock-MCP/pkgs/container/oh-my-stock-mcp)는 amd64 노드가 필요합니다. KB증권과 환율·시세 API는 같은 Pod의 `integration-api` 컨테이너가 루프백에서 처리합니다. 하나은행을 사용하는 경우 승인된 명세 파일과 `STOCK_HANA_FX_SPEC`를 이 컨테이너에 설정합니다. 워커에는 DB 계정을 제공하지 않습니다. 서버가 결과를 검증하고 원장에 반영합니다.
 
-브라우저 세션과 API 토큰 캐시는 워커 전용 `stock-broker-sessions` PVC에 저장됩니다. 화면에서 증권사 로그인 정보를 등록한 원장은 다음 조회에서 그 정보를 사용합니다. 기존에 수동 브라우저 세션만 사용한 원장은 세션 파일을 워커 볼륨의 `/data/<원장 ID>/<증권사 ID>/manual/sessions/<증권사 ID>.storage.json`으로 옮길 수 있습니다. 예를 들어 기본 원장의 삼성증권 세션 경로는 `/data/0/samsungpop/manual/sessions/samsungpop.storage.json`입니다.
+### 최초 키 등록과 이관
+
+1. 이전 버전에서 업그레이드할 때는 서버와 CLI 쓰기를 멈추고 DB 전체와 모든 원장의 `.kb-key`를 별도 백업합니다. 새 설치 또는 최초 이관 시 네임스페이스 생성 후 `k8s/scripts/init-integration-key.sh`를 한 번 실행합니다. 이 스크립트는 OpenSSL, Python 3, kubectl을 사용해 변경 불가 Secret과 ConfigMap을 만듭니다. 배포 스크립트는 키가 없어도 자동 재발급하지 않습니다.
+2. 개인키를 클러스터 외부에 암호화해 백업합니다. 다음 예시는 GnuPG 암호를 대화식으로 입력합니다. 백업과 암호는 분리해 보관하고 복원 테스트를 거칩니다. Secret 저장 암호화와 RBAC를 구성하고 워커 Pod 생성·수정 및 exec 권한도 제한합니다.
+
+   ```bash
+   set -o pipefail
+   umask 077
+   kubectl -n stock get secret stock-integration-private -o jsonpath='{.data.private\.pem}' |
+     base64 -d | gpg --symmetric --output "$HOME/stock-integration-private.pem.gpg"
+   ```
+
+3. 새 이미지를 게시한 뒤 `k8s/scripts/deploy.sh`를 실행합니다. 서버 첫 시작 시 기존 두 연결 테이블의 암호문과 KB 계좌 연결 해시를 한 트랜잭션으로 이관합니다. 실패하면 이관을 롤백하고 서버 시작을 중단합니다. 구버전으로 돌아가려면 이전 DB와 키를 함께 복원합니다.
+4. 연결 테스트와 실제 동기화가 성공하면 이전 `.kb-key`를 서버 볼륨에서 분리합니다. 자동으로 삭제하지 않습니다. 새 DB, 원장별 `.metadata-key`, RSA 개인키 백업이 모두 필요합니다. 키를 복구할 때는 기존 개인키에서 `openssl pkey -pubout -outform DER`로 공개키를 재생성하고 `stock-integration-private`의 `private.pem`과 `stock-integration-public`의 `public.der`를 복원합니다. 다른 키로 교체하면 기존 암호문을 열 수 없습니다.
+
+브라우저 세션과 API 토큰은 워커 메모리에서만 유지합니다. Pod 교체 후 자동 로그인은 저장된 자격증명으로 재시도합니다. 수동 로그인만 사용하는 경우 `broker-worker` 컨테이너의 `/data/<원장 ID>/<증권사 ID>/manual/sessions/<증권사 ID>.storage.json`을 다시 등록해야 합니다. 기존 `stock-broker-sessions` PVC는 더 이상 마운트하지 않습니다. 남아 있는 세션과 스냅샷은 이관을 확인한 뒤 폐기하세요.
 
 ## DB 선택 및 기존 배포 업데이트
 
@@ -86,7 +102,7 @@ GRANT CREATE, REFERENCES, SELECT, INSERT, UPDATE, DELETE ON stock.* TO 'stock_ap
 
 기존 배포는 **같은 `ROCKET_DATABASE_PATH`로 업데이트**합니다. 업데이트 전에 서버와 CLI 쓰기를 중지하고 기존 DB 전체와 KB 키를 백업합니다. 새 서버의 첫 시작에서 기본 원장과 기존 개인 원장을 자동으로 합칩니다. SQLite는 `portfolio.db.members/`의 개인 원장 파일을 읽고, MySQL은 `stock_p_<원장 키>` DB를 읽습니다. MySQL 앱 계정에는 이관이 끝날 때까지 기존 개인 DB의 `SELECT` 권한이 필요합니다. 이관 중 오류가 나면 시작에 실패하며, 원본 DB를 복구한 뒤 다시 시작하면 이관을 재시도합니다.
 
-업데이트 후 MySQL은 지정한 DB 하나를 백업합니다. KB 연결을 사용하면 `stock-data` PVC의 `/data/mysql-keys/`도 함께 백업합니다. 아래의 `backup-data.sh`는 SQLite 배포용입니다. SQLite에서 MySQL로 저장소 종류를 바꿀 때는 별도 데이터 이관이 필요합니다.
+업데이트 후 MySQL은 지정한 DB 하나를 백업합니다. 연동을 사용하면 `stock-data` PVC의 `/data/mysql-keys/`도 함께 백업합니다. 아래의 `backup-data.sh`는 SQLite 배포용입니다. SQLite에서 MySQL로 저장소 종류를 바꿀 때는 별도 데이터 이관이 필요합니다.
 
 ## 웹 ZIP 업데이트와 롤백
 
@@ -112,9 +128,9 @@ Docker Hub에는 `linux/amd64`와 `linux/arm64` 이미지를 `rouddy/stock:<vers
 
 ## 데이터 보관과 백업
 
-`stock-data` PVC의 `/data`에 SQLite DB `portfolio.db`와 KB 연결 암호화 키를 저장합니다. 개인 원장의 KB 키는 `portfolio.db.members/` 아래에 있습니다. Deployment는 `replicas: 1`과 `Recreate`로 동작하므로 새 버전을 시작할 때 짧게 접속이 끊깁니다. PVC는 `app/`과 별도로 관리되어 앱을 삭제한 뒤에도 남습니다. 현재 클러스터의 `longhorn` StorageClass는 `Retain` 정책을 사용합니다.
+`stock-data` PVC의 `/data`에 SQLite DB `portfolio.db`와 연동 메타데이터 키를 저장합니다. 개인 원장의 메타데이터 키는 `portfolio.db.members/` 아래에 있습니다. Deployment는 `replicas: 1`과 `Recreate`로 동작하므로 새 버전을 시작할 때 짧게 접속이 끊깁니다. PVC는 `app/`과 별도로 관리되어 앱을 삭제한 뒤에도 남습니다. 현재 클러스터의 `longhorn` StorageClass는 `Retain` 정책을 사용합니다.
 
-전체 데이터를 한 시점으로 백업하려면 서버를 중지한 뒤 다음 명령을 실행합니다. 백업에는 금융 데이터와 KB 연결 키가 들어갑니다.
+전체 데이터를 한 시점으로 백업하려면 서버를 중지한 뒤 다음 명령을 실행합니다. 백업에는 금융 데이터와 원장별 메타데이터 키가 들어갑니다. RSA 개인키는 별도 백업합니다.
 
 ```bash
 kubectl -n stock scale deployment/stock --replicas=0
