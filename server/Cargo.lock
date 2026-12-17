@@ -2819,6 +2819,7 @@ dependencies = [
  "calamine",
  "chrono",
  "csv",
+ "rand",
  "reqwest",
  "ring",
  "rocket",

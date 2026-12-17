@@ -99,6 +99,8 @@ pub struct ImportResult {
     pub broker_format: String,
     pub accounts: Vec<ImportAccountSummary>,
     pub warnings: Vec<String>,
+    #[serde(skip)]
+    pub(crate) priced_holding_ids: Vec<i64>,
 }
 
 /// 엑셀 임포트 옵션
@@ -1329,6 +1331,7 @@ pub async fn apply_snapshot(
 ) -> Result<ImportResult> {
     let mut warnings = Vec::new();
     let mut summaries = Vec::new();
+    let mut priced_holding_ids = Vec::new();
 
     let mut known_stocks = crate::model::load_stocks(db).await?;
     let db_sectors = crate::model::load_sectors(db).await?;
@@ -1481,7 +1484,7 @@ pub async fn apply_snapshot(
                 .iter()
                 .find(|ex| !matched_ids.contains(&ex.id) && ex.stock_id == stock_id);
 
-            match existing_match {
+            let holding_id = match existing_match {
                 Some(old) => {
                     matched_ids.insert(old.id);
                     let active = holding::ActiveModel {
@@ -1504,6 +1507,7 @@ pub async fn apply_snapshot(
                     active.update(&db.conn).await?;
                     updated += 1;
                     holding_names.push(format!("{} (갱신)", h.name));
+                    old.id
                 }
                 None => {
                     let active = holding::ActiveModel {
@@ -1523,10 +1527,14 @@ pub async fn apply_snapshot(
                         created_at: Set(ts.clone()),
                         updated_at: Set(ts.clone()),
                     };
-                    active.insert(&db.conn).await?;
+                    let holding = active.insert(&db.conn).await?;
                     inserted += 1;
                     holding_names.push(format!("{} (신규)", h.name));
+                    holding.id
                 }
+            };
+            if h.price.is_some_and(|price| price.is_finite() && price > 0.0) {
+                priced_holding_ids.push(holding_id);
             }
         }
 
@@ -1584,6 +1592,7 @@ pub async fn apply_snapshot(
         broker_format: format.name().to_string(),
         accounts: summaries,
         warnings,
+        priced_holding_ids,
     })
 }
 

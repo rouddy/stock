@@ -17,7 +17,7 @@ use tokio::{
 
 use super::{
     Fields, kst,
-    market::{kb_domestic_price, number},
+    market::{Prices, holding_price, kb_domestic_price, number, remember_holding_prices},
     sealed_credentials, worker,
 };
 use crate::{
@@ -202,19 +202,23 @@ fn matches_account(provider: &str, account: &model::Account, key: &str, fields: 
         })
 }
 
+struct AccountSnapshot {
+    key: String,
+    account_type: AccountType,
+    holdings: Vec<ParsedHolding>,
+}
+
 async fn apply_account(
     store: &Store,
     provider: &str,
-    key: &str,
     fields: &Fields,
-    account_type: AccountType,
-    holdings: Vec<ParsedHolding>,
-) -> Result<()> {
+    snapshot: &AccountSnapshot,
+) -> Result<Vec<i64>> {
     let txn = store.db.begin_write().await?;
     let accounts = model::load_accounts(&txn).await?;
     let mut matches = accounts
         .iter()
-        .filter(|a| matches_account(provider, a, key, fields));
+        .filter(|a| matches_account(provider, a, &snapshot.key, fields));
     let account = matches.next();
     ensure!(
         matches.next().is_none(),
@@ -224,21 +228,21 @@ async fn apply_account(
         provider != "kb" || account.is_some(),
         "KB Open API 키에 연결된 계좌를 먼저 원장에 등록하세요"
     );
-    let has_foreign = holdings.iter().any(|h| h.currency != "KRW");
-    let has_domestic = holdings.iter().any(|h| h.currency == "KRW");
+    let has_foreign = snapshot.holdings.iter().any(|h| h.currency != "KRW");
+    let has_domestic = snapshot.holdings.iter().any(|h| h.currency == "KRW");
     let data = if let Some(a) = account {
         ParsedAccountData {
             company: a.company.clone(),
             account_number: a.account_number.clone(),
             account_type: a.account_type,
-            holdings,
+            holdings: snapshot.holdings.clone(),
         }
     } else {
         ParsedAccountData {
             company: company_names(provider)[0].into(),
-            account_number: key.into(),
-            account_type,
-            holdings,
+            account_number: snapshot.key.clone(),
+            account_type: snapshot.account_type,
+            holdings: snapshot.holdings.clone(),
         }
     };
     let date = kst(Utc::now()).format("%Y-%m-%d").to_string();
@@ -270,12 +274,15 @@ async fn apply_account(
         },
     )
     .await;
-    if let Err(e) = result {
-        txn.rollback().await?;
-        return Err(e);
-    }
+    let result = match result {
+        Ok(result) => result,
+        Err(e) => {
+            txn.rollback().await?;
+            return Err(e);
+        }
+    };
     txn.commit().await?;
-    Ok(())
+    Ok(result.priced_holding_ids)
 }
 
 async fn kb_pages(
@@ -346,7 +353,11 @@ async fn kb_balances(store: &Store, account: &str) -> Result<(Vec<Value>, Vec<Va
     Ok((domestic, overseas))
 }
 
-async fn kb_holdings(store: &Store, fields: &Fields) -> Result<(usize, Vec<String>)> {
+async fn kb_holdings(
+    store: &Store,
+    fields: &Fields,
+    prices: Option<&Prices>,
+) -> Result<AccountSnapshot> {
     let account = kb_account(fields)?;
     let binding = store
         .kb
@@ -385,7 +396,11 @@ async fn kb_holdings(store: &Store, fields: &Fields) -> Result<(usize, Vec<Strin
                     number(&row["byng_avr_prc_p4"]).filter(|p| *p > 0.0),
                 )
             } else {
-                ("KRW", kb_domestic_price(store, &code).await?, None)
+                let price = match prices.and_then(|prices| holding_price(prices, &code, "KRW")) {
+                    Some(price) => price,
+                    None => kb_domestic_price(store, &code).await?,
+                };
+                ("KRW", price, None)
             };
             holdings.push(ParsedHolding {
                 name,
@@ -404,17 +419,11 @@ async fn kb_holdings(store: &Store, fields: &Fields) -> Result<(usize, Vec<Strin
             });
         }
     }
-    apply_account(
-        store,
-        "kb",
-        &account,
-        fields,
-        AccountType::General,
+    Ok(AccountSnapshot {
+        key: account,
+        account_type: AccountType::General,
         holdings,
-    )
-    .await
-    .map_err(|e| account_error(&e))?;
-    Ok((1, Vec::new()))
+    })
 }
 
 fn account_error(error: &anyhow::Error) -> anyhow::Error {
@@ -644,16 +653,56 @@ pub(super) async fn verify_connection(
     Ok(())
 }
 
-pub(super) async fn sync(store: &Store, provider: &str) -> Result<(usize, Vec<String>)> {
+#[derive(Default)]
+pub(super) struct SyncResult {
+    pub(super) accounts: usize,
+    pub(super) errors: Vec<String>,
+    pub(super) priced_holding_ids: Vec<i64>,
+    pending: Option<(Fields, Vec<AccountSnapshot>)>,
+}
+
+impl SyncResult {
+    pub(super) fn pending_currencies(&self) -> impl Iterator<Item = &str> {
+        self.pending
+            .iter()
+            .flat_map(|(_, accounts)| accounts)
+            .flat_map(|account| &account.holdings)
+            .map(|holding| holding.currency.as_str())
+            .filter(|currency| *currency != "KRW")
+    }
+
+    pub(super) async fn apply_pending(&mut self, store: &Store, provider: &str) {
+        if let Some((fields, accounts)) = self.pending.take() {
+            for account in accounts {
+                match apply_account(store, provider, &fields, &account).await {
+                    Ok(priced_ids) => {
+                        self.accounts += 1;
+                        self.priced_holding_ids.extend(priced_ids);
+                    }
+                    Err(e) => self.errors.push(account_error(&e).to_string()),
+                }
+            }
+        }
+    }
+}
+
+pub(super) async fn sync(
+    store: &Store,
+    provider: &str,
+    prices: Option<&mut Prices>,
+    defer_missing_fx: bool,
+) -> Result<SyncResult> {
     let sealed = sealed_credentials(store, provider)
         .await?
         .context("증권사 연동을 먼저 저장하세요")?;
     let fields = store.kb.unpack(store.db.id, provider, &sealed)?;
-    if provider == "kb" {
-        return kb_holdings(store, &fields).await;
-    }
-    let data = fetch_holdings(store, provider, &fields, &sealed).await?;
-    apply_mcp_holdings(store, provider, &fields, &data).await
+    let accounts = if provider == "kb" {
+        vec![Ok(kb_holdings(store, &fields, prices.as_deref()).await?)]
+    } else {
+        let data = fetch_holdings(store, provider, &fields, &sealed).await?;
+        mcp_accounts(provider, &fields, &data)?
+    };
+    Ok(apply_accounts(store, provider, fields, accounts, prices, defer_missing_fx).await)
 }
 
 fn mcp_rows(data: &Value) -> Result<&[Value]> {
@@ -667,12 +716,11 @@ fn mcp_rows(data: &Value) -> Result<&[Value]> {
     Ok(rows)
 }
 
-async fn apply_mcp_holdings(
-    store: &Store,
+fn mcp_accounts(
     provider: &str,
     fields: &Fields,
     data: &Value,
-) -> Result<(usize, Vec<String>)> {
+) -> Result<Vec<Result<AccountSnapshot>>> {
     let mut groups = BTreeMap::<String, Vec<&Value>>::new();
     let mut unidentified = 0;
     for row in mcp_rows(data)? {
@@ -709,25 +757,62 @@ async fn apply_mcp_holdings(
         !groups.is_empty(),
         "응답에서 보유종목을 확인할 수 있는 계좌가 없습니다"
     );
-    let mut count = 0;
-    let mut errors = Vec::new();
-    for (key, rows) in groups {
-        let account_type = typed_account(string(rows[0], "accountType"));
-        let parsed: Result<Vec<_>> = rows
-            .into_iter()
-            .map(|row| mcp_holding(provider, row))
-            .collect();
-        match parsed {
-            Ok(holdings) => {
-                match apply_account(store, provider, &key, fields, account_type, holdings).await {
-                    Ok(()) => count += 1,
-                    Err(e) => errors.push(account_error(&e).to_string()),
-                }
+    Ok(groups
+        .into_iter()
+        .map(|(key, rows)| {
+            Ok(AccountSnapshot {
+                key,
+                account_type: typed_account(string(rows[0], "accountType")),
+                holdings: rows
+                    .into_iter()
+                    .map(|row| mcp_holding(provider, row))
+                    .collect::<Result<_>>()?,
+            })
+        })
+        .collect())
+}
+
+async fn apply_accounts(
+    store: &Store,
+    provider: &str,
+    fields: Fields,
+    accounts: Vec<Result<AccountSnapshot>>,
+    mut prices: Option<&mut Prices>,
+    defer_missing_fx: bool,
+) -> SyncResult {
+    let mut result = SyncResult::default();
+    let mut pending = Vec::new();
+    for account in accounts {
+        let account = match account {
+            Ok(account) => account,
+            Err(e) => {
+                result.errors.push(e.to_string());
+                continue;
             }
-            Err(e) => errors.push(e.to_string()),
+        };
+        let deferred = match apply_account(store, provider, &fields, &account).await {
+            Ok(priced_ids) => {
+                result.accounts += 1;
+                result.priced_holding_ids.extend(priced_ids);
+                false
+            }
+            Err(e) if defer_missing_fx && e.is::<xlsx_import::MissingFxRates>() => true,
+            Err(e) => {
+                result.errors.push(account_error(&e).to_string());
+                continue;
+            }
+        };
+        if let Some(prices) = prices.as_deref_mut() {
+            remember_holding_prices(prices, provider, &account.holdings);
+        }
+        if deferred {
+            pending.push(account);
         }
     }
-    Ok((count, errors))
+    if !pending.is_empty() {
+        result.pending = Some((fields, pending));
+    }
+    result
 }
 
 #[cfg(test)]
@@ -735,6 +820,56 @@ mod tests {
     use super::*;
     use crate::{auth::sql, db, family::Store};
     use sea_orm::ConnectionTrait;
+
+    async fn apply_mcp_holdings(
+        store: &Store,
+        fields: &Fields,
+        data: &Value,
+    ) -> Result<SyncResult> {
+        let accounts = mcp_accounts("samsungpop", fields, data)?;
+        Ok(apply_accounts(store, "samsungpop", fields.clone(), accounts, None, false).await)
+    }
+
+    #[tokio::test]
+    async fn account_waits_for_missing_fx_without_refetching() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("integration.db");
+        let store = Store::new(db::connect(&path).await.unwrap(), &path);
+        let data = json!({"count":1,"holdings":[{
+            "brokerId": "samsungpop", "accountNumber": "111111", "category": "foreign_stock",
+            "productCode": "NVDA", "quantityValue": 2, "currentPriceValue": 100,
+            "currency": "USD"
+        }]});
+        let fields = Fields::new();
+        let accounts = mcp_accounts("samsungpop", &fields, &data).unwrap();
+        let mut prices = Prices::new();
+        let mut result = apply_accounts(
+            &store,
+            "samsungpop",
+            fields,
+            accounts,
+            Some(&mut prices),
+            true,
+        )
+        .await;
+        assert_eq!(result.accounts, 0);
+        assert!(result.errors.is_empty());
+        assert!(result.priced_holding_ids.is_empty());
+        assert_eq!(result.pending_currencies().collect::<Vec<_>>(), ["USD"]);
+        assert!(model::load_holdings(&store.db).await.unwrap().is_empty());
+        assert_eq!(holding_price(&prices, "NVDA", "USD"), Some(100.0));
+
+        super::super::market::save_fx(&store, BTreeMap::from([("USD".into(), 1400.0)]))
+            .await
+            .unwrap();
+        result.apply_pending(&store, "samsungpop").await;
+        assert_eq!(result.accounts, 1);
+        assert!(result.errors.is_empty());
+        let holdings = model::load_holdings(&store.db).await.unwrap();
+        assert_eq!(result.priced_holding_ids, [holdings[0].id]);
+        assert_eq!(holdings[0].price, Some(100.0));
+        assert_eq!(holdings[0].market_value, 200.0);
+    }
 
     #[tokio::test]
     async fn snapshot_replaces_only_reported_accounts() {
@@ -751,27 +886,36 @@ mod tests {
         };
         let first = json!({"count":3,"holdings":[row("111-111", "005930"), row("111111", "000660"), row("222222", "035720")]});
         assert_eq!(
-            apply_mcp_holdings(&store, "samsungpop", &fields, &first)
+            apply_mcp_holdings(&store, &fields, &first)
                 .await
                 .unwrap()
-                .0,
+                .accounts,
             2
         );
         let accounts = model::load_accounts(&store.db).await.unwrap();
         assert_eq!(accounts.len(), 2);
-        assert!(accounts.iter().all(|account| account.last_synced_at.is_some()));
+        assert!(
+            accounts
+                .iter()
+                .all(|account| account.last_synced_at.is_some())
+        );
         let previous_sync = "2026-01-01T00:00:00.000Z";
-        store.db.conn.execute_raw(sql(
-            &store.db.conn,
-            "UPDATE portfolio_accounts SET last_synced_at=? WHERE portfolio_id=?",
-            [previous_sync.into(), store.db.id.into()],
-        )).await.unwrap();
+        store
+            .db
+            .conn
+            .execute_raw(sql(
+                &store.db.conn,
+                "UPDATE portfolio_accounts SET last_synced_at=? WHERE portfolio_id=?",
+                [previous_sync.into(), store.db.id.into()],
+            ))
+            .await
+            .unwrap();
         let second = json!({"count":1,"holdings":[row("111-111", "005930")]});
         assert_eq!(
-            apply_mcp_holdings(&store, "samsungpop", &fields, &second)
+            apply_mcp_holdings(&store, &fields, &second)
                 .await
                 .unwrap()
-                .0,
+                .accounts,
             1
         );
         let rows = store.db.conn.query_all_raw(sql(&store.db.conn, "SELECT a.account_number,s.symbol,h.market_value
@@ -788,24 +932,26 @@ mod tests {
         let synced_accounts = model::load_accounts(&store.db).await.unwrap();
         for account in &synced_accounts {
             let synced_at = account.last_synced_at.as_deref().unwrap();
-            assert_eq!(synced_at == previous_sync, account.account_number == "222222");
+            assert_eq!(
+                synced_at == previous_sync,
+                account.account_number == "222222"
+            );
         }
 
         let masked = json!({"count":1,"holdings":[row("111-***", "000660")]});
-        assert!(
-            apply_mcp_holdings(&store, "samsungpop", &fields, &masked)
-                .await
-                .is_err()
-        );
+        assert!(apply_mcp_holdings(&store, &fields, &masked).await.is_err());
         let malformed = json!({"count":1,"holdings":[{"brokerId":"samsungpop","accountNumber":"111111","category":"domestic_stock"}]});
-        let (updated, errors) = apply_mcp_holdings(&store, "samsungpop", &fields, &malformed)
+        let result = apply_mcp_holdings(&store, &fields, &malformed)
             .await
             .unwrap();
-        assert_eq!(updated, 0);
-        assert_eq!(errors.len(), 1);
+        assert_eq!(result.accounts, 0);
+        assert_eq!(result.errors.len(), 1);
         assert_eq!(model::load_holdings(&store.db).await.unwrap().len(), 2);
         for account in synced_accounts {
-            let current = model::load_account(&store.db, account.id).await.unwrap().unwrap();
+            let current = model::load_account(&store.db, account.id)
+                .await
+                .unwrap()
+                .unwrap();
             assert_eq!(current.last_synced_at, account.last_synced_at);
         }
     }

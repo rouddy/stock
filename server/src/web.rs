@@ -518,7 +518,7 @@ async fn integration_disconnect(db: Editable<'_>, provider: &str) -> JsonApiResu
 #[post("/integrations/sync", format = "application/json", data = "<data>")]
 async fn integration_sync(db: Editable<'_>, data: Data<'_>) -> Result<Status, (Status, String)> {
     let _: serde::de::IgnoredAny = read_json_body(data).await?;
-    integrations::start(db.0.store.clone(), false).await.map_err(integration_error)?;
+    integrations::start(db.0.store.clone()).await.map_err(integration_error)?;
     Ok(Status::Accepted)
 }
 

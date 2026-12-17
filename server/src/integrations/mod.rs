@@ -2,6 +2,7 @@
 mod brokers;
 mod gateway;
 mod market;
+mod scheduled;
 pub(crate) mod worker;
 pub use gateway::serve;
 pub use market::Session as QuoteSession;
@@ -32,7 +33,7 @@ const BROKERS: &[&str] = &[
     "kiwoom",
 ];
 
-#[derive(Clone, Deserialize, Serialize)]
+#[derive(Clone, Deserialize, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Schedule {
     interval_hours: u32,
@@ -418,23 +419,26 @@ struct Report {
     errors: Vec<String>,
 }
 
+impl Report {
+    fn completed(self) -> String {
+        json!({"completed_at": Utc::now().to_rfc3339(), "report": self}).to_string()
+    }
+}
+
 async fn perform(store: &Store, schedule: Schedule, enabled: Vec<String>, report: &mut Report) {
     if let Some(provider) = schedule.fx_provider {
-        match market::sync_fx(store, &provider).await {
+        let result = match market::fetch_fx(store, &provider).await {
+            Ok(rates) => market::save_fx(store, rates).await,
+            Err(e) => Err(e),
+        };
+        match result {
             Ok(count) => report.fx_rates = count,
             Err(e) => report.errors.push(format!("환율 ({provider}) · {e}")),
         }
     }
     for provider in enabled {
-        match brokers::sync(store, &provider).await {
-            Ok((count, errors)) => {
-                report.accounts += count;
-                report.errors.extend(
-                    errors
-                        .into_iter()
-                        .map(|e| format!("보유종목 ({provider}) · {e}")),
-                );
-            }
+        match brokers::sync(store, &provider, None, false).await {
+            Ok(result) => record_holdings(report, &provider, result),
             Err(e) => report.errors.push(format!("보유종목 ({provider}) · {e}")),
         }
     }
@@ -453,58 +457,60 @@ async fn perform(store: &Store, schedule: Schedule, enabled: Vec<String>, report
     }
 }
 
-pub async fn start(store: Arc<Store>, scheduled: bool) -> Result<bool> {
-    let Ok(lock) = store.sync.clone().try_lock_owned() else {
-        if scheduled {
-            return Ok(false);
-        }
-        anyhow::bail!("동기화가 이미 진행 중입니다");
-    };
-    let saved = load_schedule(&store).await?;
-    let slot = current_slot(Utc::now(), saved.schedule.interval_hours);
-    let enabled = store.db.conn.query_all_raw(sql(&store.db.conn,
-        "SELECT provider FROM integration_connections WHERE portfolio_id=? AND sync_holdings=TRUE ORDER BY provider", [store.db.id.into()]
-    )).await?.into_iter().map(|r| r.try_get_by_index(0)).collect::<Result<Vec<String>, _>>()?;
-    if saved.schedule.fx_provider.is_none()
-        && saved.schedule.quote_provider.is_none()
-        && enabled.is_empty()
+fn record_holdings(report: &mut Report, provider: &str, result: brokers::SyncResult) {
+    report.accounts += result.accounts;
+    report.errors.extend(
+        result
+            .errors
+            .into_iter()
+            .map(|e| format!("보유종목 ({provider}) · {e}")),
+    );
+}
+
+async fn enabled_brokers(store: &Store) -> Result<Vec<String>> {
+    Ok(store.db.conn.query_all_raw(store.db.statement(
+        "SELECT provider FROM integration_connections WHERE portfolio_id=? AND sync_holdings=TRUE ORDER BY provider"
+    )).await?.into_iter().map(|row| row.try_get_by_index(0)).collect::<Result<Vec<_>, _>>()?)
+}
+
+fn has_work(schedule: &Schedule, enabled: &[String]) -> bool {
+    schedule.fx_provider.is_some() || schedule.quote_provider.is_some() || !enabled.is_empty()
+}
+
+async fn save_report(store: &Store, report: Report) {
+    if let Err(e) = store
+        .db
+        .conn
+        .execute_raw(sql(
+            &store.db.conn,
+            "UPDATE integration_schedule SET last_run=? WHERE portfolio_id=?",
+            [report.completed().into(), store.db.id.into()],
+        ))
+        .await
     {
-        if scheduled {
-            return Ok(false);
-        }
-        anyhow::bail!("조회 API를 선택하거나 증권사의 보유종목 조회를 켜 주세요");
+        eprintln!("[연동] 결과 기록 실패: {e}");
     }
-    if scheduled {
-        if slot <= saved.last_slot || slot <= saved.active_since {
-            return Ok(false);
-        }
-        let claimed = store.db.conn.execute_raw(sql(&store.db.conn,
-            "UPDATE integration_schedule SET last_slot=? WHERE portfolio_id=? AND last_slot<? AND active_since<?",
-            [slot.into(), store.db.id.into(), slot.into(), slot.into()]
-        )).await?.rows_affected();
-        if claimed == 0 {
-            return Ok(false);
-        }
-    }
+}
+
+pub async fn start(store: Arc<Store>) -> Result<()> {
+    let lock = store
+        .sync
+        .clone()
+        .try_lock_owned()
+        .context("동기화가 이미 진행 중입니다")?;
+    let saved = load_schedule(&store).await?;
+    let enabled = enabled_brokers(&store).await?;
+    ensure!(
+        has_work(&saved.schedule, &enabled),
+        "조회 API를 선택하거나 증권사의 보유종목 조회를 켜 주세요"
+    );
     tokio::spawn(async move {
         let _lock = lock;
         let mut report = Report::default();
         perform(&store, saved.schedule, enabled, &mut report).await;
-        let result = json!({"completed_at": Utc::now().to_rfc3339(), "report": report});
-        if let Err(e) = store
-            .db
-            .conn
-            .execute_raw(sql(
-                &store.db.conn,
-                "UPDATE integration_schedule SET last_run=? WHERE portfolio_id=?",
-                [result.to_string().into(), store.db.id.into()],
-            ))
-            .await
-        {
-            eprintln!("[연동] 결과 기록 실패: {e}");
-        }
+        save_report(&store, report).await;
     });
-    Ok(true)
+    Ok(())
 }
 
 pub async fn schedule_loop(stores: &Portfolios, mut shutdown: rocket::Shutdown) {
@@ -512,9 +518,10 @@ pub async fn schedule_loop(stores: &Portfolios, mut shutdown: rocket::Shutdown) 
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
         tokio::select! {
+            biased;
             _ = &mut shutdown => break,
             _ = tick.tick() => {
-                if let Err(e) = stores.schedule_integrations().await {
+                if let Err(e) = scheduled::run(stores, shutdown.clone()).await {
                     eprintln!("[연동] 자동 조회 확인 실패: {e}");
                 }
             }

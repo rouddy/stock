@@ -53,20 +53,18 @@ impl Portfolios {
         }
     }
 
-    pub async fn schedule_integrations(&self) -> Result<()> {
-        crate::integrations::start(self.default.clone(), true).await?;
+    pub(crate) async fn integration_stores(&self) -> Result<Vec<Arc<Store>>> {
         let db = &self.default.db.conn;
         let users = db.query_all_raw(sql(db,
             "SELECT u.*, p.id AS portfolio_id FROM users u JOIN portfolios p ON p.user_id=u.id
              JOIN integration_schedule s ON s.portfolio_id=p.id WHERE p.id<>0 ORDER BY p.id", []
         )).await?;
+        let mut stores = vec![self.default.clone()];
         for row in users {
             let user = User::from_row(row)?;
-            if let Err(e) = crate::integrations::start(self.open(&user).await, true).await {
-                eprintln!("[연동] 개인 원장 자동 조회 확인 실패: {e}");
-            }
+            stores.push(self.open(&user).await);
         }
-        Ok(())
+        Ok(stores)
     }
 
     pub async fn open(&self, user: &User) -> Arc<Store> {
