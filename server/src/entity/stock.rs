@@ -13,7 +13,6 @@ pub struct Model {
     pub name: String,
     pub symbol: Option<String>,
     pub asset_class: String,
-    pub sector_id: Option<i64>,
     pub target_weight: Option<f64>,
     pub exposures: String,
     pub strategy_tags: String,

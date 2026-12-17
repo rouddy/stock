@@ -260,8 +260,8 @@ flowchart LR
 | `GET`, `POST`, `DELETE` | `/api/auth/mcp-token` | 상태 조회, 발급·교체, 폐기 | Google 로그인 세션의 계정별 HTTP MCP 토큰 관리 |
 | `POST` | `/api/import-xlsx-path` | `import_xlsx_json` | 로컬 경로 기반 엑셀 동기화 (JSON) |
 | `POST` | `/api/allocation/asset-classes` | `save_asset_classes` | 대분류(자산군) 추가·수정·삭제 일괄 저장 |
-| `POST` | `/api/allocation/sectors` | `save_sectors` | 주 섹터 추가·수정·삭제 일괄 저장 |
-| `POST` | `/api/allocation/stocks` | `save_stocks_allocation` | 종목별 대분류·주 섹터·목표 비중 일괄 저장 |
+| `POST` | `/api/allocation/sectors` | `save_sectors` | 섹터 추가·수정·삭제 일괄 저장 |
+| `POST` | `/api/allocation/stocks` | `save_stocks_allocation` | 종목별 대분류·섹터 기여 비중·목표 비중 일괄 저장 |
 | `GET/POST/DELETE` | `/api/integrations/kb` | KB 연결 설정 | 상태 조회 / 토큰 발급 확인 후 키 쌍 저장 / 연결 해제 |
 | `POST` | `/api/integrations/kb/test` | KB 연결 확인 | 저장된 키로 환율 조회, 성공 시 확인 시각 갱신 |
 | `POST` | `/mcp` | `mcp_post` | MCP JSON-RPC. `McpAccess` 가드(Origin → 토큰), 본문 최대 4 MiB |
@@ -270,12 +270,14 @@ flowchart LR
 
 정적 파일 서버는 rank 10이라 `/api/*`, `/mcp` 라우트가 먼저 매칭됩니다.
 
+`POST /api/allocation/stocks`는 `stocks[]`의 각 항목에 `id`와 `asset_class`를 받습니다. `sector_allocations`를 보내면 해당 종목의 섹터 비중 전체를 교체합니다. 빈 배열이나 `null`은 모두 비우며, 생략하면 기존 배정을 유지합니다. 기존 배정이 바뀔 때는 `sector_change_reason`이 필요합니다. `POST /api/stocks`는 같은 비중 필드로 신규 종목도 등록할 수 있습니다. 두 경로의 `sector` 호환 입력은 단일 섹터를 100%로 배정합니다. 예시는 [MCP 종목 저장 명세](../docs/mcp.md#upsert_stocks)를 참고하세요.
+
 ### 5.3 요청 처리 흐름
 
 **읽기 — GraphQL `summary`**
 
 1. `graphql_post` → async-graphql가 쿼리를 검증하고 `Query::summary` 실행
-2. `model::load_portfolio` — 테이블 전체를 SELECT 9번으로 읽음(설정, 환율, 자산군, 섹터, 그룹, 그룹 구성, 섹터 이름, 계좌, 종목)
+2. `model::load_portfolio` — 설정, 환율, 전략, 계좌, 종목·섹터 비중과 보유 잔고를 읽음
 3. `summary::compute` — 메모리에서 환산·집계·상태·경고 계산
 4. async-graphql가 요청한 필드만 골라 JSON으로 응답
 
@@ -290,7 +292,7 @@ flowchart LR
 
 ## 6. 데이터베이스 스키마
 
-스키마의 원본은 [migrations/](migrations/)의 SQL([001_init.sql](migrations/001_init.sql), [002_accounts.sql](migrations/002_accounts.sql), [003_holding_details.sql](migrations/003_holding_details.sql), [004_stocks.sql](migrations/004_stocks.sql), [005_kb_connection.sql](migrations/005_kb_connection.sql))이고, [src/entity/](src/entity/)는 이를 SeaORM에 옮겨 적은 것입니다.
+스키마의 원본은 [migrations/](migrations/)의 SQLite·MySQL SQL이며 [src/entity/](src/entity/)는 이를 SeaORM에 옮겨 적은 것입니다.
 
 ### 6.1 ERD
 
@@ -300,7 +302,8 @@ erDiagram
     users ||--o{ sessions : authenticates
     users ||--o{ family_invitations : invites
     asset_classes ||--o{ stocks : "asset_class → code"
-    sectors |o--o{ stocks : "sector_id → id (equity만)"
+    stocks ||--o{ stock_sector_allocations : "stock_id (ON DELETE CASCADE)"
+    sectors ||--o{ stock_sector_allocations : "sector_id"
     stocks ||--o{ holdings : "stock_id → id (ON DELETE RESTRICT)"
     accounts |o--o{ holdings : "account_id → id (NULL = 계좌 미지정)"
     fx_rates ||--o{ holdings : "currency → currency"
@@ -367,13 +370,18 @@ erDiagram
         TEXT name
         TEXT symbol "대문자, NULL 가능 (부분 UNIQUE)"
         TEXT asset_class FK "ON UPDATE CASCADE"
-        INTEGER sector_id FK "NULL 가능 (equity만)"
         REAL target_weight "가족 전체 대비 (%), NULL 가능"
         TEXT exposures "JSON 문자열 배열"
         TEXT strategy_tags "JSON 문자열 배열"
         TEXT note "NULL 가능"
         TEXT created_at "UTC"
         TEXT updated_at "UTC"
+    }
+    stock_sector_allocations {
+        INTEGER portfolio_id PK,FK
+        INTEGER stock_id PK,FK
+        INTEGER sector_id PK,FK
+        REAL weight "종목 내 기여 비중 (%)"
     }
     holdings {
         INTEGER id PK "원장별 ID"
@@ -395,14 +403,15 @@ erDiagram
         INTEGER id PK "원장별 ID"
         INTEGER stock_id "stocks.id (FK 없음)"
         TEXT stock_name "변경 시점 종목명"
-        TEXT from_sector "섹터 이름, NULL = 미분류"
-        TEXT to_sector "섹터 이름, NULL = 미분류"
+        TEXT from_sector "변경 전 최대 비중 섹터"
+        TEXT to_sector "변경 후 최대 비중 섹터"
+        TEXT allocation_details "변경 전후 섹터 비중 JSON"
         TEXT reason
         TEXT changed_at "UTC"
     }
 ```
 
-계층으로 보면 **자산군(Level 1) → 주 섹터(Level 2, `equity`만) → 종목 `stocks`(Level 3, 1종목 1행)** 이고, 섹터 그룹은 섹터 위에 겹쳐 놓은 점검선입니다.
+`equity` 종목(`stocks`)은 하나 이상의 섹터에 평가액을 배정할 수 있습니다. 섹터 그룹은 구성 섹터들의 배정 금액을 합산합니다.
 `holdings`는 각 `stocks` 항목을 **어느 증권 계좌에 얼마만큼 보유 중인지** 나타내는 계좌별 보유 잔고 원장(0..N행)입니다. 보유 행이 0건인 `stocks`는 미보유 모니터링 종목이며, 보유 주식이 0일 때만 삭제할 수 있습니다.
 `settings`는 원장별로 한 행을 가집니다.
 
@@ -452,13 +461,13 @@ erDiagram
 
 | 컬럼 | 타입 | NULL | 기본값 | 설명 |
 |---|---|---|---|---|
-| `code` | TEXT PK | | — | 영문 소문자·숫자·`_`. `equity`만 주 섹터를 가짐 |
+| `code` | TEXT PK | | — | 영문 소문자·숫자·`_`. `equity`만 섹터를 가짐 |
 | `name` | TEXT | | — | 표시 이름 |
 | `target_weight` | REAL | | `0` | 가족 전체 대비 목표(%) |
 | `tolerance_pp` | REAL | ✓ | | 허용 범위(%p). NULL이면 `settings.rebalance_band_pp` |
 | `sort_order` | INTEGER | | `0` | 표시 순서 (대시보드 색상 순서도 이 순서) |
 
-#### sectors — Level 2 주 섹터
+#### sectors — Level 2 섹터
 
 | 컬럼 | 타입 | NULL | 기본값 | 설명 |
 |---|---|---|---|---|
@@ -513,14 +522,19 @@ erDiagram
 | `name` | TEXT | | — | 종목명 |
 | `symbol` | TEXT | ✓ | | 티커. 대문자 저장, 부분 UNIQUE(`WHERE symbol IS NOT NULL`) |
 | `asset_class` | TEXT | | — | FK → `asset_classes.code` `ON UPDATE CASCADE` |
-| `sector_id` | INTEGER | ✓ | | FK → `sectors.id`. `equity` 종목만 값을 가짐 |
 | `target_weight` | REAL | ✓ | | Level 3 종목 목표(가족 전체 대비 %) |
 | `exposures` | TEXT | | `'[]'` | 보조 노출 태그, JSON 문자열 배열 |
 | `strategy_tags` | TEXT | | `'[]'` | 전략 태그, JSON 문자열 배열 |
 | `note` | TEXT | ✓ | | 분류 이유·투자 논리·모니터링 메모 |
 | `created_at`, `updated_at` | TEXT | | `datetime('now')` | 앱이 쓰기마다 `updated_at`을 갱신 |
 
-인덱스: `idx_stocks_symbol` (부분 UNIQUE), `idx_stocks_name_nosym` (부분 UNIQUE), `idx_stocks_sector`, `idx_stocks_asset_class`.
+이관용 `sector_id` 컬럼은 기존 레코드를 100% 비중으로 옮긴 뒤 비웁니다.
+
+#### stock_sector_allocations — 종목의 섹터 기여 비중
+
+실제 테이블은 `portfolio_stock_sector_allocations`입니다. 기본 키는 `(portfolio_id, stock_id, sector_id)`입니다.
+종목과 섹터는 각각 동일 원장의 복합 외래 키로 연결됩니다. 종목을 삭제하면 해당 비중이 함께 삭제되며 비중이 배정된 섹터는 삭제할 수 없습니다.
+`weight`는 0% 초과 100% 이하입니다. 앱에서 종목 내 합계가 100% 이하인지 검사하며 나머지 비중은 미분류로 집계합니다.
 
 #### holdings — 보유 잔고 원장 (계좌별 한 행)
 
@@ -542,14 +556,15 @@ erDiagram
 
 인덱스: `idx_holdings_stock (stock_id)`, `idx_holdings_account (account_id)`.
 
-#### sector_changes — 주 섹터 변경 이력
+#### sector_changes — 종목 섹터 비중 변경 이력
 
 | 컬럼 | 타입 | NULL | 기본값 | 설명 |
 |---|---|---|---|---|
 | `id` | INTEGER PK | | 원장별 ID | |
 | `stock_id` | INTEGER | | — | 종목 id (`stocks.id`). **FK 없음** — 종목을 지워도 이력을 남기기 위해 |
 | `stock_name` | TEXT | | — | 변경 시점의 종목명 |
-| `from_sector`, `to_sector` | TEXT | ✓ | | 변경 시점의 **섹터 이름** 스냅샷. NULL = 미분류 |
+| `from_sector`, `to_sector` | TEXT | ✓ | | 변경 전후 최대 비중 섹터 이름. 배정이 비어 있으면 NULL |
+| `allocation_details` | TEXT | ✓ | | 변경 전후의 섹터 이름과 비중 목록을 담은 JSON. 기존 단일 섹터 이력은 100%로 해석 |
 | `reason` | TEXT | | — | 변경 사유 (앱에서 필수) |
 | `changed_at` | TEXT | | `datetime('now')` | |
 
@@ -579,7 +594,7 @@ erDiagram
 | 계좌 중복 금지 | DB `UNIQUE (portfolio_id, company, account_number)` + 앱(증권회사 대소문자·계좌번호 하이픈/공백 무시) |
 | 같은 종목(티커, 없으면 이름)의 행끼리 계좌 중복 없음, 분류 일치 | 앱 — 강제하지 않고 `warnings`로만 알림 |
 | 그룹·섹터 삭제 시 그룹 구성 행 정리 | DB `ON DELETE CASCADE` (앱도 먼저 지움) |
-| 주 섹터는 `equity` 종목만 | 앱 |
+| 섹터 기여 비중은 `equity` 종목만, 합계 100% 이하 | 앱 |
 | 비중 0~100, 수량·가격 ≥ 0, 날짜 형식, 통화 코드 형식 | 앱 |
 | `symbol` 대문자, 태그 공백·중복 제거 | 앱 |
 | `market_value = quantity × price` | 앱 |
@@ -616,7 +631,7 @@ erDiagram
 - **쓰기 도구 호출 하나 = 트랜잭션 하나**입니다(`db.begin_write()` → 작업 → `commit()`). 중간에 `?`로 빠져나가면 `DatabaseTransaction`이 drop되면서 롤백됩니다.
 - 트랜잭션 안의 모든 조회·쓰기는 `&txn`을 씁니다. 연결이 하나뿐이라 트랜잭션 중에 `db`(풀)를 쓰면 연결을 기다리다 막힙니다.
   원장 ID를 담는 `PortfolioDb`를 사용해 트랜잭션과 연결 풀 모두에서 같은 원장 범위를 적용합니다.
-- 읽기 요청은 트랜잭션 없이 실행합니다. 요청이 몰리면 연결 하나를 순서대로 씁니다(요청당 수 ms 수준).
+- 포트폴리오 조회는 읽기 트랜잭션에서 종목, 섹터 비중, 보유 내역을 함께 읽습니다.
 
 ## 8. 스키마 변경 (마이그레이션)
 
@@ -633,6 +648,7 @@ MySQL은 `schema_migrations`, SQLite는 `PRAGMA user_version`에 스키마 버�
 | 9 | [009_portfolios.sql](migrations/009_portfolios.sql) | 단일 SQLite DB와 원장별 키·외래 키 |
 | 10 | [010_integrations.sql](migrations/010_integrations.sql) | 원장별 연동과 최신 시세 (MySQL 버전 4) |
 | 11 | [011_account_sync.sql](migrations/011_account_sync.sql) | 계좌별 마지막 동기화 시각 (MySQL 버전 5) |
+| 12 | [012_stock_sector_allocations.sql](migrations/012_stock_sector_allocations.sql) | 종목별 섹터 비중과 변경 이력. 기존 단일 섹터를 100%로 이관 (MySQL [버전 6](migrations/mysql/006_stock_sector_allocations.sql)) |
 
 **규칙**
 

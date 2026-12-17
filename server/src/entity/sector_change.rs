@@ -13,6 +13,7 @@ pub struct Model {
     pub stock_name: String,
     pub from_sector: Option<String>,
     pub to_sector: Option<String>,
+    pub allocation_details: Option<String>,
     pub reason: String,
     pub changed_at: String,
 }

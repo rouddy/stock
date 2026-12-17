@@ -1,3 +1,7 @@
+import type { SectorAllocation } from './api'
+
+export const SECTOR_WEIGHT_EPSILON = 1e-8
+
 const int = new Intl.NumberFormat('ko-KR', { maximumFractionDigits: 0 })
 
 const kstDateTime = new Intl.DateTimeFormat('ko-KR', {
@@ -44,6 +48,14 @@ export function fmtPp(n: number, digits = 2): string {
 
 export function fmtNum(n: number, maxDigits = 4): string {
   return new Intl.NumberFormat('ko-KR', { maximumFractionDigits: maxDigits }).format(n)
+}
+
+export function fmtSectorAllocations(allocations: SectorAllocation[]): string {
+  if (allocations.length === 0) return '미분류'
+  const labels = allocations.map(({ sector, weight }) => `${sector} ${fmtNum(weight, 8)}%`)
+  const remaining = 100 - allocations.reduce((sum, a) => sum + a.weight, 0)
+  if (remaining > SECTOR_WEIGHT_EPSILON) labels.push(`미분류 ${fmtNum(remaining, 8)}%`)
+  return labels.join(' · ')
 }
 
 const symbols: Record<string, string> = { KRW: '₩', USD: '$', JPY: '¥', EUR: '€', CNY: '¥', GBP: '£' }

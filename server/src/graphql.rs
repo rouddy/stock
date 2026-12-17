@@ -29,7 +29,7 @@ pub struct Query;
 
 #[Object]
 impl Query {
-    /// 포트폴리오 현황 요약: 총 평가액, 자산군·주 섹터별 현재 vs 목표, 섹터 그룹 점검, 소유자별, 계좌별, 보조 노출, 상위 종목, 경고
+    /// 포트폴리오 현황 요약: 총 평가액, 자산군·섹터별 현재 vs 목표, 섹터 그룹 점검, 소유자별, 계좌별, 보조 노출, 상위 종목, 경고
     async fn summary(&self, ctx: &Context<'_>) -> async_graphql::Result<Summary> {
         let portfolio = ctx.data::<model::Portfolio>()?;
         Ok(summary::compute(portfolio))
@@ -40,7 +40,7 @@ impl Query {
         &self,
         ctx: &Context<'_>,
         #[graphql(desc = "자산군 code (equity, cash, gold, bond 등)")] asset_class: Option<String>,
-        #[graphql(desc = "주 섹터 이름")] sector: Option<String>,
+        #[graphql(desc = "기여 비중이 있는 섹터 이름")] sector: Option<String>,
         #[graphql(desc = "보유 여부 필터 (true=보유 중만, false=미보유 모니터링만)")] held: Option<bool>,
         #[graphql(desc = "종목 목표 비중 설정 여부 필터")] has_target: Option<bool>,
         #[graphql(desc = "종목명·티커·메모·태그 부분 일치")] query: Option<String>,
@@ -57,7 +57,7 @@ impl Query {
         ctx: &Context<'_>,
         #[graphql(desc = "종목 id (stocks.id)")] stock_id: Option<i64>,
         #[graphql(desc = "자산군 code (equity, cash, gold, bond 등)")] asset_class: Option<String>,
-        #[graphql(desc = "주 섹터 이름")] sector: Option<String>,
+        #[graphql(desc = "기여 비중이 있는 섹터 이름")] sector: Option<String>,
         #[graphql(desc = "소유자")] owner: Option<String>,
         #[graphql(desc = "계좌 id")] account_id: Option<i64>,
         #[graphql(desc = "계좌 종류")] account_type: Option<AccountType>,
@@ -82,13 +82,13 @@ impl Query {
         Ok(summary::account_views(portfolio).0)
     }
 
-    /// 목표 설정: 자산군·주 섹터·섹터 그룹 목표, 환율, 한도 규칙, 전략 원칙 메모
+    /// 목표 설정: 자산군·섹터·섹터 그룹 목표, 환율, 한도 규칙, 전략 원칙 메모
     async fn strategy(&self, ctx: &Context<'_>) -> async_graphql::Result<Strategy> {
         let db = ctx.data::<PortfolioDb>()?;
         ops::strategy(db).await.map_err(gql_err)
     }
 
-    /// 주 섹터 변경 이력 (최신순)
+    /// 종목의 섹터 비중 변경 이력 (최신순)
     async fn sector_changes(
         &self,
         ctx: &Context<'_>,

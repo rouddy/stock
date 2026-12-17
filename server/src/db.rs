@@ -178,6 +178,23 @@ async fn migrate_mysql(db: &DatabaseConnection, target: &DatabaseTarget) -> Resu
         }
         db.execute_unprepared("INSERT IGNORE INTO schema_migrations VALUES (5)").await?;
     }
+    if version < 6 {
+        match db
+            .execute_unprepared(include_str!("../migrations/mysql/006_stock_sector_allocations.sql"))
+            .await
+        {
+            Ok(_) => {}
+            // DDL이 커밋된 뒤 중단되었거나 다른 프로세스에서 먼저 완료한 경우다.
+            Err(DbErr::Exec(RuntimeErr::SqlxError(err)))
+                if err.as_database_error().and_then(|err| err.code()).as_deref() == Some("42S21") => {}
+            Err(err) => return Err(err.into()),
+        }
+        let txn = db.begin().await?;
+        if txn.execute_unprepared("INSERT IGNORE INTO schema_migrations VALUES (6)").await?.rows_affected() > 0 {
+            migrate_stock_sector_allocations(&txn).await?;
+        }
+        txn.commit().await?;
+    }
     Ok(())
 }
 
@@ -209,11 +226,9 @@ pub async fn connect(path: &Path) -> Result<crate::portfolio_db::PortfolioDb> {
 }
 
 async fn sqlite_pool(path: &Path, create: bool) -> Result<DatabaseConnection> {
-    if create {
-        if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
-            std::fs::create_dir_all(dir)
-                .with_context(|| format!("DB 디렉터리 생성 실패: {}", dir.display()))?;
-        }
+    if create && let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
+        std::fs::create_dir_all(dir)
+            .with_context(|| format!("DB 디렉터리 생성 실패: {}", dir.display()))?;
     }
     let file = path.to_path_buf();
     let mut options = ConnectOptions::new("sqlite://unused");
@@ -250,7 +265,7 @@ async fn sqlite_version(db: &impl ConnectionTrait) -> Result<i64> {
 }
 
 async fn migrate_sqlite(db: &DatabaseConnection, target: &DatabaseTarget) -> Result<()> {
-    if sqlite_version(db).await? >= 11 {
+    if sqlite_version(db).await? >= 12 {
         return Ok(());
     }
     let txn = db
@@ -282,7 +297,24 @@ async fn migrate_sqlite(db: &DatabaseConnection, target: &DatabaseTarget) -> Res
         txn.execute_unprepared(include_str!("../migrations/011_account_sync.sql")).await?;
         txn.execute_unprepared("PRAGMA user_version = 11").await?;
     }
+    if version < 12 {
+        txn.execute_unprepared(include_str!("../migrations/012_stock_sector_allocations.sql")).await?;
+        migrate_stock_sector_allocations(&txn).await?;
+        txn.execute_unprepared("PRAGMA user_version = 12").await?;
+    }
     txn.commit().await?;
+    Ok(())
+}
+
+async fn migrate_stock_sector_allocations(txn: &impl ConnectionTrait) -> Result<()> {
+    txn.execute_unprepared(
+        "INSERT INTO portfolio_stock_sector_allocations (portfolio_id, stock_id, sector_id, weight)
+         SELECT portfolio_id, id, sector_id, 100 FROM portfolio_stocks
+         WHERE asset_class = 'equity' AND sector_id IS NOT NULL",
+    )
+    .await?;
+    // 기존 테이블의 외래 키를 다시 만들 필요 없이 이전 컬럼을 비운다.
+    txn.execute_unprepared("UPDATE portfolio_stocks SET sector_id = NULL WHERE sector_id IS NOT NULL").await?;
     Ok(())
 }
 
@@ -335,11 +367,12 @@ mod tests {
             &member,
             "UPDATE settings SET title='Member';
              INSERT INTO accounts (id,company,account_number,account_type) VALUES (1,'Broker','123','isa');
-             INSERT INTO stocks (id,name,symbol,asset_class) VALUES (1,'Member stock','SAME','equity');
+             INSERT INTO sectors (id,name) VALUES (1,'기존 섹터');
+             INSERT INTO stocks (id,name,symbol,asset_class,sector_id) VALUES (1,'Member stock','SAME','equity',1);
              INSERT INTO stocks (id,name,symbol,asset_class) VALUES (7,'Deleted stock','OLD','equity');
              DELETE FROM stocks WHERE id=7;
              INSERT INTO holdings (id,stock_id,account_id,currency,market_value) VALUES (1,1,1,'KRW',123);
-             INSERT INTO sector_changes (stock_id,stock_name,reason) VALUES (7,'Deleted stock','History');
+             INSERT INTO sector_changes (stock_id,stock_name,to_sector,reason) VALUES (7,'Deleted stock','기존 섹터','History');
              INSERT INTO kb_connection (id,sealed,verified_at) VALUES (1,x'1234','2026-12-09');",
         ).await;
 
@@ -362,6 +395,10 @@ mod tests {
             model::load_stock(&personal, 1).await.unwrap().unwrap().name,
             "Member stock"
         );
+        assert_eq!(
+            model::load_stock(&personal, 1).await.unwrap().unwrap().sector_weights,
+            [(1, 100.0)].into()
+        );
         assert!(model::load_holdings(&default).await.unwrap().is_empty());
         assert_eq!(
             model::load_holding(&personal, 1)
@@ -371,13 +408,10 @@ mod tests {
                 .account_id,
             Some(1)
         );
-        assert_eq!(
-            model::load_sector_changes(&personal, Some(7), 10)
-                .await
-                .unwrap()
-                .len(),
-            1
-        );
+        let changes = model::load_sector_changes(&personal, Some(7), 10).await.unwrap();
+        assert_eq!(changes.len(), 1);
+        assert_eq!(changes[0].to_sector_allocations[0].sector, "기존 섹터");
+        assert_eq!(changes[0].to_sector_allocations[0].weight, 100.0);
 
         let session = db.query_one_raw(Statement::from_string(DbBackend::Sqlite,
             "SELECT p.id FROM sessions s JOIN portfolios p ON p.user_id=s.user_id WHERE s.token_hash='legacy-session'"

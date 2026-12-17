@@ -28,10 +28,10 @@ const INSTRUCTIONS: &str = "가족 투자 포트폴리오의 현황을 조회하
   · delete_stocks는 연결된 보유 주식이 0일 때만 성공합니다(보유 중인 종목은 삭제 불가).\n\
   · holdings는 계좌별 실제 보유 원장(수량·가격·평가액·매입가·손익)이며 list_holdings로 조회합니다.\n\
 - 역할 경계(사실 데이터 보호): 계좌 등록/삭제, 시세·환율·평가 기준일 직접 갱신, 보유 잔고 직접 수정/삭제는 MCP에서 불가능하며 REST API(/api/accounts, /api/market-data, /api/holdings)로 처리해야 합니다.\n\
-- 주식 종목은 주 섹터 하나에만 속하고, 다른 사업 노출은 exposures 태그로만 기록합니다(중복 합산 금지).\n\
+- 주식 종목의 평가액과 목표는 sector_allocations의 기여 비중에 따라 각 섹터에 배정됩니다. 미배정 비중은 미분류로 집계됩니다.\n\
 - 전략 원칙과 점검 규칙은 get_strategy 결과의 settings.notes에 있으니 조언 전에 확인하세요.\n\
 - 후보 근거는 query_kb, ETF 비교는 list_etf_benchmarks → compare_sector_etf를 사용하세요. 조회 기준일과 출처를 표시하세요.\n\
-- 관심종목만 등록할지 비중도 조정할지 사용자에게 확인하세요. 섹터 내 % 변경은 preview_sector_allocation 결과를 제시하고 사용자가 승인한 동일 입력과 preview_id로 apply_sector_allocation을 호출하세요.";
+- 관심종목만 등록할지 비중도 조정할지 사용자에게 확인하세요. 섹터 내 목표 % 변경은 preview_sector_allocation 결과와 다른 섹터에 대한 영향을 제시하고 사용자가 승인한 동일 입력과 preview_id로 apply_sector_allocation을 호출하세요.";
 
 // ───────────────────────── JSON-RPC ─────────────────────────
 
@@ -240,12 +240,12 @@ async fn run_tool(db: &PortfolioDb, kb: Option<&Kb>, name: &str, args: Value, tr
 }
 
 async fn get_portfolio_summary(db: &PortfolioDb) -> Result<Value> {
-    Ok(serde_json::to_value(summary::compute(&model::load_portfolio(db).await?))?)
+    Ok(serde_json::to_value(summary::compute(&model::load_snapshot(db).await?))?)
 }
 
 async fn list_stocks(db: &PortfolioDb, args: Value) -> Result<Value> {
     let filter: StockFilter = parse(args)?;
-    let p = model::load_portfolio(db).await?;
+    let p = model::load_snapshot(db).await?;
     let views = summary::filter_stocks(summary::stock_views(&p), &filter);
     let held_count = views.iter().filter(|s| s.held).count();
     let unheld_count = views.len() - held_count;
@@ -261,7 +261,7 @@ async fn list_stocks(db: &PortfolioDb, args: Value) -> Result<Value> {
 
 async fn list_holdings(db: &PortfolioDb, args: Value) -> Result<Value> {
     let filter: HoldingFilter = parse(args)?;
-    let p = model::load_portfolio(db).await?;
+    let p = model::load_snapshot(db).await?;
     let views = summary::filter_holdings(summary::holding_views(&p), &filter);
     let total: f64 = views.iter().map(|h| h.value_krw).sum();
     Ok(json!({ "count": views.len(), "total_value_krw": total, "holdings": views }))
@@ -278,14 +278,14 @@ async fn get_sector_change_history(db: &PortfolioDb, args: Value) -> Result<Valu
 }
 
 async fn list_accounts(db: &PortfolioDb) -> Result<Value> {
-    let (accounts, unassigned) = summary::account_views(&model::load_portfolio(db).await?);
+    let (accounts, unassigned) = summary::account_views(&model::load_snapshot(db).await?);
     Ok(json!({ "accounts": accounts, "unassigned_account_value": unassigned }))
 }
 
 async fn upsert_stocks(db: &PortfolioDb, args: Value) -> Result<Value> {
     let a: StocksArgs = parse(args)?;
     let res = ops::upsert_stocks(db, a.stocks).await?;
-    let p = model::load_portfolio(db).await?;
+    let p = model::load_snapshot(db).await?;
     let saved: Vec<_> = summary::stock_views(&p).into_iter().filter(|s| res.ids.contains(&s.id)).collect();
     Ok(json!({ "saved": saved, "warnings": res.warnings }))
 }
@@ -367,7 +367,7 @@ fn tool_definitions(transport: Transport) -> Vec<Value> {
     let string_array = |desc: &str| json!({ "type": "array", "items": { "type": "string" }, "description": desc });
 
     let plan_properties = json!({
-        "sector":{"type":"string","description":"등록된 주 섹터 이름"},
+        "sector":{"type":"string","description":"등록된 섹터 이름"},
         "stocks":{"type":"array","minItems":1,"maxItems":200,"items":{
             "type":"object","additionalProperties":false,"required":["weight_in_sector"],
             "oneOf":[{"required":["id"],"not":{"anyOf":[{"required":["name"]},{"required":["symbol"]}]}},{"required":["symbol","name"],"not":{"required":["id"]}}],
@@ -386,28 +386,28 @@ fn tool_definitions(transport: Transport) -> Vec<Value> {
                 "symbol":{"type":"string"},"exchange":{"type":"string","enum":["KRX","NAS","NYS","AMX","HKS","SHS","SZS","TSE","HSX","HNX"]},"next_key":{"type":"string","maxLength":512}
             }},"annotations":external_read}),
         json!({"name":"list_etf_benchmarks","title":"비교 ETF 목록","description":"지원하는 ETF의 투자 목적과 운용사 보유내역 출처를 읽고 섹터 설명과 유사한 ETF를 고른다.","inputSchema":{"type":"object","properties":{}},"annotations":read_only()}),
-        json!({"name":"compare_sector_etf","title":"ETF와 섹터 구성 비교","description":"iShares의 공개 CSV를 조회해 섹터 안의 현재·목표 비중과 ETF 편입 비중을 비교한다. ETF에만 있는 종목도 반환한다. 기준일과 미매칭 항목을 확인하고 조정을 제안한다.",
+        json!({"name":"compare_sector_etf","title":"ETF와 섹터 구성 비교","description":"iShares의 공개 CSV를 조회해 섹터 안의 현재·목표 비중과 ETF 편입 비중을 비교한다. 종목의 평가액과 목표는 해당 섹터 기여 비중만큼 배정한다. ETF에만 있는 종목도 반환한다.",
             "inputSchema":{"type":"object","additionalProperties":false,"required":["sector","etf"],"properties":{"sector":{"type":"string"},"etf":{"type":"string","description":"벤치마크 코드 또는 iShares 미국 상품 페이지 HTTPS 주소"},"limit":{"type":"integer","minimum":1,"maximum":200},"offset":{"type":"integer","minimum":0}}},"annotations":external_read}),
-        json!({"name":"preview_sector_allocation","title":"섹터 내 목표 변경 미리보기","description":"기존 종목은 id, 신규 종목은 name과 symbol을 지정한다. 섹터 내부 %를 전체 기준으로 환산하고 기존·신규 목표, 미배정 비중과 preview_id를 반환한다. 변경하지 않는 종목은 생략한다.",
+        json!({"name":"preview_sector_allocation","title":"섹터 내 목표 변경 미리보기","description":"기존 종목은 id, 신규 종목은 name과 symbol을 지정한다. 해당 섹터 기여 비중을 반영해 섹터 내부 목표 %를 전체 종목 목표로 환산한다. 신규 종목은 해당 섹터에 100%를 배정한다. 목표 변경, 미배정 목표 비중, 다른 섹터에 대한 영향(other_sectors), preview_id를 반환한다.",
             "inputSchema":{"type":"object","required":["sector","stocks"],"additionalProperties":false,"properties":plan_properties},"annotations":read_only()}),
         json!({"name":"apply_sector_allocation","title":"승인한 섹터 목표 적용","description":"사용자가 승인한 미리보기와 동일한 sector, stocks, preview_id를 받아 한 트랜잭션으로 반영한다. 미리보기 전제가 바뀌면 새 승인이 필요하다.",
             "inputSchema":{"type":"object","required":["sector","stocks","preview_id"],"additionalProperties":false,"properties":apply_properties},"annotations":write(false,false)}),
         json!({
             "name": "get_portfolio_summary",
             "title": "포트폴리오 현황 요약",
-            "description": "현재 가족 포트폴리오 상태를 계산해 돌려준다: 총 평가액(KRW), 보유·모니터링 종목 수, 자산군별/주 섹터별 현재 비중 vs 목표 비중과 목표 금액·차액(gap_value>0이면 부족), 섹터 그룹 합산 점검, 소유자별·계좌별 금액, 보조 노출 태그 집계, 상위 10개 종목(여러 계좌의 같은 종목은 합산), 경고(alerts: critical/warning/info). status 값: ok | over | under | over_max.",
+            "description": "총 평가액(KRW), 자산군·섹터별 현재 비중과 목표, 섹터 그룹, 미분류 금액, 계좌와 소유자별 금액, 보유·모니터링 종목 수, 보조 노출 태그, 상위 10개 종목, 경고를 반환한다. 섹터 평가액은 각 종목의 섹터 기여 비중만큼 합산한다. gap_value가 양수이면 목표 대비 부족하다. status 값: ok | over | under | over_max.",
             "inputSchema": { "type": "object", "properties": {} },
             "annotations": read_only(),
         }),
         json!({
             "name": "list_stocks",
             "title": "모니터링·목표 종목 목록",
-            "description": "포트폴리오에서 모니터링·관리하는 종목 전체를 조회한다(1종목 1행, 보유 종목 + 미보유 관심/목표 종목 모두 포함). 모든 계좌의 보유분을 합산한 평가액·비중과 목표 비중·목표 금액·차액(gap_value>0이면 부족)·보유 여부(held)·보유 계좌 수(holding_count)를 포함한다. 모든 필터는 선택이며 대소문자를 구분하지 않는다.",
+            "description": "보유 종목과 미보유 관심·목표 종목을 한 종목당 한 행으로 조회한다. 모든 계좌의 보유분을 합산한 평가액, 목표 비중, 차액, 보유 여부와 섹터 기여 비중(sector_allocations)을 포함한다.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "asset_class": { "type": "string", "description": "자산군 code로 필터 (equity, cash, gold, bond 등)" },
-                    "sector": { "type": "string", "description": "주 섹터 이름으로 필터 (예: AI Infrastructure)" },
+                    "sector": { "type": "string", "description": "이 섹터에 비중이 배정된 종목만 조회 (예: AI Infrastructure)" },
                     "held": { "type": "boolean", "description": "true=보유 중인 종목만, false=미보유 모니터링 종목만" },
                     "has_target": { "type": "boolean", "description": "true=목표 비중(target_weight)이 설정된 종목만, false=미설정 종목만" },
                     "query": { "type": "string", "description": "종목명·티커·메모·태그 부분 일치 검색" }
@@ -418,13 +418,13 @@ fn tool_definitions(transport: Transport) -> Vec<Value> {
         json!({
             "name": "list_holdings",
             "title": "계좌별 보유 잔고 목록",
-            "description": "실제 보유 잔고를 평가액 내림차순으로 조회한다(계좌별 한 행). 각 보유 행의 소속 종목(stock_id), 계좌, 보유 통화 평가액, 수량, 현재가, 매입단가, 손익, 수익률, 환율, KRW 환산액, 비중, 주 섹터, 태그를 포함한다. 모든 필터는 선택이며 대소문자를 구분하지 않는다.",
+            "description": "실제 보유 잔고를 평가액 내림차순으로 조회한다(계좌별 한 행). 각 행에 종목과 계좌 정보, 평가액, 수량, 가격, 손익, 환율, sector_allocations와 태그를 포함한다. 섹터 필터는 배정된 종목을 선택하고 평가액은 각 보유 행 전체 금액을 반환한다.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "stock_id": { "type": "integer", "description": "종목 id(stocks.id)로 필터" },
                     "asset_class": { "type": "string", "description": "자산군 code로 필터 (equity, cash, gold, bond 등)" },
-                    "sector": { "type": "string", "description": "주 섹터 이름으로 필터 (예: AI Infrastructure)" },
+                    "sector": { "type": "string", "description": "이 섹터에 비중이 배정된 종목의 보유 내역만 조회 (예: AI Infrastructure)" },
                     "owner": { "type": "string", "description": "소유자로 필터 (예: 본인, 배우자)" },
                     "account_id": { "type": "integer", "description": "계좌 id로 필터 (list_accounts)" },
                     "account_type": { "type": "string", "description": "계좌 종류로 필터: general(종합), isa(ISA), pension_savings(연금저축), cma(CMA), gold(금거래). 한글 이름도 가능" },
@@ -442,8 +442,8 @@ fn tool_definitions(transport: Transport) -> Vec<Value> {
         }),
         json!({
             "name": "get_sector_change_history",
-            "title": "주 섹터 변경 이력",
-            "description": "종목의 주 섹터 변경 이력(날짜, 이전/이후 섹터, 사유)을 최신순으로 조회한다.",
+            "title": "종목 섹터 비중 변경 이력",
+            "description": "종목의 이전·이후 섹터 기여 비중(from_sector_allocations, to_sector_allocations), 사유, 날짜를 최신순으로 조회한다.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -463,7 +463,7 @@ fn tool_definitions(transport: Transport) -> Vec<Value> {
         json!({
             "name": "upsert_stocks",
             "title": "모니터링·목표 종목 추가/수정",
-            "description": "모니터링·목표 관리 종목(1종목 1행)을 추가하거나 분류·목표·메타데이터를 수정한다(여러 건을 한 트랜잭션으로 처리, 하나라도 실패하면 전체 롤백). 아직 보유하지 않은 관심·매수 후보 종목을 등록해 목표 비중을 설정하거나, 기존 보유 종목의 자산군·주 섹터·목표 비중·보조 노출·전략 태그·메모를 수정하는 데 사용한다. 보유 수량·가격·평가액·계좌 같은 잔고 팩트는 변경하지 않는다. id가 있으면 해당 종목의 전달된 필드만 수정하고, 없으면 symbol 또는 name으로 기존 종목을 찾아 수정하거나 새 모니터링 종목(보유 0)을 만든다. null을 보내면 해당 선택 필드를 비운다. 기존 종목의 주 섹터를 바꾸면 sector_change_reason이 필수이며 이력에 남는다.",
+            "description": "모니터링·목표 관리 종목의 분류·섹터 기여 비중·종목 목표·태그·메모를 일괄 저장한다. id가 있으면 전달된 필드만 수정하고, 없으면 symbol 또는 name으로 기존 종목을 찾거나 새 모니터링 종목을 만든다. 기존 종목의 섹터 비중을 바꾸려면 sector_change_reason이 필요하다. equity에서 다른 자산군으로 바꾸면 섹터 비중을 비운다. 하나라도 실패하면 전체가 롤백된다.",
             "inputSchema": {
                 "type": "object",
                 "required": ["stocks"],
@@ -473,17 +473,31 @@ fn tool_definitions(transport: Transport) -> Vec<Value> {
                         "minItems": 1,
                         "items": {
                             "type": "object",
+                            "not": { "required": ["sector", "sector_allocations"] },
                             "properties": {
                                 "id": { "type": "integer", "description": "수정할 종목 id(stocks.id). 생략하면 symbol/name으로 매칭하거나 새 종목 생성" },
                                 "name": { "type": "string", "description": "종목명 (새 종목 필수)" },
                                 "symbol": nullable_string("티커 (예: NVDA, TSM, 005930.KS, 7974.T). 대문자로 저장되며 엑셀 임포트·시세 갱신 매칭 키로 사용"),
                                 "asset_class": { "type": "string", "description": "자산군 code (새 종목 필수): equity=주식 위험자산, cash=현금, gold=금, bond=채권 등" },
-                                "sector": nullable_string("주 섹터 이름 (asset_class=equity만). get_strategy의 sectors 중 하나"),
+                                "sector": nullable_string("단일 섹터를 100%로 지정하는 호환 입력. null은 미분류"),
+                                "sector_allocations": {
+                                    "type": ["array", "null"],
+                                    "description": "equity 종목의 섹터 비중 전체 교체. 등록된 섹터 이름은 한 번씩만 지정하고 합계는 100% 이하로 한다. 남은 비중은 미분류로 집계한다. [] 또는 null은 모두 비우고, 생략하면 기존 설정을 유지한다.",
+                                    "items": {
+                                        "type": "object",
+                                        "additionalProperties": false,
+                                        "required": ["sector", "weight"],
+                                        "properties": {
+                                            "sector": { "type": "string", "description": "get_strategy에 있는 섹터 이름" },
+                                            "weight": { "type": "number", "exclusiveMinimum": 0, "maximum": 100, "description": "종목 내 섹터 기여 비중 (%)" }
+                                        }
+                                    }
+                                },
                                 "target_weight": nullable_number("종목 목표 비중 (가족 전체 대비 %, 0~100). 미보유 종목도 목표 금액·부족액 계산에 사용"),
                                 "exposures": string_array("보조 노출 태그 (예: Cloud Infrastructure). 전달 시 전체 교체"),
                                 "strategy_tags": string_array("전략 태그 (예: Income / Covered Call). 전달 시 전체 교체"),
                                 "note": nullable_string("분류 이유·투자 논리·모니터링 메모"),
-                                "sector_change_reason": { "type": "string", "description": "기존 종목의 주 섹터를 바꿀 때 필수인 변경 사유" }
+                                "sector_change_reason": { "type": "string", "description": "기존 종목의 섹터 배정이나 기여 비중이 바뀔 때 필수인 변경 사유" }
                             }
                         }
                     }
@@ -678,6 +692,55 @@ mod tests {
     async fn rpc(db: &PortfolioDb, req: Value) -> Value {
         let raw = handle_raw(db, None, &req.to_string(), Transport::Stdio).await.expect("응답 필요");
         serde_json::from_str(&raw).unwrap()
+    }
+
+    #[tokio::test]
+    async fn mcp_sector_contributions_are_weighted_and_patch_atomically() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = crate::db::connect(&dir.path().join("test.db")).await.unwrap();
+        upsert_sectors(&db, json!({"sectors":[{"name":"AI"},{"name":"전력망"}]})).await.unwrap();
+        upsert_sector_groups(&db, json!({"sector_groups":[{"name":"합산","sectors":["AI","전력망"]}]})).await.unwrap();
+        let allocations = json!([{"sector":"AI","weight":60.0},{"sector":"전력망","weight":30.0}]);
+        let created = upsert_stocks(&db, json!({"stocks":[{"name":"혼합 종목","asset_class":"equity",
+            "sector_allocations":allocations}]})).await.unwrap();
+        let id = created["saved"][0]["id"].as_i64().unwrap();
+        for value in [200.0, 800.0] {
+            let holding = serde_json::from_value(json!({"stock_id":id,"market_value":value})).unwrap();
+            ops::upsert_holdings(&db, vec![holding]).await.unwrap();
+        }
+        let summary = get_portfolio_summary(&db).await.unwrap();
+        assert_eq!(summary["equity_value"], 1000.0);
+        assert_eq!(summary["sectors"][0]["current_value"], 600.0);
+        assert_eq!(summary["sectors"][1]["current_value"], 300.0);
+        assert_eq!(summary["sectors"][1]["holdings"], json!(["혼합 종목"]));
+        assert_eq!(summary["sector_groups"][0]["current_value"], 900.0);
+        assert_eq!(summary["unclassified_equity_value"], 100.0);
+        assert_eq!(summary["top_holdings"][0]["sector_allocations"], allocations);
+        assert_eq!(list_holdings(&db, json!({"sector":"전력망"})).await.unwrap()["count"], 2);
+        assert!(delete_strategy_items(&db, json!({"sectors":["전력망"]})).await.is_err());
+
+        let changed = json!([{"sector":"AI","weight":55.0},{"sector":"전력망","weight":35.0}]);
+        assert!(upsert_stocks(&db, json!({"stocks":[{"id":id,"sector_allocations":changed}]})).await.is_err());
+        for invalid in [
+            json!([{"sector":"AI","weight":65},{"sector":"전력망","weight":40}]),
+            json!([{"sector":"AI","weight":40},{"sector":"ai","weight":40}]),
+        ] {
+            assert!(upsert_stocks(&db, json!({"stocks":[
+                {"id":id,"sector_allocations":changed,"sector_change_reason":"비중 조정"},
+                {"name":"잘못된 종목","asset_class":"equity","sector_allocations":invalid}
+            ]})).await.is_err());
+        }
+        let unchanged = list_stocks(&db, json!({"sector":"전력망"})).await.unwrap();
+        assert_eq!(unchanged["stocks"][0]["sector_allocations"], allocations);
+        assert_eq!(get_sector_change_history(&db, json!({})).await.unwrap()["changes"], json!([]));
+
+        upsert_stocks(&db, json!({"stocks":[{"id":id,"sector_allocations":changed,
+            "sector_change_reason":"비중 조정"}]})).await.unwrap();
+        upsert_stocks(&db, json!({"stocks":[{"id":id,"target_weight":10.0}]})).await.unwrap();
+        let history = get_sector_change_history(&db, json!({"stock_id":id})).await.unwrap();
+        assert_eq!(history["changes"].as_array().unwrap().len(), 1);
+        assert_eq!(history["changes"][0]["from_sector_allocations"], allocations);
+        assert_eq!(history["changes"][0]["to_sector_allocations"], changed);
     }
 
     #[tokio::test]
