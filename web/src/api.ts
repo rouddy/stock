@@ -103,11 +103,16 @@ export interface Alert {
   message: string
 }
 
+export interface SectorAllocation {
+  sector: string
+  weight: number
+}
+
 export interface TopHolding {
   id: number
   holdingIds: number[]
   name: string
-  sector: string | null
+  sectorAllocations: SectorAllocation[]
   valueKrw: number
   weight: number
 }
@@ -141,7 +146,7 @@ export interface StockView {
   symbol: string | null
   assetClass: string
   assetClassName: string
-  sector: string | null
+  sectorAllocations: SectorAllocation[]
   held: boolean
   holdingCount: number
   holdingIds: number[]
@@ -172,6 +177,7 @@ export interface HoldingView {
   assetClass: string
   assetClassName: string
   sector: string | null
+  sectorAllocations: SectorAllocation[]
   currency: string
   quantity: number | null
   price: number | null
@@ -197,8 +203,8 @@ export interface SectorChange {
   id: number
   stockId: number
   stockName: string
-  fromSector: string | null
-  toSector: string | null
+  fromSectorAllocations: SectorAllocation[]
+  toSectorAllocations: SectorAllocation[]
   reason: string
   changedAt: string
 }
@@ -340,7 +346,7 @@ const DASHBOARD_QUERY = /* GraphQL */ `
         id
         holdingIds
         name
-        sector
+        sectorAllocations { sector weight }
         valueKrw
         weight
       }
@@ -357,7 +363,7 @@ const DASHBOARD_QUERY = /* GraphQL */ `
       symbol
       assetClass
       assetClassName
-      sector
+      sectorAllocations { sector weight }
       held
       holdingCount
       holdingIds
@@ -387,6 +393,7 @@ const DASHBOARD_QUERY = /* GraphQL */ `
       assetClass
       assetClassName
       sector
+      sectorAllocations { sector weight }
       currency
       quantity
       price
@@ -411,8 +418,8 @@ const DASHBOARD_QUERY = /* GraphQL */ `
       id
       stockId
       stockName
-      fromSector
-      toSector
+      fromSectorAllocations { sector weight }
+      toSectorAllocations { sector weight }
       reason
       changedAt
     }
@@ -493,7 +500,7 @@ export interface SectorSavePayload {
 export interface StockAllocationPayload {
   id: number
   asset_class: string
-  sector: string | null
+  sector_allocations?: SectorAllocation[]
   target_weight?: number | null
   sector_change_reason?: string
 }
@@ -503,7 +510,7 @@ export interface StockUpsertPayload {
   name?: string
   symbol?: string | null
   asset_class?: string
-  sector?: string | null
+  sector_allocations?: SectorAllocation[]
   target_weight?: number | null
   exposures?: string[]
   strategy_tags?: string[]

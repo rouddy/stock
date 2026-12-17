@@ -946,7 +946,16 @@ mod tests {
         assert_eq!(response.status(), Status::Ok);
         let body = response.into_string().await.unwrap();
         assert!(!body.contains("private-key-value"));
-        assert_eq!(serde_json::from_str::<Value>(&body).unwrap()["connections"]["koreaexim"]["configured"], true);
+        let status: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(
+            status["connections"]["koreaexim"],
+            json!({
+                "configured": true,
+                "sync_holdings": false,
+                "public_fields": {},
+                "saved_secrets": ["api_key"],
+            })
+        );
         assert_eq!(post("sync", json!({})).dispatch().await.status(), Status::BadRequest);
         for hours in [12, 24, 168, 13] {
             let response = post("schedule", json!({"interval_hours":hours,"fx_provider":"koreaexim","quote_provider":"kb"}))
@@ -1111,17 +1120,18 @@ mod tests {
             .await;
         assert_eq!(bad_res.status(), Status::BadRequest);
 
+        let allocations = json!([{"sector":"Space & Defense","weight":65.0},{"sector":"Energy","weight":25.0}]);
         let ok_res = client
             .post("/api/allocation/stocks").cookie(session.clone())
             .header(ContentType::JSON)
-            .body(json!({ "stocks": [{ "id": first_equity_stock_id, "asset_class": "equity", "sector": "Space & Defense", "sector_change_reason": "테스트 섹터 이동" }] }).to_string())
+            .body(json!({ "stocks": [{ "id": first_equity_stock_id, "asset_class": "equity", "sector_allocations": allocations, "sector_change_reason": "테스트 섹터 이동" }] }).to_string())
             .dispatch()
             .await;
         assert_eq!(ok_res.status(), Status::Ok);
 
         // 5) GraphQL로 변경 결과 확인 (섹터 변경 이력 포함)
         let check_gql = json!({
-            "query": "{ summary { assetClasses { code name targetWeight } } sectorChanges(limit: 5) { stockId toSector reason } }"
+            "query": "{ summary { assetClasses { code name targetWeight } } sectorChanges(limit: 5) { stockId toSector toSectorAllocations { sector weight } reason } stocks(sector: \"energy\") { id sectorAllocations { sector weight } } }"
         });
         let res = client
             .post("/api/graphql")
@@ -1135,6 +1145,10 @@ mod tests {
         assert_eq!(check["data"]["summary"]["assetClasses"].as_array().unwrap().len(), 5);
         assert_eq!(check["data"]["sectorChanges"][0]["stockId"], first_equity_stock_id);
         assert_eq!(check["data"]["sectorChanges"][0]["toSector"], "Space & Defense");
+        assert_eq!(check["data"]["sectorChanges"][0]["toSectorAllocations"], allocations);
+        assert!(check["data"]["stocks"].as_array().unwrap().iter().any(|stock| {
+            stock["id"] == first_equity_stock_id && stock["sectorAllocations"] == allocations
+        }));
         assert_eq!(check["data"]["sectorChanges"][0]["reason"], "테스트 섹터 이동");
     }
 

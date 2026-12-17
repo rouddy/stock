@@ -188,19 +188,26 @@ pub async fn compare(db: &PortfolioDb, args: Comparison) -> Result<Value> {
     let (url, fund) = benchmark(&args.etf)?;
     let limit = args.limit.unwrap_or(50);
     ensure!((1..=200).contains(&limit), "limit은 1~200입니다");
-    let p = model::load_portfolio(db).await?;
+    let p = model::load_snapshot(db).await?;
     let s = sector(&p, &args.sector)?;
     let response = kb::http_client().get(url).send().await?;
     let basket = parse_csv(&kb::limited_body(response, 4 * 1024 * 1024).await?)?;
-    let budget = sector_budget(&p, s)?;
-    let stocks: Vec<_> = summary::stock_views(&p)
-        .into_iter()
-        .filter(|row| row.sector.as_deref() == Some(&s.name))
-        .collect();
+    compare_basket(&p, s, basket, fund, limit, args.offset.unwrap_or(0))
+}
+
+fn compare_basket(
+    p: &model::Portfolio,
+    s: &model::Sector,
+    basket: Basket,
+    fund: Value,
+    limit: usize,
+    offset: usize,
+) -> Result<Value> {
+    let budget = sector_budget(p, s)?;
     let mut values = BTreeMap::<i64, f64>::new();
     for h in &p.holdings {
-        if p.stock(h.stock_id).is_some_and(|stock| stock.sector_id == Some(s.id)) {
-            *values.entry(h.stock_id).or_default() += summary::value_krw(&p, h);
+        if let Some(stock) = p.stock(h.stock_id) {
+            *values.entry(h.stock_id).or_default() += summary::value_krw(p, h) * stock.sector_fraction(s.id);
         }
     }
     let total: f64 = values.values().sum();
@@ -214,10 +221,13 @@ pub async fn compare(db: &PortfolioDb, args: Comparison) -> Result<Value> {
             rows.push(json!({"name":holding.name,"symbol":holding.symbol,"exchange":holding.exchange,"etf_weight":holding.weight,"match_status":"unresolved","current_sector_weight":null,"target_sector_weight":null,"diff_pp":null}));
         }
     }
-    for stock in &stocks {
+    for (stock, fraction) in summary::stock_views(p).into_iter().filter_map(|stock| {
+        let fraction = stock.sector_allocations.iter().find(|a| a.sector == s.name)?.weight / 100.0;
+        Some((stock, fraction))
+    }) {
         let matched = stock.symbol.as_ref().and_then(|key| members.remove(key));
         let weight = matched.and_then(|(_, weight)| weight);
-        let target = stock.target_weight.filter(|_| budget > 0.0).map(|w| 100.0 * w / budget);
+        let target = stock.target_weight.filter(|_| budget > 0.0).map(|w| 100.0 * w * fraction / budget);
         rows.push(json!({"name":stock.name,"symbol":stock.symbol,"id":stock.id,"held":stock.held,"etf_weight":weight,
             "match_status":if matched.is_some(){"matched"}else{"portfolio_only"},
             "current_sector_weight":(total>0.0).then(||100.0*values.get(&stock.id).copied().unwrap_or(0.0)/total),"target_sector_weight":target,
@@ -235,7 +245,6 @@ pub async fn compare(db: &PortfolioDb, args: Comparison) -> Result<Value> {
             .total_cmp(&a["etf_weight"].as_f64().unwrap_or(-1.0))
     });
     let count = rows.len();
-    let offset = args.offset.unwrap_or(0);
     Ok(
         json!({"source":"iShares","benchmark":fund,"as_of":basket.date,"valuation_date":p.settings.valuation_date,
         "sector":s.name,"description":s.description,"non_equity_weight":basket.other_weight,"missing_weight_count":basket.missing_weights,"count":count,
@@ -246,6 +255,38 @@ pub async fn compare(db: &PortfolioDb, args: Comparison) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn etf_comparison_scales_current_and_target_weights_by_sector_contribution() {
+        use crate::ops;
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = crate::db::connect(&dir.path().join("test.db")).await.unwrap();
+        ops::upsert_asset_classes(&db, vec![serde_json::from_value(
+            json!({"code":"equity","target_weight":100}),
+        ).unwrap()]).await.unwrap();
+        ops::upsert_sectors(&db, vec![serde_json::from_value(
+            json!({"name":"AI","target_weight":40}),
+        ).unwrap()]).await.unwrap();
+        let stocks = [
+            json!({"name":"혼합 종목","symbol":"AAA","asset_class":"equity","target_weight":40,
+                "sector_allocations":[{"sector":"AI","weight":25}]}),
+            json!({"name":"단일 섹터 종목","symbol":"BBB","asset_class":"equity","sector":"AI"}),
+        ].into_iter().map(|item| serde_json::from_value(item).unwrap()).collect();
+        let ids = ops::upsert_stocks(&db, stocks).await.unwrap().ids;
+        let holdings = ids.into_iter().map(|id| {
+            serde_json::from_value(json!({"stock_id":id,"market_value":400.0})).unwrap()
+        }).collect();
+        ops::upsert_holdings(&db, holdings).await.unwrap();
+        let portfolio = model::load_snapshot(&db).await.unwrap();
+        let basket = parse_csv(b"Fund Holdings as of,\"Nov 27, 2026\"\nTicker,Name,Asset Class,Exchange,Weight (%)\nAAA,Company,Equity,NASDAQ,70\nBBB,Other,Equity,NASDAQ,30\n").unwrap();
+        let result = compare_basket(&portfolio, sector(&portfolio, "AI").unwrap(), basket, Value::Null, 50, 0).unwrap();
+        assert_eq!(result["rows"][0]["symbol"], "AAA");
+        assert_eq!(result["rows"][0]["current_sector_weight"], 20.0);
+        assert_eq!(result["rows"][0]["target_sector_weight"], 25.0);
+        assert_eq!(result["rows"][1]["current_sector_weight"], 80.0);
+    }
+
     #[test]
     fn unpublished_weights_and_product_urls() {
         let csv=b"Fund Holdings as of,\"Nov 27, 2026\"\nTicker,Name,Asset Class,Exchange,Market Weight\nAAA,Company,Equity,NASDAQ,-\nUSD,Cash,Cash,-,2.1\n";

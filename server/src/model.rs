@@ -3,17 +3,21 @@
 //! SeaORM 엔티티(entity/*)를 계산·응답에 쓰기 좋은 형태로 바꾼다.
 //! 같은 구조체를 MCP(JSON, snake_case)와 GraphQL(camelCase) 응답에 함께 쓴다.
 
+use std::collections::{BTreeMap, HashMap};
+
 use anyhow::{Context, Result};
 use async_graphql::{Enum, SimpleObject};
 use sea_orm::{ColumnTrait, ConnectionTrait, EntityTrait, QueryFilter, QueryOrder, QuerySelect};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::portfolio_db::PortfolioDb;
 use crate::entity::{
     account, asset_class, fx_rate, holding, sector, sector_change, sector_group, sector_group_member, settings, stock,
+    stock_sector_allocation,
 };
 
 pub const EQUITY: &str = "equity";
+pub const SECTOR_WEIGHT_EPSILON: f64 = 1e-8;
 
 /// 포트폴리오 설정과 한도 규칙
 #[derive(Debug, Clone, Serialize, SimpleObject)]
@@ -92,7 +96,7 @@ impl From<asset_class::Model> for AssetClass {
     }
 }
 
-/// Level 2 주 섹터 목표
+/// Level 2 섹터 목표
 #[derive(Debug, Clone, Serialize, SimpleObject)]
 pub struct Sector {
     pub id: i64,
@@ -229,6 +233,34 @@ impl TryFrom<account::Model> for Account {
     }
 }
 
+/// 종목 평가액과 전체 기준 목표 비중에서 섹터에 배정하는 몫
+#[derive(Debug, Clone, Deserialize, Serialize, SimpleObject)]
+#[serde(deny_unknown_fields)]
+pub struct SectorAllocation {
+    pub sector: String,
+    /// 종목 내 기여 비중 (%)
+    pub weight: f64,
+}
+
+pub type SectorWeights = BTreeMap<i64, f64>;
+
+pub fn named_sector_allocations(weights: &SectorWeights, sectors: &[Sector]) -> Vec<SectorAllocation> {
+    let mut allocations: Vec<_> = weights
+        .iter()
+        .filter_map(|(&id, &weight)| {
+            sectors.iter().find(|s| s.id == id).map(|s| SectorAllocation { sector: s.name.clone(), weight })
+        })
+        .collect();
+    // 동률은 원장 내 섹터 ID 순서로 유지한다.
+    allocations.sort_by(|a, b| b.weight.total_cmp(&a.weight));
+    allocations
+}
+
+pub fn unclassified_sector_weight(weights: &SectorWeights) -> f64 {
+    let remaining = 100.0 - weights.values().sum::<f64>();
+    if remaining > SECTOR_WEIGHT_EPSILON { remaining } else { 0.0 }
+}
+
 /// 종목 마스터 (모니터링 · 분류 · 목표 비중 · 태그 · 메모, 1종목 1행)
 #[derive(Debug, Clone)]
 pub struct Stock {
@@ -236,7 +268,7 @@ pub struct Stock {
     pub name: String,
     pub symbol: Option<String>,
     pub asset_class: String,
-    pub sector_id: Option<i64>,
+    pub sector_weights: SectorWeights,
     pub target_weight: Option<f64>,
     pub exposures: Vec<String>,
     pub strategy_tags: Vec<String>,
@@ -254,11 +286,17 @@ impl From<stock::Model> for Stock {
             name: m.name,
             symbol: m.symbol,
             asset_class: m.asset_class,
-            sector_id: m.sector_id,
+            sector_weights: SectorWeights::new(),
             target_weight: m.target_weight,
             note: m.note,
             updated_at: m.updated_at,
         }
+    }
+}
+
+impl Stock {
+    pub fn sector_fraction(&self, sector_id: i64) -> f64 {
+        self.sector_weights.get(&sector_id).copied().unwrap_or_default() / 100.0
     }
 }
 
@@ -304,7 +342,13 @@ impl From<holding::Model> for Holding {
     }
 }
 
-/// 주 섹터 변경 이력
+#[derive(Debug, Deserialize, Serialize)]
+pub struct SectorAllocationChange {
+    pub from: Vec<SectorAllocation>,
+    pub to: Vec<SectorAllocation>,
+}
+
+/// 종목 섹터 비중 변경 이력
 #[derive(Debug, Clone, Serialize, SimpleObject)]
 pub struct SectorChange {
     pub id: i64,
@@ -312,22 +356,35 @@ pub struct SectorChange {
     pub stock_name: String,
     pub from_sector: Option<String>,
     pub to_sector: Option<String>,
+    pub from_sector_allocations: Vec<SectorAllocation>,
+    pub to_sector_allocations: Vec<SectorAllocation>,
     pub reason: String,
     /// UTC (YYYY-MM-DD HH:MM:SS)
     pub changed_at: String,
 }
 
-impl From<sector_change::Model> for SectorChange {
-    fn from(m: sector_change::Model) -> Self {
-        Self {
+impl TryFrom<sector_change::Model> for SectorChange {
+    type Error = anyhow::Error;
+
+    fn try_from(m: sector_change::Model) -> Result<Self> {
+        let legacy = |sector: &Option<String>| {
+            sector.iter().map(|name| SectorAllocation { sector: name.clone(), weight: 100.0 }).collect()
+        };
+        let allocations = match &m.allocation_details {
+            Some(details) => serde_json::from_str(details)?,
+            None => SectorAllocationChange { from: legacy(&m.from_sector), to: legacy(&m.to_sector) },
+        };
+        Ok(Self {
             id: m.id,
             stock_id: m.stock_id,
             stock_name: m.stock_name,
             from_sector: m.from_sector,
             to_sector: m.to_sector,
+            from_sector_allocations: allocations.from,
+            to_sector_allocations: allocations.to,
             reason: m.reason,
             changed_at: m.changed_at,
-        }
+        })
     }
 }
 
@@ -436,17 +493,39 @@ pub async fn load_account<C: ConnectionTrait>(db: &PortfolioDb<C>, id: i64) -> R
 }
 
 pub async fn load_stock<C: ConnectionTrait>(db: &PortfolioDb<C>, id: i64) -> Result<Option<Stock>> {
-    Ok(stock::Entity::find_by_id((db.id, id)).one(&db.conn).await?.map(Into::into))
-}
-
-pub async fn load_stocks<C: ConnectionTrait>(db: &PortfolioDb<C>) -> Result<Vec<Stock>> {
-    Ok(stock::Entity::find().filter(stock::Column::PortfolioId.eq(db.id))
-        .order_by_asc(stock::Column::Id)
+    let Some(row) = stock::Entity::find_by_id((db.id, id)).one(&db.conn).await? else {
+        return Ok(None);
+    };
+    let mut stock: Stock = row.into();
+    stock.sector_weights = stock_sector_allocation::Entity::find()
+        .filter(stock_sector_allocation::Column::PortfolioId.eq(db.id))
+        .filter(stock_sector_allocation::Column::StockId.eq(id))
         .all(&db.conn)
         .await?
         .into_iter()
-        .map(Into::into)
-        .collect())
+        .map(|a| (a.sector_id, a.weight))
+        .collect();
+    Ok(Some(stock))
+}
+
+pub async fn load_stocks<C: ConnectionTrait>(db: &PortfolioDb<C>) -> Result<Vec<Stock>> {
+    let rows = stock::Entity::find().filter(stock::Column::PortfolioId.eq(db.id))
+        .order_by_asc(stock::Column::Id)
+        .all(&db.conn)
+        .await?;
+    let mut allocations = HashMap::<i64, SectorWeights>::new();
+    for a in stock_sector_allocation::Entity::find()
+        .filter(stock_sector_allocation::Column::PortfolioId.eq(db.id))
+        .all(&db.conn)
+        .await?
+    {
+        allocations.entry(a.stock_id).or_default().insert(a.sector_id, a.weight);
+    }
+    Ok(rows.into_iter().map(|row| {
+        let mut stock: Stock = row.into();
+        stock.sector_weights = allocations.remove(&stock.id).unwrap_or_default();
+        stock
+    }).collect())
 }
 
 pub async fn load_holding<C: ConnectionTrait>(db: &PortfolioDb<C>, id: i64) -> Result<Option<Holding>> {
@@ -468,7 +547,7 @@ pub async fn load_sector_changes<C: ConnectionTrait>(db: &PortfolioDb<C>, stock_
     if let Some(id) = stock_id {
         query = query.filter(sector_change::Column::StockId.eq(id));
     }
-    Ok(query.limit(limit).all(&db.conn).await?.into_iter().map(Into::into).collect())
+    query.limit(limit).all(&db.conn).await?.into_iter().map(TryInto::try_into).collect()
 }
 
 pub async fn load_portfolio<C: ConnectionTrait>(db: &PortfolioDb<C>) -> Result<Portfolio> {
@@ -482,4 +561,11 @@ pub async fn load_portfolio<C: ConnectionTrait>(db: &PortfolioDb<C>) -> Result<P
         stocks: load_stocks(db).await?,
         holdings: load_holdings(db).await?,
     })
+}
+
+pub async fn load_snapshot(db: &PortfolioDb) -> Result<Portfolio> {
+    let txn = db.begin().await?;
+    let portfolio = load_portfolio(&txn).await?;
+    txn.commit().await?;
+    Ok(portfolio)
 }

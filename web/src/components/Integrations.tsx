@@ -19,7 +19,12 @@ const labels = {
 }
 
 type Provider = keyof typeof labels
-type Connection = { configured: boolean; sync_holdings: boolean }
+type Connection = {
+  configured: boolean
+  sync_holdings: boolean
+  public_fields?: Record<string, string>
+  saved_secrets?: string[]
+}
 type Schedule = {
   interval_hours: number
   fx_provider: Provider | null
@@ -49,7 +54,7 @@ const appKeys: Field[] = [
   { id: 'app_secret', label: 'App Secret', secret: true },
 ]
 const loginFields: Field[] = [
-  { id: 'user_id', label: '조회용 ID', secret: true },
+  { id: 'user_id', label: '조회용 ID' },
   { id: 'user_password', label: '조회용 비밀번호', secret: true },
 ]
 const accountPassword: Field = { id: 'account_password', label: '계좌 비밀번호 (선택)', secret: true }
@@ -98,7 +103,10 @@ function ConnectionForm({ provider, connection, disabled, onStatus, onDirty }: {
   const [error, setError] = useState('')
   const [saved, setSaved] = useState('')
   const holdings = holdingsDraft ?? connection?.sync_holdings ?? false
-  const dirty = holdings !== (connection?.sync_holdings ?? false) || Object.values(entries).some(value => value.trim())
+  const changedFields = Object.entries(entries).filter(([id, value]) =>
+    value.trim() !== (connection?.public_fields?.[id] ?? ''))
+  const dirty = holdings !== (connection?.sync_holdings ?? false) || changedFields.length > 0
+  const canSave = dirty || (provider === 'kb' && holdings)
   const broker = brokerSources.includes(provider)
 
   useEffect(() => {
@@ -115,7 +123,7 @@ function ConnectionForm({ provider, connection, disabled, onStatus, onDirty }: {
         ? await request<IntegrationStatus>(path, 'DELETE')
         : await request<IntegrationStatus>(path, 'POST', {
           sync_holdings: holdings,
-          fields: Object.fromEntries(Object.entries(entries).filter(([, text]) => text.trim())),
+          fields: Object.fromEntries(changedFields),
         })
       setEntries({})
       setHoldingsDraft(null)
@@ -133,13 +141,15 @@ function ConnectionForm({ provider, connection, disabled, onStatus, onDirty }: {
       {provider === 'kb' && <p className="muted">KB 잔고 응답에는 계좌번호가 없습니다. 보유종목을 반영하려면 키에 연결된 계좌를 원장에 등록하고 같은 계좌번호를 입력하세요. 키를 교체한 뒤에는 계좌번호를 다시 저장하세요.</p>}
       {(['samsungpop', 'shinhansec', 'miraeasset', 'nhsec'] as Provider[]).includes(provider) &&
         <p className="muted">조회용 ID와 비밀번호 또는 서버에 저장한 로그인 세션을 사용합니다.</p>}
-      {connection?.configured && <p className="muted">빈 입력란은 저장된 값을 유지합니다.</p>}
+      {!!connection?.saved_secrets?.length && <p className="muted">가려진 값은 새 값을 입력하면 교체됩니다.</p>}
       <div className="integration-fields">
         {fields[provider].map(field => (
           <label key={field.id}>
             {field.label}
             <input type={field.secret ? 'password' : 'text'} maxLength={512} autoComplete={field.secret ? 'new-password' : 'off'}
-              value={entries[field.id] ?? ''} disabled={disabled || busy} spellCheck={false}
+              value={entries[field.id] ?? connection?.public_fields?.[field.id] ?? ''}
+              placeholder={connection?.saved_secrets?.includes(field.id) ? '***********' : undefined}
+              disabled={disabled || busy} spellCheck={false}
               onChange={e => { setSaved(''); setEntries(current => ({ ...current, [field.id]: e.target.value })) }} />
           </label>
         ))}
@@ -152,8 +162,8 @@ function ConnectionForm({ provider, connection, disabled, onStatus, onDirty }: {
         </label>
       )}
       <div className="kb-actions">
-        <button className="button primary" type="submit" disabled={disabled || busy || !dirty}>
-          {busy ? '처리 중…' : provider === 'kb' ? '보유종목 설정 저장' : '저장'}
+        <button className="button primary" type="submit" disabled={disabled || busy || !canSave}>
+          {busy ? '처리 중…' : provider === 'kb' ? '보유종목 설정 저장' : '연동 정보 저장'}
         </button>
         {connection?.configured && provider !== 'kb' && <button type="button" className="button" disabled={disabled || busy}
           onClick={() => { if (window.confirm(labels[provider] + ' 연결을 해제할까요?')) void submit(true) }}>연결 해제</button>}

@@ -14,6 +14,7 @@ mod integrations;
 mod db;
 mod db_merge;
 mod entity;
+mod envelope;
 mod family;
 mod graphql;
 mod kb;
@@ -127,9 +128,11 @@ async fn run(cli: Cli) -> Result<()> {
             print!("{}", graphql::sdl());
             Ok(())
         }
+        "integration-worker" => integrations::serve().await,
         "serve" => {
             let (figment, config) = load_config(cli.db)?;
             let db = config.database_path.connect().await?;
+            envelope::migrate(&db, &config).await?;
             eprintln!("[db] {}", config.database_path);
             if holding_count(&PortfolioDb::default_portfolio(db.clone())).await? == 0 {
                 eprintln!("[db] 종목이 없습니다. `stock-portfolio seed` 로 예제 데이터를 넣을 수 있습니다.");

@@ -196,16 +196,9 @@ impl Editable<'_> {
     }
 }
 
-async fn snapshot(db: &PortfolioDb) -> Result<Portfolio> {
-    let txn = db.begin().await?;
-    let p = model::load_portfolio(&txn).await?;
-    txn.commit().await?;
-    Ok(p)
-}
-
 impl Scope<'_> {
     pub async fn portfolio(&self) -> Result<Portfolio> {
-        let mut combined = snapshot(&self.store.db).await?;
+        let mut combined = model::load_snapshot(&self.store.db).await?;
         if !self.children.is_empty() {
             for account in &mut combined.accounts {
                 account.portfolio_owner = Some(self.root.email.clone());
@@ -216,7 +209,7 @@ impl Scope<'_> {
         }
         for child in &self.children {
             let store = self.stores.open(child).await;
-            append_member(&mut combined, child, snapshot(&store.db).await?)?;
+            append_member(&mut combined, child, model::load_snapshot(&store.db).await?)?;
         }
         Ok(combined)
     }
@@ -279,11 +272,11 @@ fn append_member(combined: &mut Portfolio, user: &User, personal: Portfolio) -> 
                 }
                 s.asset_class = UNASSIGNED.into();
             }
-            s.sector_id = s
-                .sector_id
-                .and_then(|id| personal.sector(id))
-                .and_then(|sec| combined.sectors.iter().find(|x| x.name.eq_ignore_ascii_case(&sec.name)))
-                .map(|s| s.id);
+            s.sector_weights = s.sector_weights.iter().filter_map(|(&id, &weight)| {
+                let sector = personal.sector(id)?;
+                let mapped = combined.sectors.iter().find(|x| x.name.eq_ignore_ascii_case(&sector.name))?;
+                Some((mapped.id, weight))
+            }).collect();
             let id = s.id;
             combined.stocks.push(s);
             id

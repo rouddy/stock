@@ -3,11 +3,12 @@ import {
   api,
   type AssetClassConfig,
   type Dashboard,
+  type SectorAllocation,
   type SectorConfig,
   type StockAllocationPayload,
   type StockView,
 } from '../api'
-import { fmtKrw, fmtPct, fmtPp } from '../format'
+import { fmtKrw, fmtNum, fmtPct, fmtPp, fmtSectorAllocations, SECTOR_WEIGHT_EPSILON } from '../format'
 import { HoldingsImport } from './HoldingsImport'
 import { Integrations } from './Integrations'
 import { McpToken } from './McpToken'
@@ -580,9 +581,10 @@ function SectorEditor({
     const idByName = new Map(serverItems.map((s) => [s.name.toLowerCase(), s.id]))
     const map = new Map<number, number>()
     for (const st of data.stocks) {
-      if (st.assetClass !== EQUITY || !st.sector) continue
-      const sid = idByName.get(st.sector.toLowerCase())
-      if (sid != null) map.set(sid, (map.get(sid) ?? 0) + 1)
+      for (const { sector } of st.sectorAllocations) {
+        const sid = idByName.get(sector.toLowerCase())
+        if (sid != null) map.set(sid, (map.get(sid) ?? 0) + 1)
+      }
     }
     return map
   }, [data.stocks, serverItems])
@@ -705,7 +707,7 @@ function SectorEditor({
   return (
     <Card
       title="2. 위험자산 섹터 및 목표 비중"
-      sub={`${equityName}(목표 ${fmtPct(equityTarget, 0)}) 내부의 주 섹터와 비중을 편집합니다 · 섹터명을 변경해도 소속 종목은 그대로 유지됩니다`}
+      sub={`${equityName}(목표 ${fmtPct(equityTarget, 0)}) 내부의 섹터와 비중을 편집합니다 · 섹터명을 변경해도 소속 종목은 그대로 유지됩니다`}
       actions={
         <div className="editor-head-actions">
           <TargetSumIndicator sum={targetSum} emptyLabel={rows.length === 0 ? '섹터 없음' : undefined} />
@@ -716,7 +718,7 @@ function SectorEditor({
       }
     >
       {rows.length === 0 ? (
-        <p className="empty">등록된 섹터가 없습니다. '+ 섹터 추가' 버튼으로 주 섹터를 만들어 보세요.</p>
+        <p className="empty">등록된 섹터가 없습니다. '+ 섹터 추가' 버튼으로 섹터를 만들어 보세요.</p>
       ) : (
         <div className="table-wrap">
           <table className="data editor-table">
@@ -918,8 +920,110 @@ function SectorEditor({
 
 interface StockEdit {
   assetClass: string
-  sectorId: number | null
+  allocations: SectorWeightDraft[]
   targetWeight: string
+}
+
+interface SectorWeightDraft {
+  sectorId: number
+  weight: string
+}
+
+function sectorWeightSum(allocations: SectorWeightDraft[]): number {
+  return allocations.reduce((sum, a) => sum + (Number(a.weight) || 0), 0)
+}
+
+function sameSectorWeights(a: SectorWeightDraft[], b: SectorWeightDraft[]): boolean {
+  return a.length === b.length &&
+    a.every(({ sectorId, weight }) => b.some((x) => x.sectorId === sectorId && Number(x.weight) === Number(weight)))
+}
+
+function parseSectorWeights(
+  drafts: SectorWeightDraft[],
+  sectorNameById: ReadonlyMap<number, string>,
+): SectorAllocation[] | string {
+  const allocations: SectorAllocation[] = []
+  for (const draft of drafts) {
+    const sector = sectorNameById.get(draft.sectorId)
+    const weight = parseRequiredWeight(draft.weight)
+    if (sector == null) return '삭제된 섹터를 목록에서 제거하세요.'
+    if (weight == null || weight === 0) return `${sector} 비중은 0%보다 크고 100% 이하여야 합니다.`
+    allocations.push({ sector, weight })
+  }
+  if (sectorWeightSum(drafts) > 100 + SECTOR_WEIGHT_EPSILON) return '섹터 비중 합계는 100% 이하여야 합니다.'
+  return allocations
+}
+
+function SectorWeightsEditor({
+  label,
+  allocations,
+  sectors,
+  onChange,
+}: {
+  label: string
+  allocations: SectorWeightDraft[]
+  sectors: ReadonlyMap<number, string>
+  onChange: (allocations: SectorWeightDraft[]) => void
+}) {
+  const available = [...sectors].filter(([id]) => !allocations.some((a) => a.sectorId === id))
+  const sum = sectorWeightSum(allocations)
+  const remaining = 100 - sum
+  const over = remaining < -SECTOR_WEIGHT_EPSILON
+  return (
+    <div className="sector-weights">
+      {allocations.map(({ sectorId, weight }) => {
+        const sector = sectors.get(sectorId) ?? '삭제된 섹터'
+        return (
+          <div className="sector-weight-row" key={sectorId}>
+            <label>
+              <span>{sector}</span>
+              <span className="input-unit">
+                <input
+                  type="number"
+                  min="0"
+                  max="100"
+                  step="any"
+                  className="cell-input num-input"
+                  value={weight}
+                  aria-label={`${label} ${sector} 비중`}
+                  onChange={(e) => onChange(allocations.map((a) =>
+                    a.sectorId === sectorId ? { ...a, weight: e.target.value } : a,
+                  ))}
+                />
+                %
+              </span>
+            </label>
+            <button
+              type="button"
+              className="icon-btn"
+              aria-label={`${label} ${sector} 제거`}
+              onClick={() => onChange(allocations.filter((a) => a.sectorId !== sectorId))}
+            >
+              ×
+            </button>
+          </div>
+        )
+      })}
+      {available.length > 0 && (
+        <select
+          className="cell-select"
+          value=""
+          aria-label={`${label} 섹터 추가`}
+          onChange={(e) => onChange([...allocations, {
+            sectorId: Number(e.target.value),
+            weight: remaining > SECTOR_WEIGHT_EPSILON ? String(Number(remaining.toFixed(8))) : '',
+          }])}
+        >
+          <option value="" disabled>+ 섹터 추가</option>
+          {available.map(([id, name]) => <option key={id} value={id}>{name}</option>)}
+        </select>
+      )}
+      <small className={over ? 'sector-weight-error' : 'muted'}>
+        {over ? `합계 ${fmtNum(sum, 8)}% · 최대 100%` : remaining > SECTOR_WEIGHT_EPSILON
+          ? `미분류 ${fmtNum(remaining, 8)}%` : '배정 100%'}
+      </small>
+    </div>
+  )
 }
 
 type HeldFilter = '' | 'held' | 'unheld'
@@ -959,7 +1063,7 @@ function StockAllocationEditor({
   const [heldFilter, setHeldFilter] = useState<HeldFilter>('')
   const [selectedIds, setSelectedIds] = useState<Set<number>>(() => new Set())
   const [bulkAssetClass, setBulkAssetClass] = useState(EQUITY)
-  const [bulkSectorId, setBulkSectorId] = useState<string>('')
+  const [bulkAllocations, setBulkAllocations] = useState<SectorWeightDraft[]>([])
   const [reason, setReason] = useState('')
   const [saving, setSaving] = useState(false)
   const [deletingId, setDeletingId] = useState<number | null>(null)
@@ -972,63 +1076,48 @@ function StockAllocationEditor({
   const [newName, setNewName] = useState('')
   const [newSymbol, setNewSymbol] = useState('')
   const [newAssetClass, setNewAssetClass] = useState(EQUITY)
-  const [newSectorId, setNewSectorId] = useState('')
+  const [newAllocations, setNewAllocations] = useState<SectorWeightDraft[]>([])
   const [newTargetWeight, setNewTargetWeight] = useState('')
   const [newNote, setNewNote] = useState('')
   const [adding, setAdding] = useState(false)
 
-  const origSectorIdOf = (st: StockView): number | null =>
-    st.sector ? (sectorIdByName.get(st.sector.toLowerCase()) ?? null) : null
+  const originalAllocationsOf = (st: StockView): SectorWeightDraft[] =>
+    st.sectorAllocations.flatMap(({ sector, weight }) => {
+      const sectorId = sectorIdByName.get(sector.toLowerCase())
+      return sectorId == null ? [] : [{ sectorId, weight: String(weight) }]
+    })
 
   const effectiveOf = (st: StockView): StockEdit => {
     const edit = edits[st.id]
     if (!edit) {
       return {
         assetClass: st.assetClass,
-        sectorId: origSectorIdOf(st),
+        allocations: originalAllocationsOf(st),
         targetWeight: numToStr(st.targetWeight),
       }
     }
     const assetClass = validAssetClassCodes.has(edit.assetClass) ? edit.assetClass : st.assetClass
-    const sectorId =
-      assetClass === EQUITY && edit.sectorId != null && sectorNameById.has(edit.sectorId) ? edit.sectorId : null
-    return { assetClass, sectorId, targetWeight: edit.targetWeight }
+    return { assetClass, allocations: assetClass === EQUITY ? edit.allocations : [], targetWeight: edit.targetWeight }
   }
 
   const changedRows = useMemo(() => {
     const out: {
       stock: StockView
-      origAssetClass: string
-      origSectorId: number | null
-      origTargetStr: string
-      nextAssetClass: string
-      nextSectorId: number | null
-      nextTargetStr: string
+      next: StockEdit
       sectorChanged: boolean
       targetChanged: boolean
     }[] = []
     for (const st of stocks) {
-      const origSectorId = origSectorIdOf(st)
-      const origTargetStr = numToStr(st.targetWeight)
       const next = effectiveOf(st)
-      const targetChanged = next.targetWeight.trim() !== origTargetStr
-      if (next.assetClass !== st.assetClass || next.sectorId !== origSectorId || targetChanged) {
-        out.push({
-          stock: st,
-          origAssetClass: st.assetClass,
-          origSectorId,
-          origTargetStr,
-          nextAssetClass: next.assetClass,
-          nextSectorId: next.sectorId,
-          nextTargetStr: next.targetWeight,
-          sectorChanged: origSectorId !== next.sectorId,
-          targetChanged,
-        })
+      const targetChanged = next.targetWeight.trim() !== numToStr(st.targetWeight)
+      const sectorChanged = !sameSectorWeights(next.allocations, originalAllocationsOf(st))
+      if (next.assetClass !== st.assetClass || sectorChanged || targetChanged) {
+        out.push({ stock: st, next, sectorChanged, targetChanged })
       }
     }
     return out
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [stocks, edits, sectorIdByName, sectorNameById, validAssetClassCodes])
+  }, [stocks, edits, sectorIdByName, validAssetClassCodes])
 
   const isDirty = changedRows.length > 0
   useEffect(() => {
@@ -1037,7 +1126,7 @@ function StockAllocationEditor({
 
   const sectorChangedRows = useMemo(() => changedRows.filter((r) => r.sectorChanged), [changedRows])
   const hasExistingSectorChange = useMemo(
-    () => sectorChangedRows.some((r) => r.origSectorId != null),
+    () => sectorChangedRows.some((r) => r.stock.sectorAllocations.length > 0),
     [sectorChangedRows],
   )
 
@@ -1045,10 +1134,10 @@ function StockAllocationEditor({
     () =>
       stocks.filter((st) => {
         const eff = effectiveOf(st)
-        return eff.assetClass === EQUITY && eff.sectorId == null
+        return eff.assetClass === EQUITY && sectorWeightSum(eff.allocations) < 100 - SECTOR_WEIGHT_EPSILON
       }).length,
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [stocks, edits, sectorIdByName, sectorNameById, validAssetClassCodes],
+    [stocks, edits, sectorIdByName, validAssetClassCodes],
   )
 
   const unheldCount = useMemo(() => stocks.filter((st) => !st.held).length, [stocks])
@@ -1062,9 +1151,9 @@ function StockAllocationEditor({
       if (filterAssetClass && eff.assetClass !== filterAssetClass) return false
       if (filterSector) {
         if (filterSector === UNCLASSIFIED_FILTER) {
-          if (eff.assetClass !== EQUITY || eff.sectorId != null) return false
+          if (eff.assetClass !== EQUITY || sectorWeightSum(eff.allocations) >= 100 - SECTOR_WEIGHT_EPSILON) return false
         } else {
-          if (eff.assetClass !== EQUITY || String(eff.sectorId ?? '') !== filterSector) return false
+          if (eff.assetClass !== EQUITY || !eff.allocations.some((a) => String(a.sectorId) === filterSector)) return false
         }
       }
       if (q) {
@@ -1074,29 +1163,25 @@ function StockAllocationEditor({
       return true
     })
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [stocks, edits, heldFilter, filterAssetClass, filterSector, query, sectorIdByName, sectorNameById, validAssetClassCodes])
+  }, [stocks, edits, heldFilter, filterAssetClass, filterSector, query, sectorIdByName, validAssetClassCodes])
 
   const updateStockEdit = (targets: StockView[], patcher: (cur: StockEdit) => StockEdit) => {
     setEdits((prev) => {
       const next = { ...prev }
       for (const st of targets) {
-        const origSecId = origSectorIdOf(st)
+        const original = originalAllocationsOf(st)
         const origTarget = numToStr(st.targetWeight)
-        const cur = prev[st.id] ?? { assetClass: st.assetClass, sectorId: origSecId, targetWeight: origTarget }
+        const cur = prev[st.id] ?? { assetClass: st.assetClass, allocations: original, targetWeight: origTarget }
         const patched = patcher(cur)
-        const normalizedSectorId = patched.assetClass === EQUITY ? patched.sectorId : null
+        const allocations = patched.assetClass === EQUITY ? patched.allocations : []
         if (
           patched.assetClass === st.assetClass &&
-          normalizedSectorId === origSecId &&
+          sameSectorWeights(allocations, original) &&
           patched.targetWeight.trim() === origTarget
         ) {
           delete next[st.id]
         } else {
-          next[st.id] = {
-            assetClass: patched.assetClass,
-            sectorId: normalizedSectorId,
-            targetWeight: patched.targetWeight,
-          }
+          next[st.id] = { ...patched, allocations }
         }
       }
       return next
@@ -1132,8 +1217,12 @@ function StockAllocationEditor({
   const applyBulk = () => {
     const targets = stocks.filter((st) => selectedIds.has(st.id))
     if (targets.length === 0) return
-    const secId = bulkAssetClass === EQUITY && bulkSectorId ? Number(bulkSectorId) : null
-    updateStockEdit(targets, (cur) => ({ ...cur, assetClass: bulkAssetClass, sectorId: secId }))
+    const parsed = parseSectorWeights(bulkAllocations, sectorNameById)
+    if (typeof parsed === 'string') {
+      setError(parsed)
+      return
+    }
+    updateStockEdit(targets, (cur) => ({ ...cur, assetClass: bulkAssetClass, allocations: bulkAllocations }))
     setSelectedIds(new Set())
   }
 
@@ -1149,20 +1238,30 @@ function StockAllocationEditor({
     setError(null)
     setNotice(null)
 
-    const parsedTargets = new Map<number, number | null>()
+    const payload: StockAllocationPayload[] = []
     for (const r of changedRows) {
-      if (!validAssetClassCodes.has(r.nextAssetClass)) {
+      if (!validAssetClassCodes.has(r.next.assetClass)) {
         setError(`${r.stock.name}에 적용할 통합 자산군을 선택하세요.`)
         return
       }
+      const item: StockAllocationPayload = { id: r.stock.id, asset_class: r.next.assetClass }
+      if (r.sectorChanged) {
+        const parsed = parseSectorWeights(r.next.allocations, sectorNameById)
+        if (typeof parsed === 'string') {
+          setError(`${r.stock.name} · ${parsed}`)
+          return
+        }
+        item.sector_allocations = parsed
+      }
       if (r.targetChanged) {
-        const parsed = parseOptionalWeight(r.nextTargetStr)
+        const parsed = parseOptionalWeight(r.next.targetWeight)
         if (parsed === 'invalid') {
           setError(`${r.stock.name}: 종목 목표 비중은 0~100 사이의 숫자여야 합니다`)
           return
         }
-        parsedTargets.set(r.stock.id, parsed)
+        item.target_weight = parsed
       }
+      payload.push(item)
     }
 
     let effectiveReason: string | undefined
@@ -1173,19 +1272,15 @@ function StockAllocationEditor({
       } else if (!hasExistingSectorChange) {
         effectiveReason = '초기 섹터 분류'
       } else {
-        setError('기존 주 섹터가 변경된 종목이 있어 변경 사유를 입력해야 합니다')
+        setError('기존 섹터 비중이 변경된 종목이 있어 변경 사유를 입력해야 합니다')
         reasonInputRef.current?.focus()
         return
       }
     }
 
-    const payload: StockAllocationPayload[] = changedRows.map((r) => ({
-      id: r.stock.id,
-      asset_class: r.nextAssetClass,
-      sector: r.nextAssetClass === EQUITY && r.nextSectorId != null ? (sectorNameById.get(r.nextSectorId) ?? null) : null,
-      ...(r.targetChanged ? { target_weight: parsedTargets.get(r.stock.id) ?? null } : {}),
-      ...(r.sectorChanged && effectiveReason ? { sector_change_reason: effectiveReason } : {}),
-    }))
+    for (const item of payload) {
+      if (item.sector_allocations) item.sector_change_reason = effectiveReason
+    }
 
     setSaving(true)
     try {
@@ -1217,7 +1312,11 @@ function StockAllocationEditor({
       setError('목표 비중은 0~100 사이의 숫자여야 합니다')
       return
     }
-    const secName = newAssetClass === EQUITY && newSectorId ? (sectorNameById.get(Number(newSectorId)) ?? null) : null
+    const allocations = parseSectorWeights(newAllocations, sectorNameById)
+    if (typeof allocations === 'string') {
+      setError(allocations)
+      return
+    }
 
     setAdding(true)
     try {
@@ -1226,7 +1325,7 @@ function StockAllocationEditor({
           name: trimmedName,
           symbol: newSymbol.trim() ? newSymbol.trim().toUpperCase() : null,
           asset_class: newAssetClass,
-          sector: secName,
+          sector_allocations: allocations,
           target_weight: targetParsed,
           note: newNote.trim() || null,
         },
@@ -1234,7 +1333,7 @@ function StockAllocationEditor({
       setNewName('')
       setNewSymbol('')
       setNewAssetClass(EQUITY)
-      setNewSectorId('')
+      setNewAllocations([])
       setNewTargetWeight('')
       setNewNote('')
       setShowAddForm(false)
@@ -1271,12 +1370,27 @@ function StockAllocationEditor({
   }
 
   const hasFilters = Boolean(heldFilter || filterAssetClass || filterSector || query.trim())
+  const feedback = (
+    <>
+      {error && <div className="error-banner inline-banner" role="alert">{error}</div>}
+      {notice && (
+        <div className="success-banner inline-banner" role="status">
+          <strong>{notice.text}</strong>
+          {notice.warnings.length > 0 && (
+            <ul className="banner-warnings">
+              {notice.warnings.map((w, i) => <li key={i}>{w}</li>)}
+            </ul>
+          )}
+        </div>
+      )}
+    </>
+  )
 
   return (
     <div ref={sectionRef}>
       <Card
-        title="3. 종목(모니터링 · 목표) 및 대분류 · 섹터 지정"
-        sub="보유 종목과 미보유 관심·목표 종목을 1종목 1행으로 관리합니다 · 보유 주식이 0일 때만 삭제할 수 있습니다"
+        title="3. 종목 분류 · 섹터 비중 · 목표"
+        sub="종목의 평가액은 섹터 비중에 따라 배분되며, 100%에서 남은 비중은 미분류로 집계됩니다."
         actions={
           <div className="editor-head-actions">
             {unclassifiedCount > 0 && (
@@ -1345,7 +1459,7 @@ function StockAllocationEditor({
               value={newAssetClass}
               onChange={(e) => {
                 setNewAssetClass(e.target.value)
-                if (e.target.value !== EQUITY) setNewSectorId('')
+                if (e.target.value !== EQUITY) setNewAllocations([])
               }}
               aria-label="새 종목 대분류"
             >
@@ -1355,25 +1469,14 @@ function StockAllocationEditor({
                 </option>
               ))}
             </select>
-            <select
-              value={newAssetClass === EQUITY ? newSectorId : ''}
-              onChange={(e) => setNewSectorId(e.target.value)}
-              disabled={newAssetClass !== EQUITY}
-              aria-label="새 종목 주 섹터"
-            >
-              {newAssetClass === EQUITY ? (
-                <>
-                  <option value="">미분류</option>
-                  {sectors.map((s) => (
-                    <option key={s.id} value={String(s.id)}>
-                      {s.name}
-                    </option>
-                  ))}
-                </>
-              ) : (
-                <option value="">— (위험자산만 적용)</option>
-              )}
-            </select>
+            {newAssetClass === EQUITY && (
+              <SectorWeightsEditor
+                label="새 종목"
+                allocations={newAllocations}
+                sectors={sectorNameById}
+                onChange={setNewAllocations}
+              />
+            )}
             <span className="input-unit">
               <input
                 type="number"
@@ -1402,6 +1505,7 @@ function StockAllocationEditor({
           </form>
         )}
 
+        {(showAddForm || stocks.length === 0) && feedback}
         {stocks.length === 0 ? (
           <p className="empty">
             등록된 종목이 없습니다. 위에서 모니터링 종목을 추가하거나 대시보드에서 엑셀(.xlsx)을 가져오세요.
@@ -1439,7 +1543,7 @@ function StockAllocationEditor({
                   onChangeFilterSector(e.target.value)
                   if (e.target.value) onChangeFilterAssetClass(EQUITY)
                 }}
-                aria-label="주 섹터 필터"
+                aria-label="섹터 필터"
               >
                 <option value="">전체 섹터</option>
                 <option value={UNCLASSIFIED_FILTER}>미분류 (위험자산)</option>
@@ -1479,7 +1583,7 @@ function StockAllocationEditor({
                   value={bulkAssetClass}
                   onChange={(e) => {
                     setBulkAssetClass(e.target.value)
-                    if (e.target.value !== EQUITY) setBulkSectorId('')
+                    if (e.target.value !== EQUITY) setBulkAllocations([])
                   }}
                   aria-label="일괄 지정 대분류"
                 >
@@ -1489,27 +1593,16 @@ function StockAllocationEditor({
                     </option>
                   ))}
                 </select>
-                <select
-                  value={bulkAssetClass === EQUITY ? bulkSectorId : ''}
-                  onChange={(e) => setBulkSectorId(e.target.value)}
-                  disabled={bulkAssetClass !== EQUITY}
-                  aria-label="일괄 지정 주 섹터"
-                >
-                  {bulkAssetClass === EQUITY ? (
-                    <>
-                      <option value="">미분류</option>
-                      {sectors.map((s) => (
-                        <option key={s.id} value={String(s.id)}>
-                          {s.name}
-                        </option>
-                      ))}
-                    </>
-                  ) : (
-                    <option value="">— (위험자산만 적용)</option>
-                  )}
-                </select>
+                {bulkAssetClass === EQUITY && (
+                  <SectorWeightsEditor
+                    label="일괄 지정"
+                    allocations={bulkAllocations}
+                    sectors={sectorNameById}
+                    onChange={setBulkAllocations}
+                  />
+                )}
                 <button type="button" className="button sm primary" onClick={applyBulk}>
-                  적용
+                  분류 · 섹터 비중 적용
                 </button>
                 <button type="button" className="button sm" onClick={() => setSelectedIds(new Set())}>
                   선택 해제
@@ -1532,7 +1625,7 @@ function StockAllocationEditor({
                     <th>종목</th>
                     <th className="num">합산 평가액</th>
                     <th>대분류 (자산군)</th>
-                    <th>주 섹터</th>
+                    <th>섹터 비중</th>
                     <th className="num">종목 목표</th>
                     <th>변경 상태</th>
                     <th>작업</th>
@@ -1547,14 +1640,12 @@ function StockAllocationEditor({
                     </tr>
                   ) : (
                     filteredStocks.map((st) => {
-                      const origSecId = origSectorIdOf(st)
                       const origTarget = numToStr(st.targetWeight)
                       const eff = effectiveOf(st)
                       const targetDirty = eff.targetWeight.trim() !== origTarget
-                      const rowDirty = eff.assetClass !== st.assetClass || eff.sectorId !== origSecId || targetDirty
-                      const isUnclassified = eff.assetClass === EQUITY && eff.sectorId == null
-                      const origSecLabel = origSecId != null ? (sectorNameById.get(origSecId) ?? st.sector ?? '미분류') : '미분류'
-                      const nextSecLabel = eff.sectorId != null ? (sectorNameById.get(eff.sectorId) ?? '미분류') : '미분류'
+                      const sectorDirty = !sameSectorWeights(eff.allocations, originalAllocationsOf(st))
+                      const rowDirty = eff.assetClass !== st.assetClass || sectorDirty || targetDirty
+                      const isUnclassified = eff.assetClass === EQUITY && sectorWeightSum(eff.allocations) < 100 - SECTOR_WEIGHT_EPSILON
 
                       return (
                         <tr
@@ -1598,7 +1689,7 @@ function StockAllocationEditor({
                                 updateStockEdit([st], (cur) => ({
                                   ...cur,
                                   assetClass: e.target.value,
-                                  sectorId: e.target.value === EQUITY ? cur.sectorId : null,
+                                  allocations: e.target.value === EQUITY ? cur.allocations : [],
                                 }))
                               }
                               aria-label={`${st.name} 대분류`}
@@ -1614,29 +1705,14 @@ function StockAllocationEditor({
                           </td>
                           <td>
                             {eff.assetClass === EQUITY ? (
-                              <select
-                                className="cell-select sector-select"
-                                value={eff.sectorId != null ? String(eff.sectorId) : ''}
-                                onChange={(e) =>
-                                  updateStockEdit([st], (cur) => ({
-                                    ...cur,
-                                    assetClass: EQUITY,
-                                    sectorId: e.target.value ? Number(e.target.value) : null,
-                                  }))
-                                }
-                                aria-label={`${st.name} 주 섹터`}
-                              >
-                                <option value="">미분류</option>
-                                {sectors.map((s) => (
-                                  <option key={s.id} value={String(s.id)}>
-                                    {s.name}
-                                  </option>
-                                ))}
-                              </select>
+                              <SectorWeightsEditor
+                                label={st.name}
+                                allocations={eff.allocations}
+                                sectors={sectorNameById}
+                                onChange={(allocations) => updateStockEdit([st], (cur) => ({ ...cur, allocations }))}
+                              />
                             ) : (
-                              <select className="cell-select sector-select" value="" disabled aria-label="주 섹터 해당 없음">
-                                <option value="">— (위험자산만 적용)</option>
-                              </select>
+                              <span className="muted">—</span>
                             )}
                           </td>
                           <td className="num">
@@ -1667,11 +1743,7 @@ function StockAllocationEditor({
                                     {assetClassNameByCode.get(eff.assetClass) ?? eff.assetClass}
                                   </small>
                                 )}
-                                {origSecId !== eff.sectorId && (
-                                  <small>
-                                    {origSecLabel} → {eff.assetClass === EQUITY ? nextSecLabel : '없음'}
-                                  </small>
-                                )}
+                                {sectorDirty && <small>이전 {fmtSectorAllocations(st.sectorAllocations)}</small>}
                                 {targetDirty && (
                                   <small>
                                     목표 {origTarget ? `${origTarget}%` : '없음'} →{' '}
@@ -1707,30 +1779,14 @@ function StockAllocationEditor({
               </table>
             </div>
 
-            {error && (
-              <div className="error-banner inline-banner" role="alert">
-                {error}
-              </div>
-            )}
-            {notice && (
-              <div className="success-banner inline-banner" role="status">
-                <strong>{notice.text}</strong>
-                {notice.warnings.length > 0 && (
-                  <ul className="banner-warnings">
-                    {notice.warnings.map((w, i) => (
-                      <li key={i}>{w}</li>
-                    ))}
-                  </ul>
-                )}
-              </div>
-            )}
+            {!showAddForm && feedback}
 
             <div className="save-bar holding-save-bar">
               <div className="save-bar-info">
                 {sectorChangedRows.length > 0 ? (
                   <div className="reason-field">
                     <label htmlFor="sector-change-reason">
-                      섹터 변경 사유 {hasExistingSectorChange ? '(필수)' : '(선택 · 기본: 초기 섹터 분류)'}
+                      섹터 비중 변경 사유 {hasExistingSectorChange ? '(필수)' : '(선택 · 기본: 초기 섹터 분류)'}
                     </label>
                     <input
                       ref={reasonInputRef}

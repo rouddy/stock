@@ -1,4 +1,4 @@
-//! KB 개인 Open API. 자격증명은 서버에서만 복호화하고 허용된 조회 TR만 호출한다.
+//! KB 개인 Open API. 워커 모드에서는 봉인된 키를 전달하고 허용된 조회 TR만 호출한다.
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use reqwest::{Client, RequestBuilder, StatusCode};
 use ring::{
@@ -7,7 +7,7 @@ use ring::{
 };
 use sea_orm::{ConnectionTrait, DbBackend, Statement};
 
-use crate::portfolio_db::PortfolioDb;
+use crate::{portfolio_db::PortfolioDb, envelope, integrations::{Fields, worker}};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
@@ -19,9 +19,16 @@ use tokio::sync::Mutex;
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-pub struct Credentials {
-    pub app_key: String,
-    pub app_secret: String,
+struct Credentials {
+    app_key: String,
+    app_secret: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ConnectInput {
+    app_key: Option<String>,
+    app_secret: Option<String>,
 }
 
 struct Session {
@@ -64,6 +71,14 @@ fn random<const N: usize>() -> Result<[u8; N]> {
 
 impl Kb {
     pub fn new(db_path: &Path) -> Self {
+        let mut kb = Self::legacy(db_path);
+        if envelope::enabled() {
+            kb.key_path.set_extension("metadata-key");
+        }
+        kb
+    }
+
+    pub(crate) fn legacy(db_path: &Path) -> Self {
         let mut path = db_path.canonicalize().unwrap_or_else(|_| db_path.to_owned()).into_os_string();
         path.push(".kb-key");
         Self {
@@ -115,15 +130,20 @@ impl Kb {
         Ok(serde_json::from_slice(clear)?)
     }
 
-    pub async fn connection_binding(&self, db: &PortfolioDb) -> Result<Option<String>> {
+    async fn sealed_credentials(db: &PortfolioDb) -> Result<Option<Vec<u8>>> {
+        let row = db.conn.query_one_raw(db.statement("SELECT sealed FROM portfolio_kb_connection WHERE portfolio_id=?")).await?;
+        Ok(row.map(|row| row.try_get_by_index(0)).transpose()?)
+    }
+
+    pub fn binding(sealed: &[u8]) -> String {
         use base64::{Engine, engine::general_purpose::STANDARD_NO_PAD};
         use ring::digest::{SHA256, digest};
 
-        let row = db.conn.query_one_raw(db.statement("SELECT sealed FROM portfolio_kb_connection WHERE portfolio_id=?")).await?;
-        row.map(|row| {
-            let sealed: Vec<u8> = row.try_get_by_index(0)?;
-            Ok(STANDARD_NO_PAD.encode(digest(&SHA256, &sealed)))
-        }).transpose()
+        STANDARD_NO_PAD.encode(digest(&SHA256, sealed))
+    }
+
+    pub async fn connection_binding(&self, db: &PortfolioDb) -> Result<Option<String>> {
+        Ok(Self::sealed_credentials(db).await?.map(|sealed| Self::binding(&sealed)))
     }
 
     pub async fn status(db: &PortfolioDb) -> Result<Value> {
@@ -135,11 +155,9 @@ impl Kb {
     }
 
     pub async fn test(&self, db: &PortfolioDb) -> Result<Value> {
-        let row = db.conn
-            .query_one_raw(db.statement("SELECT sealed FROM portfolio_kb_connection WHERE portfolio_id=?"))
+        let sealed = Self::sealed_credentials(db)
             .await?
             .context("먼저 KB 키를 등록하세요")?;
-        let sealed: Vec<u8> = row.try_get_by_index(0)?;
         self.query(
             db,
             Inquiry {
@@ -221,16 +239,28 @@ impl Kb {
         })
     }
 
-    pub async fn connect(&self, db: &PortfolioDb, keys: Credentials) -> Result<Value> {
-        for field in [&keys.app_key, &keys.app_secret] {
-            ensure!(
-                !field.is_empty() && field.len() <= 512 && field.bytes().all(|b| b.is_ascii_graphic()),
-                "App Key와 App Secret을 확인하세요"
-            );
-        }
+    pub async fn connect(&self, db: &PortfolioDb, input: ConnectInput) -> Result<Value> {
         let mut session = self.session.lock().await;
-        let mut verified = self.issue(&keys, Vec::new()).await?;
-        let sealed = self.seal(&keys, "")?;
+        ensure!(input.app_key.is_some() || input.app_secret.is_some(), "App Key와 App Secret을 입력하세요");
+        let mut fields = if input.app_key.is_none() || input.app_secret.is_none() {
+            let stored = Self::sealed_credentials(db).await?.context("App Key와 App Secret을 입력하세요")?;
+            self.unpack(db.id, "", &stored)?
+        } else { Fields::new() };
+        for (name, value) in [("app_key",input.app_key),("app_secret",input.app_secret)] {
+            if let Some(value)=value {
+                ensure!(!value.is_empty() && value.len() <= 512 && value.bytes().all(|b| b.is_ascii_graphic()),
+                    "App Key와 App Secret을 확인하세요");
+                fields.insert(name.into(),envelope::protect(db.id,"",name,value)?);
+            }
+        }
+        let sealed = self.pack(db.id,"",&fields)?;
+        let verified = if envelope::enabled() {
+            worker::api(db.id,"",&fields,"verify",Value::Null).await?;
+            None
+        } else {
+            let keys = serde_json::from_value(json!(fields))?;
+            Some(self.issue(&keys, sealed.clone()).await?)
+        };
         let at = crate::ops::now();
         let upsert = if db.conn.get_database_backend() == DbBackend::MySql {
             "INSERT INTO portfolio_kb_connection (portfolio_id,sealed,verified_at) VALUES (?,?,?)
@@ -240,36 +270,43 @@ impl Kb {
              ON CONFLICT(portfolio_id) DO UPDATE SET sealed=excluded.sealed,verified_at=excluded.verified_at"
         };
         db.conn.execute_raw(Statement::from_sql_and_values(db.conn.get_database_backend(), upsert,
-            [db.id.into(), sealed.clone().into(), at.clone().into()])).await?;
-        verified.sealed = sealed;
-        *session = Some(verified);
+            [db.id.into(), sealed.into(), at.clone().into()])).await?;
+        *session = verified;
         Ok(json!({"configured":true,"verified_at":at}))
     }
 
-    async fn auth(&self, db: &PortfolioDb, rejected: Option<&str>) -> Result<(String, String)> {
+    async fn auth(&self, keys: &Credentials, sealed: &[u8], rejected: Option<&str>) -> Result<(String, String)> {
         let mut session = self.session.lock().await;
-        let row = db.conn
-            .query_one_raw(db.statement("SELECT sealed FROM portfolio_kb_connection WHERE portfolio_id=?"))
-            .await?
-            .context("설정 → 연동에서 App Key와 App Secret을 등록하세요")?;
-        let sealed: Vec<u8> = row.try_get_by_index(0)?;
-        let keys: Credentials = self.unseal(&sealed, "")?;
         if let Some(cached) = &*session
             && cached.sealed == sealed
             && cached.until > Instant::now()
             && rejected != Some(cached.token.as_str())
         {
-            return Ok((keys.app_key, cached.token.clone()));
+            return Ok((keys.app_key.clone(), cached.token.clone()));
         }
-        let fresh = self.issue(&keys, sealed).await?;
+        let fresh = self.issue(keys, sealed.to_vec()).await?;
         let token = fresh.token.clone();
         *session = Some(fresh);
-        Ok((keys.app_key, token))
+        Ok((keys.app_key.clone(), token))
     }
 
     pub async fn query(&self, db: &PortfolioDb, query: Inquiry) -> Result<Value> {
+        let sealed = Self::sealed_credentials(db).await?.context("설정 → 연동에서 App Key와 App Secret을 등록하세요")?;
+        let fields=self.unpack(db.id,"",&sealed)?;
+        if envelope::enabled() {
+            return worker::api(db.id,"",&fields,"kb",json!(query)).await;
+        }
+        self.lookup(&fields, &sealed, Some(query)).await
+    }
+
+    pub async fn lookup(&self, fields:&Fields, sealed: &[u8], query:Option<Inquiry>) -> Result<Value> {
+        let keys:Credentials=serde_json::from_value(json!(fields))?;
+        let Some(query)=query else {
+            *self.session.lock().await=Some(self.issue(&keys,sealed.to_vec()).await?);
+            return Ok(Value::Null);
+        };
         let (tr, body) = query.request()?;
-        let (mut key, mut token) = self.auth(db, None).await?;
+        let (mut key, mut token) = self.auth(&keys, sealed, None).await?;
         let request = |key: &str, token: &str| {
             self.post(&format!("/api/v1/{tr}"), body.clone())
                 .header("appKey", key)
@@ -283,14 +320,14 @@ impl Kb {
             .and_then(|e| e.status())
             == Some(StatusCode::UNAUTHORIZED)
         {
-            (key, token) = self.auth(db, Some(&token)).await?;
+            (key, token) = self.auth(&keys, sealed, Some(&token)).await?;
             result = Self::response(request(&key, &token)).await;
         }
         Ok(json!({"source":"KB증권","tr":tr,"retrieved_at":chrono::Utc::now().to_rfc3339(),"data":result?}))
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Inquiry {
     pub kind: String,
@@ -369,6 +406,7 @@ mod tests {
                 "/api/v1/iva60190",
                 "/oauth2/token",
                 "/api/v1/ivm10050",
+                "/oauth2/token",
             ];
             for (i, path) in expected.into_iter().enumerate() {
                 let (mut stream, _) = listener.accept().await.unwrap();
@@ -395,6 +433,7 @@ mod tests {
                 let req: Value = serde_json::from_slice(&bytes).unwrap();
                 let body = &req["dataBody"];
                 let reply=if i==2{
+                    assert_eq!(body["appKey"],"fixture-app");
                     assert_eq!(body["appSecret"],"incorrect");
                     json!({"dataHeader":{"resultCode":"403"},"dataBody":{}})
                 }else if path=="/oauth2/token"{
@@ -415,9 +454,13 @@ mod tests {
         let db = crate::db::connect(&path).await.unwrap();
         let mut kb = Kb::new(&path);
         kb.base = base.clone();
-        let keys = |secret: &str| Credentials {
-            app_key: "fixture-app".into(),
-            app_secret: secret.into(),
+        let keys = |secret: &str| ConnectInput {
+            app_key: Some("fixture-app".into()),
+            app_secret: Some(secret.into()),
+        };
+        let secret_only = |secret: &str| ConnectInput {
+            app_key: None,
+            app_secret: Some(secret.into()),
         };
         assert_eq!(kb.connect(&db, keys("fixture-secreT")).await.unwrap()["configured"], true);
         let sealed: Vec<u8> = db.conn
@@ -430,12 +473,13 @@ mod tests {
         assert!(!String::from_utf8_lossy(&sealed).contains("fixture"));
         let quote = || serde_json::from_value(json!({"kind":"quote","symbol":"005930.KS"})).unwrap();
         assert_eq!(kb.query(&db, quote()).await.unwrap()["data"]["sample"], true);
-        assert!(kb.connect(&db, keys("incorrect")).await.is_err());
+        assert!(kb.connect(&db, secret_only("incorrect")).await.is_err());
         assert_eq!(kb.test(&db).await.unwrap()["configured"], true);
         let mut stdio = Kb::new(&path);
         stdio.base = base;
         let company = serde_json::from_value(json!({"kind":"company","symbol":"005930"})).unwrap();
         assert!(stdio.query(&db, company).await.is_ok());
+        assert_eq!(kb.connect(&db, secret_only("fixture-secreT")).await.unwrap()["configured"], true);
         kb.disconnect(&db).await.unwrap();
         assert!(stdio.query(&db, quote()).await.is_err());
         server.await.unwrap();

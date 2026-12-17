@@ -179,7 +179,7 @@ kubectl -n stock logs deployment/stock -c server --since=24h | rg -F '[mcp-auth]
 {
   "jsonrpc": "2.0", "id": 5,
   "result": {
-    "content": [{ "type": "text", "text": "오류: holdings[0] (id=10) 처리 실패: 기존 종목의 주 섹터를 바꾸려면 sector_change_reason(변경 사유)이 필요합니다" }],
+    "content": [{ "type": "text", "text": "오류: stocks[0] (id=10) 처리 실패: 기존 종목의 섹터 비중을 바꾸려면 sector_change_reason(변경 사유)이 필요합니다" }],
     "isError": true
   }
 }
@@ -222,13 +222,13 @@ kubectl -n stock logs deployment/stock -c server --since=24h | rg -F '[mcp-auth]
 | [`list_stocks`](#list_stocks) | 읽기 | readOnly | 모니터링·목표 종목 목록 (보유 + 미보유, 합산 비중·부족액) |
 | [`list_holdings`](#list_holdings) | 읽기 | readOnly | 계좌별 보유 잔고 목록 + 필터 |
 | [`get_strategy`](#get_strategy) | 읽기 | readOnly | 목표 설정, 환율, 규칙, 전략 메모 |
-| [`get_sector_change_history`](#get_sector_change_history) | 읽기 | readOnly | 주 섹터 변경 이력 |
+| [`get_sector_change_history`](#get_sector_change_history) | 읽기 | readOnly | 섹터 변경 이력 |
 | [`list_accounts`](#list_accounts) | 읽기 | readOnly | 증권 계좌 목록 + 계좌별 평가액 |
 | [`upsert_stocks`](#upsert_stocks) | 쓰기 | idempotent | 모니터링·목표 종목 추가 및 분류·목표·메모 수정 |
 | [`delete_stocks`](#delete_stocks) | 쓰기 | destructive, idempotent | 모니터링 종목 삭제 (**보유 주식 0일 때만 성공**) |
 | [`import_holdings_xlsx`](#import_holdings_xlsx) | 쓰기 | destructive, idempotent | stdio에서 증권사 엑셀(`.xlsx`)로 등록 계좌 잔고 자동 동기화 (`dry_run` 지원) |
 | [`upsert_asset_classes`](#upsert_asset_classes) | 쓰기 | idempotent | 자산군 목표 |
-| [`upsert_sectors`](#upsert_sectors) | 쓰기 | idempotent | 주 섹터 목표 |
+| [`upsert_sectors`](#upsert_sectors) | 쓰기 | idempotent | 섹터 목표 |
 | [`upsert_sector_groups`](#upsert_sector_groups) | 쓰기 | idempotent | 섹터 합산 점검 그룹 |
 | [`delete_strategy_items`](#delete_strategy_items) | 쓰기 | destructive, idempotent | 자산군·섹터·그룹 삭제 |
 | [`update_settings`](#update_settings) | 쓰기 | idempotent | 제목, 전략 개정일, 한도 규칙, 메모 (`valuation_date` 제외) |
@@ -264,6 +264,8 @@ HTTP MCP에서는 토큰을 발급한 계정의 KB 연결을 사용합니다. �
 
 `match_status`는 `matched`, `portfolio_only`, `etf_only`, `unresolved` 중 하나입니다. 식별할 수 없는 거래소·티커의 비중은 미확인 상태로 남깁니다. ETF에만 포함된 종목은 새 후보로 검토하고, `tracked_stock_id`가 있으면 다른 섹터에 이미 등록된 종목인지 확인하세요. `limit` 기본 50, 최대 200이며 `next_offset`이 null이면 마지막 페이지입니다.
 
+포트폴리오의 현재 비중은 해당 섹터에 배정한 종목 평가액을 섹터 평가액 합계로 나눕니다. 목표 비중은 종목의 전체 기준 목표에 섹터 기여 비중을 곱한 값의 섹터 예산 대비 비율입니다.
+
 ### preview_sector_allocation
 
 `sector`와 `stocks[]`를 입력합니다. 기존 종목은 `id`, 신규 종목은 `name`과 `symbol`을 사용합니다. 각 항목의 `weight_in_sector`는 해당 섹터 **내부**의 목표 %입니다. 변경 대상만 보내며, 생략한 기존 목표도 합계 검증에 포함합니다. 섹터 예산에 여유를 남길 수 있습니다. 변경 후 합계가 예산을 넘으면 줄일 종목도 함께 제안하세요.
@@ -273,6 +275,8 @@ HTTP MCP에서는 토큰을 발급한 계정의 KB 연결을 사용합니다. �
 ```
 
 예를 들어 주식 목표 80%, 전력망 목표 25%에서 위 변경은 가족 전체 목표 12%와 8%가 됩니다. 응답의 `changes[]`에는 각 종목의 변경 전후 전체·섹터 내부 목표가 있으며, `unallocated_weight_in_sector`는 남은 섹터 예산입니다. 사용자에게 변경안과 근거를 보여주고 승인을 받습니다.
+
+위 예시는 두 종목 모두 전력망 기여 비중이 100%인 경우입니다. 기존 종목의 기여 비중이 50%라면 전체 목표는 24%입니다. 전체 종목 목표를 구할 때는 섹터 예산에 내부 목표 비율을 곱하고 해당 종목의 섹터 기여율로 나눕니다. 신규 종목은 해당 섹터에 100% 배정됩니다. `changes[].sector_allocations`는 적용되는 종목별 비중이며, `other_sectors[]`에는 나머지 관련 섹터의 이름, 변경 전후 배정 목표 합계와 섹터 예산이 모두 전체 자산 기준 %로 표시됩니다.
 
 ### apply_sector_allocation
 
@@ -291,14 +295,14 @@ HTTP MCP에서는 토큰을 발급한 계정의 KB 연결을 사용합니다. �
 | `stock_count` / `unheld_stock_count` | 전체 모니터링 종목 수 / 미보유 모니터링 종목 수 |
 | `asset_classes[]` | 자산군별 현재 vs 목표 (아래) |
 | `asset_class_target_sum` / `sector_target_sum` | 목표 비중 합계 (100이 아니면 `config` 경고) |
-| `sectors[]` | 주 섹터별 현재 vs 목표 (아래) |
-| `unclassified_equity_value` | 주 섹터가 없는 주식 위험자산 금액 |
+| `sectors[]` | 섹터별 현재 vs 목표 (아래) |
+| `unclassified_equity_value` | 종목별로 섹터에 배정되지 않은 평가액 합계 |
 | `sector_groups[]` | 섹터 그룹 합산 점검 (아래) |
 | `owners[]` | `owner`, `value`, `weight` — 소유자별 합계 |
 | `accounts[]` | 계좌별 합계 — [list_accounts](#list_accounts)의 `accounts[]`와 같음 |
 | `unassigned_account_value` | 계좌가 지정되지 않은 종목 금액 |
 | `exposures[]` / `strategy_tags[]` | `tag`, `value`, `weight`, `holdings[]` — 태그별 합계 (보유 종목 기준, 합이 100%가 아님) |
-| `top_holdings[]` | 상위 10개 보유 종목 `id`(`stocks.id`), `holding_ids[]`, `name`, `sector`, `value_krw`, `weight` — 계좌별 보유분 합산 |
+| `top_holdings[]` | 상위 10개 보유 종목 `id`(`stocks.id`), `holding_ids[]`, `name`, `sector_allocations[]`, `sector`, `value_krw`, `weight` — 계좌별 보유분 합산 |
 | `alerts[]` | `level`, `scope`, `subject`, `message` — 생성 규칙은 [README](../README.md#경고-규칙) |
 
 `asset_classes[]` 항목:
@@ -316,13 +320,13 @@ HTTP MCP에서는 토큰을 발급한 계정의 KB 연결을 사용합니다. �
 | 필드 | 설명 |
 |---|---|
 | `id`, `name`, `description` | 섹터 정보 |
-| `current_value` | 현재 금액 |
+| `current_value` | 종목별 원화 평가액에 해당 섹터 기여율을 곱한 뒤 합산한 금액 |
 | `weight_in_equity` / `weight_in_total` | 위험자산 내 비중 / 가족 전체 대비 비중 |
 | `target_weight` | 위험자산 내 목표(%) |
 | `target_weight_in_total` | 가족 전체 기준 목표(%) = 위험자산 목표 × 섹터 목표 |
 | `target_value`, `gap_value`, `diff_pp` | 목표 금액(= 가족 전체 × 위험자산 목표 × 섹터 목표), 목표까지 금액, 비중 차이 |
 | `max_weight`, `tolerance_pp`, `status` | 점검 상한, 허용 범위, 상태 |
-| `holdings[]` | 이 섹터에 속한 종목 이름 (여러 계좌에 있어도 한 번만) |
+| `holdings[]` | 이 섹터에 평가액을 배정하는 보유 종목 이름 (여러 계좌에 있어도 한 번만) |
 
 `sector_groups[]` 항목: `id`, `name`, `description`, `sectors[]`, `current_value`, `weight_in_equity`(구성 섹터 합), `target_weight`, `max_weight`, `status`.
 
@@ -355,7 +359,7 @@ HTTP MCP에서는 토큰을 발급한 계정의 KB 연결을 사용합니다. �
 | 인자 | 타입 | 설명 |
 |---|---|---|
 | `asset_class` | string | 자산군 코드 정확히 일치 (대소문자 무시) |
-| `sector` | string | 주 섹터 이름 정확히 일치 (대소문자 무시) |
+| `sector` | string | 해당 섹터에 기여 비중을 배정한 종목만 (이름 정확히 일치, 대소문자 무시) |
 | `held` | boolean | `true` = 보유 중인 종목만, `false` = 미보유 모니터링 종목만 |
 | `has_target` | boolean | `true` = 목표 비중(`target_weight`)이 설정된 종목만, `false` = 미설정 종목만 |
 | `query` | string | 종목명·티커·메모·태그 부분 일치 |
@@ -365,7 +369,8 @@ HTTP MCP에서는 토큰을 발급한 계정의 KB 연결을 사용합니다. �
 | 필드 | 설명 |
 |---|---|
 | `id`, `name`, `symbol`, `note` | 종목 기본 정보 (`id` = `stocks.id`) |
-| `asset_class`, `asset_class_name`, `sector` | 대분류·주 섹터 (`sector`는 `equity`만) |
+| `asset_class`, `asset_class_name` | 자산군 코드와 이름 |
+| `sector_allocations[]`, `sector` | 섹터별 `{sector, weight}` 목록. `weight`는 종목 내 %. 호환 필드 `sector`는 비중이 가장 큰 섹터 이름이며 미배정이면 null |
 | `held`, `holding_count`, `holding_ids[]`, `accounts[]` | 보유 여부, 보유 행 수(0이면 `delete_stocks` 가능), 연결된 보유 id 목록, 보유 계좌 표시 이름 |
 | `value_krw`, `weight`, `weight_in_equity` | 계좌 합산 원화 평가액(미보유면 0), 가족 전체 비중, 위험자산 내 비중 |
 | `target_weight`, `target_value`, `gap_value`, `diff_pp`, `status` | 종목 목표 비중·목표 금액·부족액(양수=부족)·비중 차이·상태 |
@@ -380,7 +385,7 @@ HTTP MCP에서는 토큰을 발급한 계정의 KB 연결을 사용합니다. �
 |---|---|---|
 | `stock_id` | integer | 특정 종목(`stocks.id`)의 보유 행만 |
 | `asset_class` | string | 자산군 코드가 **정확히 일치**하는 종목만 (대소문자 무시) |
-| `sector` | string | 주 섹터 이름이 정확히 일치하는 종목만 (대소문자 무시) |
+| `sector` | string | 해당 섹터에 기여 비중을 배정한 종목만 (이름 정확히 일치, 대소문자 무시) |
 | `owner` | string | 소유자가 정확히 일치하는 종목만 |
 | `account_id` | integer | 이 계좌의 종목만 |
 | `account_type` | string | 계좌 종류가 일치하는 종목만. 코드(`isa`) 또는 이름(`ISA`, `연금저축`). 알 수 없는 값이면 결과 없음 |
@@ -388,13 +393,14 @@ HTTP MCP에서는 토큰을 발급한 계정의 KB 연결을 사용합니다. �
 
 모든 인자는 선택이며, 여러 개를 주면 모두 만족하는 행만 돌려줍니다.
 
-응답: `count`, `total_value_krw`(필터 결과 합계), `holdings[]`. 각 행의 필드는 다음과 같습니다.
+응답은 `count`, `total_value_krw`(필터에 해당하는 보유 행 전체 평가액 합계), `holdings[]`입니다. 섹터별 배정 금액은 `get_portfolio_summary`에서 확인할 수 있습니다.
 
 | 필드 | 설명 |
 |---|---|
 | `id`, `stock_id`, `name`, `symbol`, `owner`, `note` | 보유 행 id, 소속 종목 id(`stocks.id`), 기본 정보 |
 | `account_id`, `account`, `account_type` | 보유 계좌 id, 표시 이름(`미래에셋증권 ISA 123-45-678901`), 종류 코드. 계좌 미지정이면 모두 `null` |
-| `asset_class`, `asset_class_name`, `sector` | 분류 (`sector`는 equity만) |
+| `asset_class`, `asset_class_name` | 자산군 코드와 이름 |
+| `sector_allocations[]`, `sector` | 소속 종목의 섹터별 `{sector, weight}` 목록과 호환 필드(최대 비중 섹터) |
 | `currency`, `quantity`, `price`, `market_value` | 보유 통화 기준 값 (`quantity`·`price`는 없을 수 있음) |
 | `fx_rate`, `value_krw` | 적용 환율, 원화 평가액 |
 | `weight`, `weight_in_equity` | 가족 전체 대비, 위험자산 내 비중 |
@@ -413,6 +419,7 @@ HTTP MCP에서는 토큰을 발급한 계정의 KB 연결을 사용합니다. �
     "id": 15, "name": "Chevron", "symbol": "CVX", "owner": "가족 합산",
     "account_id": null, "account": null, "account_type": null,
     "asset_class": "equity", "asset_class_name": "주식 위험자산", "sector": "Energy",
+    "sector_allocations": [{"sector": "Energy", "weight": 100}],
     "currency": "USD", "quantity": null, "price": null, "market_value": 1063.0499716498496,
     "fx_rate": 1363.6612, "value_krw": 1449640.0, "weight": 1.94, "weight_in_equity": 2.24,
     "target_weight": null, "diff_pp": null, "exposures": [], "strategy_tags": [], "note": null,
@@ -438,15 +445,15 @@ HTTP MCP에서는 토큰을 발급한 계정의 KB 연결을 사용합니다. �
 
 ### get_sector_change_history
 
-주 섹터 변경 이력을 최신순으로 돌려줍니다.
+종목의 섹터 비중 변경 이력을 최신순으로 돌려줍니다.
 
 | 인자 | 타입 | 기본값 | 설명 |
 |---|---|---|---|
 | `stock_id` | integer | — | 특정 종목(`stocks.id`)만 |
 | `limit` | integer | 50 | 1~500 (범위를 벗어나면 잘라서 적용) |
 
-응답: `changes[]` — `id`, `stock_id`, `stock_name`, `from_sector`, `to_sector`(미분류면 `null`), `reason`, `changed_at`(UTC).
-종목을 삭제해도 이력은 남습니다. 주 섹터는 종목(`stocks`) 단위 속성이므로 여러 계좌에 나눠 보유한 종목의 섹터를 바꿔도 이력이 한 건만 남습니다.
+응답의 `changes[]`에 `id`, `stock_id`, `stock_name`, `from_sector_allocations[]`, `to_sector_allocations[]`, `reason`, `changed_at`(UTC)이 있습니다. 호환 필드 `from_sector`, `to_sector`는 변경 전후 최대 비중 섹터 이름이며 빈 목록이면 `null`입니다.
+한 종목의 섹터 비중 변경은 한 건으로 기록됩니다. 이전 단일 섹터 이력은 100% 항목으로 조회되며 종목을 삭제해도 이력은 남습니다.
 
 ### list_accounts
 
@@ -495,19 +502,19 @@ HTTP MCP에서는 토큰을 발급한 계정의 KB 연결을 사용합니다. �
 | `name` | string | **필수** | 종목명 |
 | `symbol` | string \| null | | 티커 (예: `NVDA`, `TSM`, `005930.KS`, `7974.T`). **대문자로 저장**, 엑셀 임포트·시세 갱신 매칭 키 |
 | `asset_class` | string | **필수** | 자산군 코드 (`equity`, `cash`, `gold`, `bond` 또는 추가한 코드) |
-| `sector` | string \| null | | 주 섹터 이름 (`equity`만, 대소문자 무시) |
+| `sector_allocations` | object[] \| null | | `{sector, weight}` 목록으로 전체 교체. `sector`는 등록된 섹터 이름이며 `weight`는 0 초과 100 이하의 % |
+| `sector` | string \| null | | 호환 입력. 섹터 한 곳에 100% 배정하며 `sector_allocations`와 함께 보낼 수 없음 |
 | `target_weight` | number \| null | | 종목 목표 비중(가족 전체 대비 %, 0~100). 미보유 종목도 목표 금액·부족액(`gap_value`) 계산에 사용 |
 | `exposures` | string[] | | 보조 노출 태그. **보내면 전체 교체** (공백 제거, 중복 제거) |
 | `strategy_tags` | string[] | | 전략 태그. 보내면 전체 교체 |
 | `note` | string \| null | | 분류 이유·투자 논리·모니터링 메모 |
-| `sector_change_reason` | string | | 기존 종목의 주 섹터를 바꿀 때 **필수** |
+| `sector_change_reason` | string | | 기존 종목의 섹터 배정이나 기여 비중이 바뀔 때 **필수** |
 
 규칙:
 
 - **수정은 보낸 필드만 바뀝니다.** `{"id": 1, "target_weight": 12}`는 목표 비중만 바꿉니다.
-- **주 섹터**: `asset_class`가 `equity`인 종목만 가질 수 있습니다. 다른 자산군 종목에 섹터를 주면 오류이고,
-  자산군을 equity가 아닌 것으로 바꾸면 섹터가 자동으로 비워집니다. equity인데 섹터가 없으면 저장은 되지만 `warnings`와 경고에 '미분류'로 나옵니다.
-- **섹터 변경 이력**: 기존 종목의 주 섹터가 바뀌면(자산군 변경으로 비워지는 경우 포함) `sector_change_reason`이 필수이고, 변경 전후 섹터·사유·시각이 이력에 남습니다.
+- **섹터 기여 비중**은 `equity` 종목에 입력할 수 있습니다. 섹터 이름은 대소문자를 구분하지 않으며 한 목록에 같은 섹터를 한 번만 등록할 수 있습니다. 합계는 100% 이하여야 하며 남은 비중은 미분류로 집계됩니다. 빈 배열 또는 `null`을 보내면 배정을 모두 비웁니다. 다른 자산군으로 바꾸면 기존 배정도 비워집니다.
+- **섹터 변경 이력**엔 기존 종목의 변경 전후 비중, 사유, 시각이 남습니다. 기여 비중만 바꾸거나 자산군 변경으로 배정을 비울 때도 사유가 필요합니다.
 - **자동 연동**: 미보유 상태로 등록해 둔 종목을 나중에 실제 매수해 엑셀 임포트(`import_holdings_xlsx`)나 보유 API(`/api/holdings`)로 반영하면 `symbol`(또는 이름)로 자동 매칭되어 설정해 둔 섹터·목표·메모가 그대로 이어집니다.
 
 응답: `saved[]`(저장된 종목, [list_stocks](#list_stocks)와 같은 필드), `warnings[]`.
@@ -517,8 +524,9 @@ HTTP MCP에서는 토큰을 발급한 계정의 KB 연결을 사용합니다. �
 {"stocks": [{"name": "TSMC", "symbol": "tsm", "asset_class": "equity",
              "sector": "AI Infrastructure", "target_weight": 4, "note": "조정 시 분할매수 후보"}]}
 
-// 기존 종목의 주 섹터 변경
-{"stocks": [{"id": 26, "sector": "Mobility", "sector_change_reason": "자동차·모빌리티 섹터 신설"}]}
+// 기존 종목의 섹터 기여 비중을 전체 교체
+{"stocks": [{"id": 26, "sector_allocations": [{"sector": "AI Infrastructure", "weight": 60}, {"sector": "Energy", "weight": 30}],
+             "sector_change_reason": "사업 부문별 노출 반영"}]}
 
 // 종목 목표 비중 지우기
 {"stocks": [{"id": 1, "target_weight": null}]}
@@ -552,11 +560,11 @@ Level 1 자산군의 목표를 설정하거나 새 자산군을 추가합니다.
 {"asset_classes": [{"code": "equity", "target_weight": 75}, {"code": "bond", "target_weight": 15}]}
 ```
 
-`equity`는 주 섹터를 가지는 유일한 자산군이므로 코드를 바꾸거나 지울 수 없습니다.
+`equity`는 섹터를 가지는 유일한 자산군이므로 코드를 바꾸거나 지울 수 없습니다.
 
 ### upsert_sectors
 
-Level 2 주 섹터의 목표(주식 위험자산 내부 %)·점검 상한·설명을 설정하거나 새 섹터를 만듭니다.
+Level 2 섹터의 목표(주식 위험자산 내부 %)·점검 상한·설명을 설정하거나 새 섹터를 만듭니다.
 `name`으로 기존 섹터를 찾고(대소문자 무시), 없으면 새로 만듭니다.
 
 | 필드 | 타입 | 설명 |
@@ -584,7 +592,7 @@ Level 2 주 섹터의 목표(주식 위험자산 내부 %)·점검 상한·설�
 
 ### upsert_sector_groups
 
-여러 주 섹터의 합산 비중을 점검하는 그룹을 만들거나 수정합니다(예: AI 합산 상한 51%, 에너지·전력·원자력 목표 12%/상한 15%).
+여러 섹터의 합산 비중을 점검하는 그룹을 만들거나 수정합니다(예: AI 합산 상한 51%, 에너지·전력·원자력 목표 12%/상한 15%).
 
 | 필드 | 타입 | 설명 |
 |---|---|---|
@@ -600,7 +608,7 @@ Level 2 주 섹터의 목표(주식 위험자산 내부 %)·점검 상한·설�
 
 ### delete_strategy_items
 
-자산군·주 섹터·섹터 그룹을 삭제합니다. 세 목록 모두 선택이지만 최소 하나는 있어야 합니다.
+자산군·섹터·섹터 그룹을 삭제합니다. 세 목록 모두 선택이지만 최소 하나는 있어야 합니다.
 
 | 필드 | 타입 | 제약 |
 |---|---|---|

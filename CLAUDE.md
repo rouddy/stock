@@ -6,7 +6,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 가족 포트폴리오의 종목(모니터링·분류·목표)과 계좌별 보유 잔고·평가액을 SQLite에 저장하고 비중·상태·경고를 계산하는 시스템입니다. **매매·주문 기능은 없습니다.**
 Rust 실행 파일 하나(`server/`)가 React 대시보드 정적 파일(`/`), 읽기 전용 GraphQL(`/api/graphql`), REST 쓰기 API(`/api/*`), MCP 서버(HTTP `/mcp`, stdio `mcp` 명령)를 함께 제공합니다.
-도메인 규칙(자산군 → 주 섹터 → 종목 3단계, `stocks` vs `holdings`, 상태값, 경고 규칙)은 루트 `README.md`에, seed 데이터의 출처는 `example/portfolio_allocation_strategy.md`에 있습니다.
+도메인 규칙(자산군 → 섹터 → 종목 3단계, `stocks` vs `holdings`, 상태값, 경고 규칙)은 루트 `README.md`에, seed 데이터의 출처는 `example/portfolio_allocation_strategy.md`에 있습니다.
 
 코드 주석, 문서, UI 문구는 모두 **한국어**로 씁니다.
 
@@ -68,7 +68,7 @@ web.rs (Rocket 라우트, AppConfig, McpAccess 가드)
 ### 앱이 보장하는 무결성
 
 다음 규칙은 DB 제약이 아니라 `ops.rs`에서만 지켜집니다. 쓰기 경로를 추가할 때 우회하지 않도록 주의하세요(`sqlite3` 직접 수정도 우회에 해당).
-주 섹터는 `equity` 종목만 가짐, `quantity`·`price`가 모두 있으면 `market_value = quantity × price`, 기존 종목의 섹터 변경 시 사유 필수 + `sector_changes` 이력을 같은 트랜잭션에 기록, KRW 환율 = 1 고정, `equity` 자산군 삭제 금지, `symbol` 대문자·태그 정규화. 목표 합계 100%는 강제하지 않고 경고만 냅니다.
+섹터 기여 비중은 `equity` 종목에 지정하며 종목별 합계는 100% 이하여야 합니다. 남은 비중은 미분류로 집계합니다. 비중 변경 시 사유와 변경 전후 비중을 같은 트랜잭션에서 `sector_changes`에 기록합니다. `quantity`·`price`가 모두 있으면 `market_value = quantity × price`, KRW 환율 = 1 고정, `equity` 자산군 삭제 금지, `symbol` 대문자·태그 정규화. 자산군·섹터 목표 합계는 100%와 차이가 있으면 경고합니다.
 
 ### MCP (`mcp.rs`)
 

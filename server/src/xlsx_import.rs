@@ -24,8 +24,8 @@ use serde::Serialize;
 
 use crate::portfolio_db::{LocalId, PortfolioDb};
 use crate::entity::{account, fx_rate, holding, settings, stock};
-use crate::model::{AccountType, EQUITY, Sector, Stock};
-use crate::ops::{check_date, normalize_currency, now};
+use crate::model::{self, AccountType, EQUITY, Sector, Stock};
+use crate::ops::{check_date, normalize_currency, now, replace_stock_sectors};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub enum BrokerFormat {
@@ -1081,11 +1081,9 @@ fn infer_metadata(
         if holding.asset_class.is_none() {
             holding.asset_class = Some(existing.asset_class.clone());
         }
-        if holding.sector_name.is_none()
-            && let Some(sec_id) = existing.sector_id
-            && let Some(sec) = db_sectors.iter().find(|s| s.id == sec_id)
-        {
-            holding.sector_name = Some(sec.name.clone());
+        if holding.sector_name.is_none() {
+            holding.sector_name = model::named_sector_allocations(&existing.sector_weights, db_sectors)
+                .into_iter().next().map(|a| a.sector);
         }
         if holding.strategy_tags.is_empty() {
             holding.strategy_tags = existing.strategy_tags.clone();
@@ -1460,7 +1458,6 @@ pub async fn apply_snapshot(
                         name: Set(h.name.trim().to_string()),
                         symbol: Set(symbol),
                         asset_class: Set(ac),
-                        sector_id: Set(sector_id),
                         target_weight: Set(None),
                         exposures: Set("[]".into()),
                         strategy_tags: Set(serde_json::to_string(&h.strategy_tags)?),
@@ -1468,7 +1465,11 @@ pub async fn apply_snapshot(
                         created_at: Set(ts.clone()),
                         updated_at: Set(ts.clone()),
                     };
-                    let new_stock: Stock = active.insert(&db.conn).await?.into();
+                    let mut new_stock: Stock = active.insert(&db.conn).await?.into();
+                    if let Some(sector_id) = sector_id {
+                        new_stock.sector_weights.insert(sector_id, 100.0);
+                        replace_stock_sectors(db, new_stock.id, &new_stock.sector_weights).await?;
+                    }
                     let sid = new_stock.id;
                     known_stocks.push(new_stock);
                     created_stocks += 1;

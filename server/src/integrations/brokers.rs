@@ -333,11 +333,21 @@ async fn kb_pages(
     bail!("KB 보유종목의 마지막 페이지를 확인할 수 없습니다")
 }
 
-async fn kb_holdings(store: &Store, fields: &Fields) -> Result<(usize, Vec<String>)> {
-    let account = fields
+fn kb_account(fields: &Fields) -> Result<String> {
+    fields
         .get("account_number")
         .and_then(|v| account_key(v))
-        .context("보유종목을 조회할 KB 계좌번호를 등록하세요")?;
+        .context("보유종목을 조회할 KB 계좌번호를 등록하세요")
+}
+
+async fn kb_balances(store: &Store, account: &str) -> Result<(Vec<Value>, Vec<Value>)> {
+    let domestic = kb_pages(store, "domestic_balance", "Record1", "grid_cnt1", account).await?;
+    let overseas = kb_pages(store, "overseas_balance", "Record2", "grid_cnt2", account).await?;
+    Ok((domestic, overseas))
+}
+
+async fn kb_holdings(store: &Store, fields: &Fields) -> Result<(usize, Vec<String>)> {
+    let account = kb_account(fields)?;
     let binding = store
         .kb
         .connection_binding(&store.db)
@@ -347,8 +357,7 @@ async fn kb_holdings(store: &Store, fields: &Fields) -> Result<(usize, Vec<Strin
         fields.get("_binding") == Some(&binding),
         "KB 키에 연결된 계좌번호를 다시 저장하세요"
     );
-    let domestic = kb_pages(store, "domestic_balance", "Record1", "grid_cnt1", &account).await?;
-    let overseas = kb_pages(store, "overseas_balance", "Record2", "grid_cnt2", &account).await?;
+    let (domestic, overseas) = kb_balances(store, &account).await?;
     let mut holdings = Vec::new();
     for (rows, foreign) in [(&domestic, false), (&overseas, true)] {
         for row in rows {
@@ -600,21 +609,62 @@ async fn receive(stdout: &mut BufReader<tokio::process::ChildStdout>, id: u64) -
     bail!("MCP 조회 응답을 찾을 수 없습니다")
 }
 
+async fn fetch_holdings(
+    store: &Store,
+    provider: &str,
+    fields: &Fields,
+    sealed: &[u8],
+) -> Result<Value> {
+    if crate::envelope::enabled() {
+        let data = worker::api(store.db.id, provider, fields, "holdings", Value::Null).await?;
+        ensure!(data["brokerId"] == provider, "증권사가 일치하지 않습니다");
+        return Ok(data);
+    }
+    let version = credential_version(fields, sealed);
+    let environment = broker_environment(provider, fields);
+    mcp_holdings(store, provider, version.as_deref(), &environment).await
+}
+
+pub(super) async fn verify_connection(
+    store: &Store,
+    provider: &str,
+    fields: &Fields,
+    sealed: &[u8],
+) -> Result<()> {
+    if provider == "kb" {
+        kb_balances(store, &kb_account(fields)?).await?;
+    } else {
+        let data = fetch_holdings(store, provider, fields, sealed).await?;
+        let rows = mcp_rows(&data)?;
+        ensure!(
+            rows.iter().all(|row| row["brokerId"] == provider),
+            "MCP 응답의 증권사가 일치하지 않습니다"
+        );
+    }
+    Ok(())
+}
+
 pub(super) async fn sync(store: &Store, provider: &str) -> Result<(usize, Vec<String>)> {
     let sealed = sealed_credentials(store, provider)
         .await?
         .context("증권사 연동을 먼저 저장하세요")?;
-    let fields = store.kb.unseal(&sealed, provider)?;
+    let fields = store.kb.unpack(store.db.id, provider, &sealed)?;
     if provider == "kb" {
         return kb_holdings(store, &fields).await;
     }
-    let version = credential_version(&fields, &sealed);
-    let environment = broker_environment(provider, &fields);
-    let data = match worker::holdings(store.db.id, provider, version.as_deref(), &environment).await? {
-        Some(data) => data,
-        None => mcp_holdings(store, provider, version.as_deref(), &environment).await?,
-    };
+    let data = fetch_holdings(store, provider, &fields, &sealed).await?;
     apply_mcp_holdings(store, provider, &fields, &data).await
+}
+
+fn mcp_rows(data: &Value) -> Result<&[Value]> {
+    let rows = data["holdings"]
+        .as_array()
+        .context("MCP 보유종목 목록이 없습니다")?;
+    ensure!(
+        data["count"].as_u64() == Some(rows.len() as u64),
+        "MCP 보유종목 목록이 일부만 반환되었습니다"
+    );
+    Ok(rows)
 }
 
 async fn apply_mcp_holdings(
@@ -623,16 +673,9 @@ async fn apply_mcp_holdings(
     fields: &Fields,
     data: &Value,
 ) -> Result<(usize, Vec<String>)> {
-    let rows = data["holdings"]
-        .as_array()
-        .context("MCP 보유종목 목록이 없습니다")?;
-    ensure!(
-        data["count"].as_u64() == Some(rows.len() as u64),
-        "MCP 보유종목 목록이 일부만 반환되었습니다"
-    );
     let mut groups = BTreeMap::<String, Vec<&Value>>::new();
     let mut unidentified = 0;
-    for row in rows {
+    for row in mcp_rows(data)? {
         let Some(mut account) = string(row, "accountNumber").and_then(account_key) else {
             unidentified += 1;
             continue;

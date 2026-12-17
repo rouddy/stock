@@ -1,6 +1,6 @@
 import { useMemo, useState } from 'react'
 import type { AccountView, HoldingView } from '../api'
-import { fmtKrw, fmtKrwSigned, fmtMoney, fmtNum, fmtPct, fmtPctSigned, fmtPp } from '../format'
+import { fmtKrw, fmtKrwSigned, fmtMoney, fmtNum, fmtPct, fmtPctSigned, fmtPp, fmtSectorAllocations } from '../format'
 import { Card } from './Cards'
 
 type SortKey =
@@ -21,7 +21,7 @@ const COLUMNS: { key: SortKey | null; label: string; num?: boolean }[] = [
   { key: 'owner', label: '소유자' },
   { key: 'account', label: '계좌' },
   { key: 'assetClassName', label: '자산군' },
-  { key: 'sector', label: '주 섹터' },
+  { key: 'sector', label: '섹터 비중' },
   { key: null, label: '수량', num: true },
   { key: 'costBasis', label: '매입단가', num: true },
   { key: null, label: '현재가', num: true },
@@ -60,7 +60,7 @@ export function HoldingsTable({
     const uniq = (xs: (string | null)[]) => [...new Set(xs.filter((x): x is string => Boolean(x)))].sort()
     return {
       assetClasses: [...new Map(holdings.map((h) => [h.assetClass, h.assetClassName])).entries()],
-      sectors: uniq(holdings.map((h) => h.sector)),
+      sectors: uniq(holdings.flatMap((h) => h.sectorAllocations.map((a) => a.sector))),
       owners: uniq(holdings.map((h) => h.owner)),
       accounts: accounts.map((a) => {
         const label = `${a.company} ${a.accountTypeName} ${a.accountNumber}`
@@ -76,7 +76,7 @@ export function HoldingsTable({
     const filtered = holdings.filter(
       (h) =>
         (!assetClass || h.assetClass === assetClass) &&
-        (!sector || h.sector === sector) &&
+        (!sector || h.sectorAllocations.some((a) => a.sector === sector)) &&
         (!owner || h.owner === owner) &&
         (!selectedAccount || (selectedAccount === NO_ACCOUNT ? h.accountId == null : String(h.accountId) === selectedAccount)) &&
         (!q || [h.name, h.symbol, h.note, ...h.exposures, ...h.strategyTags].some((t) => t?.toLowerCase().includes(q))),
@@ -105,7 +105,7 @@ export function HoldingsTable({
             </option>
           ))}
         </select>
-        <select value={sector} onChange={(e) => setSector(e.target.value)} aria-label="주 섹터 필터">
+        <select value={sector} onChange={(e) => setSector(e.target.value)} aria-label="섹터 필터">
           <option value={ALL}>전체 섹터</option>
           {options.sectors.map((x) => (
             <option key={x}>{x}</option>
@@ -168,7 +168,7 @@ export function HoldingsTable({
                 <td className="nowrap">{h.owner}</td>
                 <td className="nowrap">{h.account ?? '미지정'}</td>
                 <td className="nowrap">{h.assetClassName}</td>
-                <td className="nowrap">{h.sector ?? (h.assetClass === 'equity' ? '미분류' : '—')}</td>
+                <td className="sector-allocation-text">{h.assetClass === 'equity' ? fmtSectorAllocations(h.sectorAllocations) : '—'}</td>
                 <td className="num">{h.quantity != null ? fmtNum(h.quantity) : '—'}</td>
                 <td className="num">{h.costBasis != null ? fmtMoney(h.costBasis, h.currency) : '—'}</td>
                 <td className="num">{h.price != null ? fmtMoney(h.price, h.currency) : '—'}</td>

@@ -35,7 +35,7 @@
 ```bash
 curl -s -X POST http://127.0.0.1:8000/api/graphql \
   -H 'Content-Type: application/json' \
-  -d '{"query":"query($n: Int!) { summary { totalValue } sectorChanges(limit: $n) { holdingName reason } }","variables":{"n":5}}'
+  -d '{"query":"query($n: Int!) { summary { totalValue } sectorChanges(limit: $n) { stockName reason } }","variables":{"n":5}}'
 ```
 
 - 본문: `{"query": "...", "variables": {...}, "operationName": "..."}` (`variables`, `operationName`은 선택)
@@ -82,7 +82,7 @@ curl -s -G http://127.0.0.1:8000/api/graphql \
 
 ### summary
 
-현재 포트폴리오 상태 전체입니다: 총 평가액, 보유·모니터링 종목 수(`holdingCount`, `stockCount`, `unheldStockCount`), 자산군·주 섹터별 현재 vs 목표(목표 금액, 차액, 상태), 섹터 그룹 합산 점검,
+현재 포트폴리오 상태 전체입니다: 총 평가액, 보유·모니터링 종목 수(`holdingCount`, `stockCount`, `unheldStockCount`), 자산군·섹터별 현재 vs 목표(목표 금액, 차액, 상태), 섹터 그룹 합산 점검,
 소유자별·계좌별 합계, 보조 노출·전략 태그 집계, 상위 10개 보유 종목(계좌 합산), 경고. 필드 설명은 [4장](#4-주요-타입)을 보세요.
 
 ### stocks
@@ -92,7 +92,7 @@ curl -s -G http://127.0.0.1:8000/api/graphql \
 | 인자 | 일치 방식 |
 |---|---|
 | `assetClass` | 자산군 코드 정확히 일치 (`equity`, `cash`, `gold`, `bond` 등, 대소문자 무시) |
-| `sector` | 주 섹터 이름 정확히 일치 (대소문자 무시) |
+| `sector` | 이 섹터에 비중을 배정한 종목만 (이름 정확히 일치, 대소문자 무시) |
 | `held` | 보유 여부 (`true` = 보유 중만, `false` = 미보유 모니터링만) |
 | `hasTarget` | 종목 목표 비중(`targetWeight`) 설정 여부 |
 | `query` | 종목명·티커·메모·태그에 부분 일치 (대소문자 무시) |
@@ -105,7 +105,7 @@ curl -s -G http://127.0.0.1:8000/api/graphql \
 |---|---|
 | `stockId` | 소속 종목 id (`stocks.id`) 일치 |
 | `assetClass` | 자산군 코드 정확히 일치 (`equity`, `cash`, `gold`, `bond` 등, 대소문자 무시) |
-| `sector` | 주 섹터 이름 정확히 일치 (대소문자 무시). 다른 자산군 종목은 섹터가 없으므로 빠짐 |
+| `sector` | 이 섹터에 비중을 배정한 종목의 보유 행만 (이름 정확히 일치, 대소문자 무시). 평가액은 각 행의 전체 금액 |
 | `owner` | 소유자 정확히 일치 |
 | `accountId` | 이 계좌의 종목만 |
 | `accountType` | 계좌 종류가 일치하는 종목만 (`AccountType` enum) |
@@ -121,13 +121,12 @@ curl -s -G http://127.0.0.1:8000/api/graphql \
 
 ### strategy
 
-목표 설정입니다: 자산군 목표(`assetClasses`), 주 섹터 목표(`sectors`), 섹터 그룹(`sectorGroups`), 각 목표 합계, 환율, 설정(`settings` — 한도 규칙, 전략 메모 `notes`).
+목표 설정입니다: 자산군 목표(`assetClasses`), 섹터 목표(`sectors`), 섹터 그룹(`sectorGroups`), 각 목표 합계, 환율, 설정(`settings` — 한도 규칙, 전략 메모 `notes`).
 현재 금액은 들어 있지 않습니다. 현재 vs 목표 비교는 `summary`를 쓰세요.
 
 ### sectorChanges
 
-주 섹터 변경 이력을 최신순으로 돌려줍니다. `limit`은 1~500이며 범위를 벗어나면 검증 오류입니다
-(MCP 도구는 범위로 잘라서 적용하는 것과 다름). 종목을 삭제해도 이력은 남습니다.
+종목의 섹터 비중 변경 이력을 최신순으로 반환합니다. `fromSectorAllocations`와 `toSectorAllocations`에 변경 전후 섹터 이름과 비중을 반환합니다. `limit`은 1~500이며 범위를 벗어나면 검증 오류입니다. 종목을 삭제해도 이력은 남습니다.
 
 ## 4. 주요 타입
 
@@ -143,21 +142,21 @@ curl -s -G http://127.0.0.1:8000/api/graphql \
 | `holdingCount`, `stockCount`, `unheldStockCount` | 계좌별 보유 행 수, 전체 모니터링 종목 수, 미보유 모니터링 종목 수 |
 | `assetClasses` | `[AssetClassView]` — 자산군별 현재 vs 목표 |
 | `assetClassTargetSum`, `sectorTargetSum` | 목표 합계 (100이 아니면 `CONFIG` 경고) |
-| `sectors` | `[SectorView]` — 주 섹터별 현재 vs 목표 |
-| `unclassifiedEquityValue` | 주 섹터가 없는 주식 위험자산 금액 |
+| `sectors` | `[SectorView]` — 섹터별 현재 vs 목표 |
+| `unclassifiedEquityValue` | 주식 위험자산 중 섹터에 배정되지 않은 평가액 합계 |
 | `sectorGroups` | `[SectorGroupView]` — 섹터 합산 점검 |
 | `owners` | `[OwnerView]` — 소유자별 금액·비중 (금액 내림차순) |
 | `accounts` | `[AccountView]` — 계좌별 금액·비중 (금액 내림차순). `accounts` Query와 같음 |
 | `unassignedAccountValue` | 계좌가 지정되지 않은 종목 금액 |
 | `exposures`, `strategyTags` | `[TagView]` — 태그별 금액·비중·종목. 한 종목이 여러 태그에 들어가므로 합계가 100%가 아님 |
-| `topHoldings` | `[TopHolding]` — 상위 10개 종목. **같은 종목의 계좌별 행을 합산**(티커, 없으면 종목명 기준). `id`는 평가액이 가장 큰 행, `holdingIds`는 합친 행 전체 |
+| `topHoldings` | `[TopHolding]` — 계좌별 보유분을 합산한 상위 10개 종목. `id`는 종목 ID, `holdingIds`는 합친 보유 행 ID 목록, `sectorAllocations`는 종목 내 섹터 비중 |
 | `alerts` | `[Alert]` — `CRITICAL` → `WARNING` → `INFO` 순 |
 
 ### AssetClassView / SectorView
 
 | 필드 | AssetClassView | SectorView |
 |---|---|---|
-| `currentValue` | 현재 금액 | 현재 금액 |
+| `currentValue` | 현재 금액 | 종목별 평가액 × 해당 섹터 기여율의 합 |
 | `currentWeight` / `weightInEquity` | 가족 전체 대비 비중 | 위험자산 내 비중 |
 | `weightInTotal` | — | 가족 전체 대비 비중 |
 | `targetWeight` | 가족 전체 대비 목표 | **위험자산 내** 목표 |
@@ -185,7 +184,8 @@ curl -s -G http://127.0.0.1:8000/api/graphql \
 | 필드 | 설명 |
 |---|---|
 | `id`, `name`, `symbol`, `note` | 종목 id(`stocks.id`)와 기본 정보 (`symbol`은 대문자) |
-| `assetClass`, `assetClassName`, `sector` | 대분류·주 섹터 (`sector`는 equity만) |
+| `assetClass`, `assetClassName` | 자산군 코드와 이름 |
+| `sectorAllocations`, `sector` | 종목 내 섹터별 `{ sector weight }` 목록, 호환 필드인 최대 비중 섹터 이름 |
 | `held`, `holdingCount`, `holdingIds`, `accounts` | 보유 여부, 보유 행 수(0이면 미보유), 보유 행 id 목록, 보유 계좌 표시 이름 |
 | `valueKrw`, `weight`, `weightInEquity` | 합산 원화 평가액(미보유면 0), 가족 전체 비중, 위험자산 내 비중 |
 | `targetWeight`, `targetValue`, `gapValue`, `diffPp`, `status` | 종목 목표 비중, 목표 금액, 부족액(양수=부족), 차이, 상태 |
@@ -199,7 +199,7 @@ curl -s -G http://127.0.0.1:8000/api/graphql \
 | `id`, `stockId`, `name`, `symbol`, `owner`, `note` | 보유 행 id, 소속 종목 id(`stocks.id`), 기본 정보 (`symbol`은 대문자) |
 | `accountId`, `account`, `accountType` | 보유 계좌 id, 표시 이름(`미래에셋증권 ISA 123-45-678901`), 종류. 계좌 미지정이면 모두 `null` |
 | `assetClass`, `assetClassName` | 자산군 코드와 이름 |
-| `sector` | 주 섹터 이름. equity가 아니거나 미분류면 `null` |
+| `sectorAllocations`, `sector` | 소속 종목의 섹터 비중 목록과 최대 비중 섹터 이름. 배정이 없으면 각각 `[]`, `null` |
 | `currency`, `quantity`, `price`, `marketValue` | 보유 통화 기준 값. `quantity`·`price`는 없을 수 있음 |
 | `fxRate`, `valueKrw` | 적용 환율, 원화 평가액 (`marketValue × fxRate`, 원 단위 반올림) |
 | `weight` | 가족 전체 대비 비중 |
@@ -295,9 +295,9 @@ query Dashboard($changeLimit: Int!) {
     topHoldings { name weight holdingIds }
     alerts { level message }
   }
-  stocks { id name symbol assetClass sector held valueKrw weight targetWeight gapValue status }
-  holdings { id stockId name symbol owner accountId account assetClassName sector valueKrw weight }
-  sectorChanges(limit: $changeLimit) { stockName fromSector toSector reason changedAt }
+  stocks { id name symbol assetClass sectorAllocations { sector weight } held valueKrw weight targetWeight gapValue status }
+  holdings { id stockId name symbol owner accountId account assetClassName sectorAllocations { sector weight } valueKrw weight }
+  sectorChanges(limit: $changeLimit) { stockName fromSectorAllocations { sector weight } toSectorAllocations { sector weight } reason changedAt }
 }
 ```
 
@@ -348,7 +348,7 @@ query Dashboard($changeLimit: Int!) {
 
 ```graphql
 query History($id: Int!) {
-  sectorChanges(stockId: $id, limit: 10) { fromSector toSector reason changedAt }
+  sectorChanges(stockId: $id, limit: 10) { fromSectorAllocations { sector weight } toSectorAllocations { sector weight } reason changedAt }
 }
 ```
 
@@ -406,7 +406,7 @@ GraphQL과 MCP는 같은 구조체를 직렬화합니다. 차이는 표기뿐입
 
 ## 부록: 전체 스키마 (SDL)
 
-`cargo run -q -- schema` 출력입니다(내장 디렉티브 `@include`/`@skip` 설명은 생략).
+`cargo run -q -- schema` 출력입니다.
 
 ```graphql
 """
@@ -559,7 +559,11 @@ type HoldingView {
   accountType: AccountType
   assetClass: String!
   assetClassName: String!
+  """
+  가장 큰 비중을 가진 섹터 (기존 API 호환)
+  """
   sector: String
+  sectorAllocations: [SectorAllocation!]!
   currency: String!
   quantity: Float
   price: Float
@@ -619,7 +623,7 @@ type OwnerView {
 
 type Query {
   """
-  포트폴리오 현황 요약: 총 평가액, 자산군·주 섹터별 현재 vs 목표, 섹터 그룹 점검, 소유자별, 계좌별, 보조 노출, 상위 종목, 경고
+  포트폴리오 현황 요약: 총 평가액, 자산군·섹터별 현재 vs 목표, 섹터 그룹 점검, 소유자별, 계좌별, 보조 노출, 상위 종목, 경고
   """
   summary: Summary!
   """
@@ -631,7 +635,7 @@ type Query {
     """
     assetClass: String,
     """
-    주 섹터 이름
+    기여 비중이 있는 섹터 이름
     """
     sector: String,
     """
@@ -660,7 +664,7 @@ type Query {
     """
     assetClass: String,
     """
-    주 섹터 이름
+    기여 비중이 있는 섹터 이름
     """
     sector: String,
     """
@@ -685,17 +689,17 @@ type Query {
   """
   accounts: [AccountView!]!
   """
-  목표 설정: 자산군·주 섹터·섹터 그룹 목표, 환율, 한도 규칙, 전략 원칙 메모
+  목표 설정: 자산군·섹터·섹터 그룹 목표, 환율, 한도 규칙, 전략 원칙 메모
   """
   strategy: Strategy!
   """
-  주 섹터 변경 이력 (최신순)
+  종목의 섹터 비중 변경 이력 (최신순)
   """
   sectorChanges(stockId: Int, limit: Int! = 50): [SectorChange!]!
 }
 
 """
-Level 2 주 섹터 목표
+Level 2 섹터 목표
 """
 type Sector {
   id: Int!
@@ -714,7 +718,18 @@ type Sector {
 }
 
 """
-주 섹터 변경 이력
+종목 평가액과 전체 기준 목표 비중에서 섹터에 배정하는 몫
+"""
+type SectorAllocation {
+  sector: String!
+  """
+  종목 내 기여 비중 (%)
+  """
+  weight: Float!
+}
+
+"""
+종목 섹터 비중 변경 이력
 """
 type SectorChange {
   id: Int!
@@ -722,6 +737,8 @@ type SectorChange {
   stockName: String!
   fromSector: String
   toSector: String
+  fromSectorAllocations: [SectorAllocation!]!
+  toSectorAllocations: [SectorAllocation!]!
   reason: String!
   """
   UTC (YYYY-MM-DD HH:MM:SS)
@@ -760,7 +777,7 @@ type SectorGroupView {
 }
 
 """
-주 섹터별 현재 vs 목표 (위험자산 내부)
+섹터별 현재 vs 목표 (위험자산 내부)
 """
 type SectorView {
   id: Int!
@@ -857,7 +874,11 @@ type StockView {
   symbol: String
   assetClass: String!
   assetClassName: String!
+  """
+  가장 큰 비중을 가진 섹터 (기존 API 호환)
+  """
   sector: String
+  sectorAllocations: [SectorAllocation!]!
   """
   보유 여부 (연결된 보유 행이 1건 이상이고 평가액/수량이 0보다 큼)
   """
@@ -947,7 +968,7 @@ type Summary {
   sectors: [SectorView!]!
   sectorTargetSum: Float!
   """
-  주 섹터가 지정되지 않은 주식 위험자산 금액
+  종목별로 섹터에 배정되지 않은 비중에 해당하는 주식 위험자산 금액
   """
   unclassifiedEquityValue: Float!
   sectorGroups: [SectorGroupView!]!
@@ -990,7 +1011,11 @@ type TopHolding {
   """
   holdingIds: [Int!]!
   name: String!
+  """
+  가장 큰 비중을 가진 섹터 (기존 API 호환)
+  """
   sector: String
+  sectorAllocations: [SectorAllocation!]!
   valueKrw: Float!
   weight: Float!
 }

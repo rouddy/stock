@@ -9,7 +9,7 @@ use std::collections::{BTreeMap, HashMap};
 use async_graphql::{Enum, SimpleObject};
 use serde::Serialize;
 
-use crate::model::{Account, AccountType, EQUITY, FxRate, Holding, Portfolio, Settings, Stock};
+use crate::model::{self, Account, AccountType, EQUITY, FxRate, Holding, Portfolio, SectorAllocation, Settings, Stock};
 
 // `+ 0.0`: 빈 합계(-0.0)가 "-0"으로 표시되지 않도록 정규화
 fn krw(x: f64) -> f64 {
@@ -110,7 +110,9 @@ pub struct StockView {
     pub symbol: Option<String>,
     pub asset_class: String,
     pub asset_class_name: String,
+    /// 가장 큰 비중을 가진 섹터 (기존 API 호환)
     pub sector: Option<String>,
+    pub sector_allocations: Vec<SectorAllocation>,
     /// 보유 여부 (연결된 보유 행이 1건 이상이고 평가액/수량이 0보다 큼)
     pub held: bool,
     /// 연결된 계좌별 보유 행 수 (0이면 미보유 모니터링 종목)
@@ -156,7 +158,9 @@ pub struct HoldingView {
     pub account_type: Option<AccountType>,
     pub asset_class: String,
     pub asset_class_name: String,
+    /// 가장 큰 비중을 가진 섹터 (기존 API 호환)
     pub sector: Option<String>,
+    pub sector_allocations: Vec<SectorAllocation>,
     pub currency: String,
     pub quantity: Option<f64>,
     pub price: Option<f64>,
@@ -204,7 +208,7 @@ pub struct AssetClassView {
     pub status: Status,
 }
 
-/// 주 섹터별 현재 vs 목표 (위험자산 내부)
+/// 섹터별 현재 vs 목표 (위험자산 내부)
 #[derive(Debug, Clone, Serialize, SimpleObject)]
 pub struct SectorView {
     pub id: i64,
@@ -286,7 +290,9 @@ pub struct TopHolding {
     /// 합산한 보유 행 id 전체 (평가액 내림차순)
     pub holding_ids: Vec<i64>,
     pub name: String,
+    /// 가장 큰 비중을 가진 섹터 (기존 API 호환)
     pub sector: Option<String>,
+    pub sector_allocations: Vec<SectorAllocation>,
     pub value_krw: f64,
     pub weight: f64,
 }
@@ -308,7 +314,7 @@ pub struct Summary {
     pub asset_class_target_sum: f64,
     pub sectors: Vec<SectorView>,
     pub sector_target_sum: f64,
-    /// 주 섹터가 지정되지 않은 주식 위험자산 금액
+    /// 종목별로 섹터에 배정되지 않은 비중에 해당하는 주식 위험자산 금액
     pub unclassified_equity_value: f64,
     pub sector_groups: Vec<SectorGroupView>,
     pub owners: Vec<OwnerView>,
@@ -385,6 +391,7 @@ pub fn stock_views(p: &Portfolio) -> Vec<StockView> {
     aggs.into_iter()
         .map(|agg| {
             let s = agg.stock;
+            let sector_allocations = model::named_sector_allocations(&s.sector_weights, &p.sectors);
             let raw_weight = ratio(agg.value, total);
             let target_value = s.target_weight.map(|t| krw(total * t / 100.0));
             let gap_value = target_value.map(|tv| krw(tv - agg.value));
@@ -404,7 +411,8 @@ pub fn stock_views(p: &Portfolio) -> Vec<StockView> {
                 symbol: s.symbol.clone(),
                 asset_class: s.asset_class.clone(),
                 asset_class_name: p.asset_class(&s.asset_class).map(|a| a.name.clone()).unwrap_or_default(),
-                sector: s.sector_id.and_then(|id| p.sector(id)).map(|sec| sec.name.clone()),
+                sector: sector_allocations.first().map(|a| a.sector.clone()),
+                sector_allocations,
                 held: agg.held,
                 holding_count: agg.rows.len() as i64,
                 holding_ids: agg.rows.iter().map(|(h, _)| h.id).collect(),
@@ -439,6 +447,12 @@ pub struct StockFilter {
     pub query: Option<String>,
 }
 
+fn matches_sector(filter: &Option<String>, allocations: &[SectorAllocation]) -> bool {
+    filter.as_deref().map(str::trim).filter(|s| !s.is_empty()).is_none_or(|name| {
+        allocations.iter().any(|a| a.sector.eq_ignore_ascii_case(name))
+    })
+}
+
 pub fn filter_stocks(views: Vec<StockView>, f: &StockFilter) -> Vec<StockView> {
     let matches = |field: &Option<String>, value: Option<&str>| match field.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         Some(want) => value.is_some_and(|v| v.eq_ignore_ascii_case(want)),
@@ -448,7 +462,7 @@ pub fn filter_stocks(views: Vec<StockView>, f: &StockFilter) -> Vec<StockView> {
     views
         .into_iter()
         .filter(|s| matches(&f.asset_class, Some(&s.asset_class)))
-        .filter(|s| matches(&f.sector, s.sector.as_deref()))
+        .filter(|s| matches_sector(&f.sector, &s.sector_allocations))
         .filter(|s| f.held.is_none_or(|want| s.held == want))
         .filter(|s| f.has_target.is_none_or(|want| s.target_weight.is_some() == want))
         .filter(|s| match &query {
@@ -481,6 +495,7 @@ pub fn holding_views(p: &Portfolio) -> Vec<HoldingView> {
             let weight = ratio(value, total);
             let stock_weight = ratio(*stock_value_map.get(&stock.id).unwrap_or(&0.0), total);
             let account = h.account_id.and_then(|id| p.account(id));
+            let sector_allocations = model::named_sector_allocations(&stock.sector_weights, &p.sectors);
             Some(HoldingView {
                 id: h.id,
                 stock_id: stock.id,
@@ -492,7 +507,8 @@ pub fn holding_views(p: &Portfolio) -> Vec<HoldingView> {
                 account_type: account.map(|a| a.account_type),
                 asset_class: stock.asset_class.clone(),
                 asset_class_name: p.asset_class(&stock.asset_class).map(|a| a.name.clone()).unwrap_or_default(),
-                sector: stock.sector_id.and_then(|id| p.sector(id)).map(|s| s.name.clone()),
+                sector: sector_allocations.first().map(|a| a.sector.clone()),
+                sector_allocations,
                 currency: h.currency.clone(),
                 quantity: h.quantity,
                 price: h.price,
@@ -545,7 +561,7 @@ pub fn filter_holdings(views: Vec<HoldingView>, f: &HoldingFilter) -> Vec<Holdin
         .into_iter()
         .filter(|h| f.stock_id.is_none_or(|id| h.stock_id == id))
         .filter(|h| matches(&f.asset_class, Some(&h.asset_class)))
-        .filter(|h| matches(&f.sector, h.sector.as_deref()))
+        .filter(|h| matches_sector(&f.sector, &h.sector_allocations))
         .filter(|h| matches(&f.owner, Some(&h.owner)))
         .filter(|h| f.account_id.is_none_or(|id| h.account_id == Some(id)))
         .filter(|h| account_type.is_none_or(|t| t.is_some() && h.account_type == t))
@@ -663,18 +679,22 @@ pub fn compute(p: &Portfolio) -> Summary {
         ));
     }
 
-    // Level 2: 주 섹터 (위험자산 내부)
+    // Level 2: 섹터 (종목의 기여 비중으로 평가액 배분)
     let equity_target = p.asset_class(EQUITY).map(|a| a.target_weight).unwrap_or(0.0);
     let mut sector_weights: BTreeMap<i64, (f64, f64)> = BTreeMap::new(); // id -> (value, weight_in_equity)
     let sectors: Vec<SectorView> = p
         .sectors
         .iter()
         .map(|sec| {
-            let members: Vec<&StockAggregate<'_>> = aggs
+            let members: Vec<_> = aggs
                 .iter()
-                .filter(|agg| agg.stock.asset_class == EQUITY && agg.stock.sector_id == Some(sec.id) && agg.held)
+                .filter(|agg| agg.stock.asset_class == EQUITY && agg.held)
+                .filter_map(|agg| {
+                    let fraction = agg.stock.sector_fraction(sec.id);
+                    (fraction > 0.0).then_some((agg, agg.value * fraction))
+                })
                 .collect();
-            let current: f64 = members.iter().map(|agg| agg.value).sum();
+            let current: f64 = members.iter().map(|(_, value)| value).sum();
             let w_eq = ratio(current, equity);
             sector_weights.insert(sec.id, (current, w_eq));
             let target_value = total * equity_target / 100.0 * sec.target_weight / 100.0;
@@ -735,7 +755,7 @@ pub fn compute(p: &Portfolio) -> Summary {
                 max_weight: sec.max_weight,
                 tolerance_pp: tolerance,
                 status: st,
-                holdings: members.iter().map(|agg| agg.stock.name.clone()).collect(),
+                holdings: members.iter().map(|(agg, _)| agg.stock.name.clone()).collect(),
             }
         })
         .collect();
@@ -745,20 +765,26 @@ pub fn compute(p: &Portfolio) -> Summary {
             AlertLevel::Warning,
             AlertScope::Config,
             "섹터 목표",
-            format!("주 섹터 목표 비중 합계가 {sector_target_sum}%입니다 (100%여야 함)"),
+            format!("섹터 목표 비중 합계가 {sector_target_sum}%입니다 (100%여야 함)"),
         ));
     }
 
-    let unclassified: Vec<&StockAggregate<'_>> =
-        aggs.iter().filter(|agg| agg.stock.asset_class == EQUITY && agg.stock.sector_id.is_none()).collect();
-    let unclassified_equity_value: f64 = unclassified.iter().map(|agg| agg.value).sum();
+    let unclassified: Vec<_> = aggs
+        .iter()
+        .filter(|agg| agg.stock.asset_class == EQUITY)
+        .filter_map(|agg| {
+            let weight = model::unclassified_sector_weight(&agg.stock.sector_weights);
+            (weight > 0.0).then_some((agg, agg.value * (weight / 100.0)))
+        })
+        .collect();
+    let unclassified_equity_value: f64 = unclassified.iter().map(|(_, value)| value).sum();
     if !unclassified.is_empty() {
-        let names: Vec<String> = unclassified.iter().map(|agg| agg.stock.name.clone()).collect();
+        let names: Vec<_> = unclassified.iter().map(|(agg, _)| agg.stock.name.as_str()).collect();
         alerts.push(alert(
             AlertLevel::Warning,
             AlertScope::Holding,
             "미분류",
-            format!("주 섹터가 없는 주식 위험자산 {}개: {}", names.len(), names.join(", ")),
+            format!("미분류 섹터 비중이 있는 주식 위험자산 {}개: {}", names.len(), names.join(", ")),
         ));
     }
 
@@ -898,13 +924,17 @@ pub fn compute(p: &Portfolio) -> Summary {
             .iter()
             .filter(|agg| agg.held)
             .take(10)
-            .map(|agg| TopHolding {
-                id: agg.stock.id,
-                holding_ids: agg.rows.iter().map(|(h, _)| h.id).collect(),
-                name: agg.stock.name.clone(),
-                sector: agg.stock.sector_id.and_then(|id| p.sector(id)).map(|sec| sec.name.clone()),
-                value_krw: krw(agg.value),
-                weight: pct(ratio(agg.value, total)),
+            .map(|agg| {
+                let sector_allocations = model::named_sector_allocations(&agg.stock.sector_weights, &p.sectors);
+                TopHolding {
+                    id: agg.stock.id,
+                    holding_ids: agg.rows.iter().map(|(h, _)| h.id).collect(),
+                    name: agg.stock.name.clone(),
+                    sector: sector_allocations.first().map(|a| a.sector.clone()),
+                    sector_allocations,
+                    value_krw: krw(agg.value),
+                    weight: pct(ratio(agg.value, total)),
+                }
             })
             .collect(),
         alerts,

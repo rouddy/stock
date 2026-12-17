@@ -1,6 +1,6 @@
 import { useState, type ReactNode } from 'react'
 import type { SectorChange, StockView, Summary } from '../api'
-import { fmtKrw, fmtKrwSigned, fmtNum, fmtPct, fmtPp } from '../format'
+import { fmtKrw, fmtKrwSigned, fmtNum, fmtPct, fmtPp, fmtSectorAllocations } from '../format'
 import { MeterLegend, RankedBars, SegmentLegend, SegmentedBar, TargetMeterList, type MeterRow } from './Charts'
 import { LevelBadge, StatusBadge } from './StatusBadge'
 import { TipRows } from './Tooltip'
@@ -177,10 +177,11 @@ export function AlertsCard({ s }: { s: Summary }) {
   )
 }
 
-/* ───────────── Level 2: 주 섹터 ───────────── */
+/* ───────────── Level 2: 섹터 ───────────── */
 
 export function SectorCard({ s }: { s: Summary }) {
   const [table, setTable] = useState(false)
+  const unclassifiedWeight = s.equityValue > 0 ? (s.unclassifiedEquityValue / s.equityValue) * 100 : 0
   const rows: MeterRow[] = s.sectors.map((x) => ({
     key: String(x.id),
     name: x.name,
@@ -211,19 +212,18 @@ export function SectorCard({ s }: { s: Summary }) {
     ),
   }))
   if (s.unclassifiedEquityValue > 0) {
-    const w = s.equityValue > 0 ? (s.unclassifiedEquityValue / s.equityValue) * 100 : 0
     rows.push({
       key: 'unclassified',
       name: '미분류',
-      sub: '주 섹터 미지정 종목',
-      value: w,
-      figures: <strong>{fmtPct(w)}</strong>,
+      sub: '섹터에 배정되지 않은 평가액',
+      value: unclassifiedWeight,
+      figures: <strong>{fmtPct(unclassifiedWeight)}</strong>,
       tip: <TipRows title="미분류" rows={[{ label: '금액', value: fmtKrw(s.unclassifiedEquityValue) }]} />,
     })
   }
   return (
     <Card
-      title="주 섹터 배분"
+      title="섹터 배분"
       sub={
         <>
           주식 위험자산 {fmtKrw(s.equityValue)} 내 비중 · 목표 금액 = 포트폴리오 전체 × 위험자산 목표 × 섹터 목표
@@ -237,7 +237,7 @@ export function SectorCard({ s }: { s: Summary }) {
           <table className="data">
             <thead>
               <tr>
-                <th>주 섹터</th>
+                <th>섹터</th>
                 <th className="num">현재 금액</th>
                 <th className="num">위험자산 내</th>
                 <th className="num">목표</th>
@@ -268,6 +268,14 @@ export function SectorCard({ s }: { s: Summary }) {
                   <td className="wrap">{x.holdings.join(', ')}</td>
                 </tr>
               ))}
+              {s.unclassifiedEquityValue > 0 && (
+                <tr>
+                  <td>미분류</td>
+                  <td className="num">{fmtKrw(s.unclassifiedEquityValue)}</td>
+                  <td className="num">{fmtPct(unclassifiedWeight)}</td>
+                  <td colSpan={8} />
+                </tr>
+              )}
             </tbody>
           </table>
         </div>
@@ -314,7 +322,7 @@ export function GroupsCard({ s }: { s: Summary }) {
     ),
   }))
   return (
-    <Card title="섹터 그룹 합산 점검" sub="여러 주 섹터를 묶은 집중위험 점검선">
+    <Card title="섹터 그룹 합산 점검" sub="여러 섹터를 묶은 집중위험 점검선">
       {rows.length === 0 ? (
         <p className="empty">섹터 그룹이 없습니다.</p>
       ) : (
@@ -350,7 +358,7 @@ export function TopHoldingsCard({ s }: { s: Summary }) {
         rows={s.topHoldings.map((h) => ({
           key: String(h.id),
           name: h.name,
-          sub: h.sector ?? undefined,
+          sub: h.sectorAllocations.length ? fmtSectorAllocations(h.sectorAllocations) : undefined,
           value: h.weight,
           label: fmtPct(h.weight),
           tip: (
@@ -359,7 +367,7 @@ export function TopHoldingsCard({ s }: { s: Summary }) {
               rows={[
                 { label: '포트폴리오 전체 대비', value: fmtPct(h.weight) },
                 { label: '원화 평가액', value: fmtKrw(h.valueKrw) },
-                { label: '주 섹터', value: h.sector ?? '—' },
+                ...(h.sectorAllocations.length ? [{ label: '섹터 비중', value: fmtSectorAllocations(h.sectorAllocations) }] : []),
                 ...(h.holdingIds.length > 1 ? [{ label: '합산', value: `보유 ${h.holdingIds.length}건` }] : []),
               ]}
             />
@@ -503,7 +511,7 @@ export function NotesCard({ s }: { s: Summary }) {
 
 export function SectorChangesCard({ changes }: { changes: SectorChange[] }) {
   return (
-    <Card title="주 섹터 변경 이력" sub="사업 구조 변경 시에만, 사유와 함께 기록">
+    <Card title="섹터 비중 변경 이력">
       {changes.length === 0 ? (
         <p className="empty">변경 이력이 없습니다.</p>
       ) : (
@@ -522,8 +530,8 @@ export function SectorChangesCard({ changes }: { changes: SectorChange[] }) {
                 <tr key={c.id}>
                   <td className="nowrap">{c.changedAt}</td>
                   <td>{c.stockName}</td>
-                  <td>
-                    {c.fromSector ?? '미분류'} → {c.toSector ?? '미분류'}
+                  <td className="wrap">
+                    {fmtSectorAllocations(c.fromSectorAllocations)} → {fmtSectorAllocations(c.toSectorAllocations)}
                   </td>
                   <td className="wrap">{c.reason}</td>
                 </tr>
@@ -585,9 +593,9 @@ export function MonitoredStocksCard({ stocks }: { stocks: StockView[] }) {
                     <span className="chip strategy">미보유 모니터링</span>
                   )}
                 </td>
-                <td className="nowrap">
+                <td className="sector-allocation-text">
                   {st.assetClassName}
-                  {st.sector && <span className="muted"> · {st.sector}</span>}
+                  {st.assetClass === 'equity' && <div className="muted">{fmtSectorAllocations(st.sectorAllocations)}</div>}
                 </td>
                 <td className="num">{fmtKrw(st.valueKrw)}</td>
                 <td className="num">{fmtPct(st.weight)}</td>

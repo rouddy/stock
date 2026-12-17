@@ -9,16 +9,19 @@ use anyhow::{Context, Result, anyhow, bail};
 use async_graphql::SimpleObject;
 use sea_orm::ActiveValue::{NotSet, Set};
 use sea_orm::{
-    ActiveModelTrait, ColumnTrait, ConnectionTrait, DatabaseTransaction, EntityTrait, QueryFilter, QueryOrder,
+    ActiveModelTrait, ColumnTrait, ConnectionTrait, DatabaseTransaction, EntityTrait, QueryFilter, QueryOrder, QuerySelect,
+    QueryTrait,
 };
 use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::portfolio_db::{LocalId, PortfolioDb};
 use crate::entity::{
     account, asset_class, fx_rate, holding, sector, sector_change, sector_group, sector_group_member, settings, stock,
+    stock_sector_allocation,
 };
 use crate::model::{
-    self, Account, AccountType, AssetClass, EQUITY, FxRate, Holding, Sector, SectorGroup, Settings, Stock,
+    self, Account, AccountType, AssetClass, EQUITY, FxRate, Holding, Sector, SectorAllocation,
+    SectorAllocationChange, SectorGroup, SectorWeights, Settings, Stock,
 };
 
 /// 필드 없음 → None, null → Some(None), 값 → Some(Some(v))
@@ -96,7 +99,11 @@ async fn find_sector<C: ConnectionTrait>(db: &PortfolioDb<C>, name: &str) -> Res
 
 async fn require_sector<C: ConnectionTrait>(db: &PortfolioDb<C>, name: &str) -> Result<Sector> {
     let sectors = model::load_sectors(db).await?;
-    sectors.iter().find(|s| s.name.eq_ignore_ascii_case(name.trim())).cloned().ok_or_else(|| {
+    sector_by_name(&sectors, name).cloned()
+}
+
+fn sector_by_name<'a>(sectors: &'a [Sector], name: &str) -> Result<&'a Sector> {
+    sectors.iter().find(|s| s.name.eq_ignore_ascii_case(name.trim())).ok_or_else(|| {
         anyhow!(
             "존재하지 않는 섹터 '{name}'. 사용 가능한 섹터: {}",
             sectors.iter().map(|s| s.name.as_str()).collect::<Vec<_>>().join(", ")
@@ -116,6 +123,106 @@ pub struct WriteResult {
 
 // ───────────────────────── 종목 (stocks: 모니터링 · 분류 · 목표) ─────────────────────────
 
+fn resolve_sector_weights(
+    asset_class: &str,
+    legacy_sector: Option<Option<String>>,
+    allocations: Option<Option<Vec<SectorAllocation>>>,
+    current: &SectorWeights,
+    sectors: &[Sector],
+) -> Result<SectorWeights> {
+    let inputs = match (legacy_sector, allocations) {
+        (Some(_), Some(_)) => bail!("sector와 sector_allocations는 함께 지정할 수 없습니다"),
+        (_, Some(allocations)) => allocations.unwrap_or_default(),
+        (Some(sector), _) => opt_text(sector).into_iter().map(|sector| SectorAllocation { sector, weight: 100.0 }).collect(),
+        (None, None) if asset_class == EQUITY => return Ok(current.clone()),
+        (None, None) => return Ok(SectorWeights::new()),
+    };
+    if asset_class != EQUITY && !inputs.is_empty() {
+        bail!("섹터 비중은 asset_class가 equity인 종목에만 지정할 수 있습니다");
+    }
+    let mut weights = SectorWeights::new();
+    for input in inputs {
+        let sector = sector_by_name(sectors, &input.sector)?;
+        let weight = check_weight("sector_allocations.weight", input.weight)?;
+        if weight == 0.0 {
+            bail!("섹터 '{}'의 비중은 0%보다 커야 합니다", sector.name);
+        }
+        if weights.insert(sector.id, weight).is_some() {
+            bail!("섹터 '{}'의 비중이 중복 지정되었습니다", sector.name);
+        }
+    }
+    let total: f64 = weights.values().sum();
+    if total > 100.0 + model::SECTOR_WEIGHT_EPSILON {
+        bail!("섹터 비중 합계는 100% 이하여야 합니다 (입력: {total}%)");
+    }
+    Ok(weights)
+}
+
+fn warn_unclassified(name: &str, asset_class: &str, weights: &SectorWeights, warnings: &mut Vec<String>) {
+    let remaining = model::unclassified_sector_weight(weights);
+    if asset_class == EQUITY && remaining > 0.0 {
+        warnings.push(format!("{name}: 섹터 비중 {remaining:.4}%가 '미분류'로 집계됩니다"));
+    }
+}
+
+pub(crate) async fn replace_stock_sectors(
+    db: &PortfolioDb<DatabaseTransaction>,
+    stock_id: i64,
+    weights: &SectorWeights,
+) -> Result<()> {
+    stock_sector_allocation::Entity::delete_many()
+        .filter(stock_sector_allocation::Column::PortfolioId.eq(db.id))
+        .filter(stock_sector_allocation::Column::StockId.eq(stock_id))
+        .exec(&db.conn)
+        .await?;
+    if !weights.is_empty() {
+        stock_sector_allocation::Entity::insert_many(weights.iter().map(|(&sector_id, &weight)| {
+            stock_sector_allocation::ActiveModel {
+                portfolio_id: Set(db.id),
+                stock_id: Set(stock_id),
+                sector_id: Set(sector_id),
+                weight: Set(weight),
+            }
+        }))
+        .exec(&db.conn)
+        .await?;
+    }
+    Ok(())
+}
+
+async fn change_stock_sectors(
+    db: &PortfolioDb<DatabaseTransaction>,
+    old: &Stock,
+    name: &str,
+    weights: &SectorWeights,
+    sectors: &[Sector],
+    reason: Option<String>,
+    ts: &str,
+) -> Result<()> {
+    if old.sector_weights == *weights {
+        return Ok(());
+    }
+    let reason = opt_text(reason).context("기존 종목의 섹터 비중을 바꾸려면 sector_change_reason(변경 사유)이 필요합니다")?;
+    let details = SectorAllocationChange {
+        from: model::named_sector_allocations(&old.sector_weights, sectors),
+        to: model::named_sector_allocations(weights, sectors),
+    };
+    sector_change::ActiveModel {
+        portfolio_id: Set(db.id),
+        id: Set(db.next_id(LocalId::SectorChange).await?),
+        stock_id: Set(old.id),
+        stock_name: Set(name.to_owned()),
+        from_sector: Set(details.from.first().map(|a| a.sector.clone())),
+        to_sector: Set(details.to.first().map(|a| a.sector.clone())),
+        allocation_details: Set(Some(serde_json::to_string(&details)?)),
+        reason: Set(reason),
+        changed_at: Set(ts.to_owned()),
+    }
+    .insert(&db.conn)
+    .await?;
+    replace_stock_sectors(db, old.id, weights).await
+}
+
 #[derive(Debug, Default, Deserialize)]
 pub struct StockInput {
     pub id: Option<i64>,
@@ -125,6 +232,8 @@ pub struct StockInput {
     pub asset_class: Option<String>,
     #[serde(default, deserialize_with = "nullable")]
     pub sector: Option<Option<String>>,
+    #[serde(default, deserialize_with = "nullable")]
+    pub sector_allocations: Option<Option<Vec<SectorAllocation>>>,
     #[serde(default, deserialize_with = "nullable")]
     pub target_weight: Option<Option<f64>>,
     pub exposures: Option<Vec<String>>,
@@ -206,7 +315,7 @@ pub(crate) async fn upsert_stock_in_txn(db: &PortfolioDb<DatabaseTransaction>, i
         name: String::new(),
         symbol: None,
         asset_class: String::new(),
-        sector_id: None,
+        sector_weights: SectorWeights::new(),
         target_weight: None,
         exposures: Vec::new(),
         strategy_tags: Vec::new(),
@@ -256,22 +365,9 @@ pub(crate) async fn upsert_stock_in_txn(db: &PortfolioDb<DatabaseTransaction>, i
         );
     }
 
-    // 주 섹터 (equity만)
-    match input.sector {
-        Some(Some(name)) if !name.trim().is_empty() => {
-            if s.asset_class != EQUITY {
-                bail!("주 섹터는 asset_class가 equity인 종목에만 지정할 수 있습니다");
-            }
-            s.sector_id = Some(require_sector(db, &name).await?.id);
-        }
-        Some(_) => s.sector_id = None,
-        None => {}
-    }
-    if s.asset_class != EQUITY {
-        s.sector_id = None;
-    } else if s.sector_id.is_none() {
-        warnings.push(format!("{}: 주 섹터가 지정되지 않아 '미분류'로 집계됩니다", s.name));
-    }
+    let sectors = model::load_sectors(db).await?;
+    s.sector_weights = resolve_sector_weights(&s.asset_class, input.sector, input.sector_allocations, &s.sector_weights, &sectors)?;
+    warn_unclassified(&s.name, &s.asset_class, &s.sector_weights, warnings);
 
     if let Some(t) = input.target_weight {
         s.target_weight = t.map(|v| check_weight("target_weight", v)).transpose()?;
@@ -293,7 +389,6 @@ pub(crate) async fn upsert_stock_in_txn(db: &PortfolioDb<DatabaseTransaction>, i
         name: Set(s.name.clone()),
         symbol: Set(s.symbol.clone()),
         asset_class: Set(s.asset_class.clone()),
-        sector_id: Set(s.sector_id),
         target_weight: Set(s.target_weight),
         exposures: Set(serde_json::to_string(&s.exposures)?),
         strategy_tags: Set(serde_json::to_string(&s.strategy_tags)?),
@@ -306,29 +401,14 @@ pub(crate) async fn upsert_stock_in_txn(db: &PortfolioDb<DatabaseTransaction>, i
         None => {
             active.id = Set(db.next_id(LocalId::Stock).await?);
             active.created_at = Set(ts);
-            Ok(active.insert(&db.conn).await?.id)
+            let stock_id = active.insert(&db.conn).await?.id;
+            if !s.sector_weights.is_empty() {
+                replace_stock_sectors(db, stock_id, &s.sector_weights).await?;
+            }
+            Ok(stock_id)
         }
         Some(old) => {
-            // 주 섹터 변경은 사유와 함께 이력에 남긴다 (전략 문서 3.4)
-            if old.sector_id != s.sector_id {
-                let reason = opt_text(input.sector_change_reason).ok_or_else(|| {
-                    anyhow!("기존 종목의 주 섹터를 바꾸려면 sector_change_reason(변경 사유)이 필요합니다")
-                })?;
-                let sectors = model::load_sectors(db).await?;
-                let name_of = |id: Option<i64>| id.and_then(|id| sectors.iter().find(|x| x.id == id)).map(|x| x.name.clone());
-                sector_change::ActiveModel {
-                    portfolio_id: Set(db.id),
-                    id: Set(db.next_id(LocalId::SectorChange).await?),
-                    stock_id: Set(old.id),
-                    stock_name: Set(s.name.clone()),
-                    from_sector: Set(name_of(old.sector_id)),
-                    to_sector: Set(name_of(s.sector_id)),
-                    reason: Set(reason),
-                    changed_at: Set(ts),
-                }
-                .insert(&db.conn)
-                .await?;
-            }
+            change_stock_sectors(db, &old, &s.name, &s.sector_weights, &sectors, input.sector_change_reason, &ts).await?;
             active.id = Set(old.id);
             active.update(&db.conn).await?;
             Ok(old.id)
@@ -372,19 +452,20 @@ pub async fn delete_stocks(db: &PortfolioDb, ids: &[i64]) -> Result<Vec<String>>
 pub struct StockAllocationInput {
     pub id: i64,
     pub asset_class: String,
-    /// equity 자산군일 때 주 섹터 이름 (None/빈 문자열이면 미분류)
-    #[serde(default)]
-    pub sector: Option<String>,
+    /// 단일 섹터를 100%로 지정하는 기존 입력
+    #[serde(default, deserialize_with = "nullable")]
+    pub sector: Option<Option<String>>,
+    #[serde(default, deserialize_with = "nullable")]
+    pub sector_allocations: Option<Option<Vec<SectorAllocation>>>,
     /// 종목 목표 비중 (%). 생략하면 기존 값 유지, null이면 비움
     #[serde(default, deserialize_with = "nullable")]
     pub target_weight: Option<Option<f64>>,
-    /// 기존 종목의 주 섹터가 바뀔 때 기록할 사유
+    /// 기존 종목의 섹터 비중이 바뀔 때 기록할 사유
     #[serde(default)]
     pub sector_change_reason: Option<String>,
 }
 
-/// 종목의 자산군·주 섹터(·목표 비중) 배분만 일괄 변경한다.
-/// 보유 잔고(시세·수량·평가액)는 건드리지 않으며, 주 섹터 변경 시 사유 검증 및 변경 이력 기록 규칙을 지킨다.
+/// 종목의 자산군·섹터 기여 비중·목표 비중과 변경 이력을 함께 저장한다.
 pub async fn update_stock_allocations(db: &PortfolioDb, items: Vec<StockAllocationInput>) -> Result<WriteResult> {
     let txn = db.begin_write().await?;
     let result = allocations_in_txn(&txn, items).await?;
@@ -424,11 +505,13 @@ pub async fn update_combined_allocations(
                 name: Set(source.name.clone()),
                 symbol: Set(source.symbol.clone()),
                 asset_class: Set(initial_class),
-                sector_id: Set(source.sector_id),
                 ..Default::default()
             }
             .insert(&txn.conn)
             .await?;
+            if !source.sector_weights.is_empty() {
+                replace_stock_sectors(&txn, row.id, &source.sector_weights).await?;
+            }
             item.id = row.id;
         }
     }
@@ -443,7 +526,6 @@ async fn allocations_in_txn(txn: &PortfolioDb<DatabaseTransaction>, items: Vec<S
     }
     let classes = model::load_asset_classes(txn).await?;
     let sectors = model::load_sectors(txn).await?;
-    let name_of_sector = |id: Option<i64>| id.and_then(|id| sectors.iter().find(|s| s.id == id)).map(|s| s.name.clone());
 
     let mut ids = Vec::new();
     let mut warnings = Vec::new();
@@ -460,33 +542,9 @@ async fn allocations_in_txn(txn: &PortfolioDb<DatabaseTransaction>, items: Vec<S
             );
         }
 
-        let sector_name = opt_text(item.sector);
-        let new_sector_id = if ac == EQUITY {
-            match sector_name {
-                Some(name) => {
-                    let sec = sectors
-                        .iter()
-                        .find(|s| s.name.eq_ignore_ascii_case(&name))
-                        .ok_or_else(|| {
-                            anyhow!(
-                                "stocks[{idx}] ({}): 존재하지 않는 섹터 '{name}'. 사용 가능한 섹터: {}",
-                                old.name,
-                                sectors.iter().map(|s| s.name.as_str()).collect::<Vec<_>>().join(", ")
-                            )
-                        })?;
-                    Some(sec.id)
-                }
-                None => {
-                    warnings.push(format!("{}: 주 섹터가 지정되지 않아 '미분류'로 집계됩니다", old.name));
-                    None
-                }
-            }
-        } else {
-            if sector_name.is_some() {
-                bail!("stocks[{idx}] ({}): 주 섹터는 asset_class가 equity인 종목에만 지정할 수 있습니다", old.name);
-            }
-            None
-        };
+        let weights = resolve_sector_weights(&ac, item.sector, item.sector_allocations, &old.sector_weights, &sectors)
+            .with_context(|| format!("stocks[{idx}] ({})", old.name))?;
+        warn_unclassified(&old.name, &ac, &weights, &mut warnings);
 
         let new_target = match item.target_weight {
             Some(t) => t.map(|v| check_weight("target_weight", v)).transpose()?,
@@ -494,30 +552,15 @@ async fn allocations_in_txn(txn: &PortfolioDb<DatabaseTransaction>, items: Vec<S
         };
 
         let ts = now();
-        if old.sector_id != new_sector_id {
-            let reason = opt_text(item.sector_change_reason).ok_or_else(|| {
-                anyhow!("stocks[{idx}] ({}): 기존 종목의 주 섹터를 바꾸려면 sector_change_reason(변경 사유)이 필요합니다", old.name)
-            })?;
-            sector_change::ActiveModel {
-                portfolio_id: Set(txn.id),
-                id: Set(txn.next_id(LocalId::SectorChange).await?),
-                stock_id: Set(old.id),
-                stock_name: Set(old.name.clone()),
-                from_sector: Set(name_of_sector(old.sector_id)),
-                to_sector: Set(name_of_sector(new_sector_id)),
-                reason: Set(reason),
-                changed_at: Set(ts.clone()),
-            }
-            .insert(&txn.conn)
-            .await?;
-        }
+        change_stock_sectors(txn, &old, &old.name, &weights, &sectors, item.sector_change_reason, &ts)
+            .await
+            .with_context(|| format!("stocks[{idx}] ({})", old.name))?;
 
-        if old.asset_class != ac || old.sector_id != new_sector_id || old.target_weight != new_target {
+        if old.asset_class != ac || old.sector_weights != weights || old.target_weight != new_target {
             stock::ActiveModel {
                 portfolio_id: Set(txn.id),
                 id: Set(old.id),
                 asset_class: Set(ac),
-                sector_id: Set(new_sector_id),
                 target_weight: Set(new_target),
                 updated_at: Set(ts),
                 ..Default::default()
@@ -647,6 +690,7 @@ async fn upsert_holding_in_txn(db: &PortfolioDb<DatabaseTransaction>, input: Hol
                             symbol: input.symbol.clone(),
                             asset_class: input.asset_class.clone(),
                             sector: input.sector.clone(),
+                            sector_allocations: None,
                             target_weight: input.target_weight,
                             exposures: input.exposures.clone(),
                             strategy_tags: input.strategy_tags.clone(),
@@ -1248,7 +1292,13 @@ async fn delete_sector_by_id_in_txn<C: ConnectionTrait>(db: &PortfolioDb<C>, id:
         .one(&db.conn)
         .await?
         .ok_or_else(|| anyhow!("id={id} 섹터가 없습니다"))?;
-    let used = stock_names_where(db, stock::Column::SectorId.eq(sec.id).into()).await?;
+    let allocation_ids = stock_sector_allocation::Entity::find()
+        .select_only()
+        .column(stock_sector_allocation::Column::StockId)
+        .filter(stock_sector_allocation::Column::PortfolioId.eq(db.id))
+        .filter(stock_sector_allocation::Column::SectorId.eq(sec.id))
+        .into_query();
+    let used = stock_names_where(db, stock::Column::Id.in_subquery(allocation_ids).into()).await?;
     if !used.is_empty() {
         bail!(
             "섹터 '{}'에 종목이 있어 삭제할 수 없습니다: {}. 먼저 종목의 섹터를 변경하세요",
@@ -1926,7 +1976,6 @@ mod tests {
             name: Set("테스트종목".into()),
             symbol: Set(Some("TEST".into())),
             asset_class: Set("equity".into()),
-            sector_id: Set(None),
             target_weight: Set(None),
             exposures: Set("[]".into()),
             strategy_tags: Set("[]".into()),
@@ -1967,14 +2016,15 @@ mod tests {
             vec![StockAllocationInput {
                 id: st.id,
                 asset_class: "equity".into(),
-                sector: Some("AI".into()),
+                sector: Some(Some("AI".into())),
+                sector_allocations: None,
                 target_weight: None,
                 sector_change_reason: None,
             }],
         )
         .await
         .unwrap_err();
-        assert!(err.to_string().contains("sector_change_reason"));
+        assert!(format!("{err:#}").contains("sector_change_reason"));
 
         // 사유 포함 시 성공 + 보유 평가액 보존 + 이력 기록
         update_stock_allocations(
@@ -1982,7 +2032,8 @@ mod tests {
             vec![StockAllocationInput {
                 id: st.id,
                 asset_class: "equity".into(),
-                sector: Some("AI".into()),
+                sector: Some(Some("AI".into())),
+                sector_allocations: None,
                 target_weight: Some(Some(5.0)),
                 sector_change_reason: Some("초기 분류".into()),
             }],
@@ -2126,7 +2177,7 @@ mod tests {
             .unwrap()
             .try_get_by_index(0)
             .unwrap();
-        assert_eq!(ver, 11);
+        assert_eq!(ver, 12);
 
         let accounts = model::load_accounts(&db).await.unwrap();
         assert_eq!(accounts.len(), 2);
