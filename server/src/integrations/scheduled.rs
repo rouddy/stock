@@ -1,6 +1,6 @@
 //! 같은 확인 시점에 예약이 도래한 원장끼리 환율과 현재가 응답을 재사용한다.
 use std::{
-    collections::{BTreeMap, BTreeSet, HashSet},
+    collections::{BTreeSet, HashSet},
     sync::Arc,
     time::Duration,
 };
@@ -194,7 +194,7 @@ async fn run_jobs(due: Vec<Job>, lease: &RunLease) -> Result<()> {
     refresh_fx(&mut jobs).await;
     for (index, provider, mut result) in first_pass {
         let job = &mut jobs[index];
-        result.apply_pending(&job.store, &provider).await;
+        result.apply_pending(&job.store).await;
         job.priced_holding_ids
             .extend(result.priced_holding_ids.drain(..));
         record_holdings(&mut job.report, &provider, result);
@@ -321,20 +321,19 @@ async fn refresh_fx(jobs: &mut [Job]) {
 
 async fn refresh_quotes(jobs: &mut [Job], prices: &mut market::Prices) {
     let mut targets = Vec::new();
-    let mut remaining = BTreeMap::new();
+    let mut remaining = BTreeSet::new();
     let mut sources = Vec::new();
     for (index, job) in jobs.iter_mut().enumerate() {
-        if job.saved.schedule.quote_provider.is_none() {
+        let Some(provider) = job.saved.schedule.quote_provider.as_deref() else {
             continue;
-        }
+        };
         sources.push(index);
         match market::pending_quotes(&job.store, &job.priced_holding_ids).await {
-            Ok((stocks, invalid)) => {
+            Ok((mut stocks, invalid)) => {
+                stocks.retain(|stock| stock.target.supported_by(provider));
                 for stock in &stocks {
                     if !prices.contains_key(&stock.target) {
-                        remaining
-                            .entry(stock.target.clone())
-                            .or_insert_with(|| stock.symbol.clone());
+                        remaining.insert(stock.target.clone());
                     }
                 }
                 targets.push((index, stocks, invalid));
@@ -346,8 +345,11 @@ async fn refresh_quotes(jobs: &mut [Job], prices: &mut market::Prices) {
     sources.shuffle(&mut rand::rng());
     for index in sources {
         let job = &mut jobs[index];
+        if remaining.is_empty() {
+            break;
+        }
         let provider = job.saved.schedule.quote_provider.as_deref().unwrap();
-        if !remaining.keys().any(|target| target.supported_by(provider)) {
+        if !remaining.iter().any(|target| target.supported_by(provider)) {
             continue;
         }
         let client = match market::QuoteClient::new(&job.store, provider).await {
@@ -357,14 +359,8 @@ async fn refresh_quotes(jobs: &mut [Job], prices: &mut market::Prices) {
                 continue;
             }
         };
-        for (target, symbol) in &remaining {
-            if target.supported_by(provider)
-                && let Ok(price) = client.fetch(target, symbol).await
-            {
-                prices.insert(target.clone(), price);
-            }
-        }
-        remaining.retain(|target, _| !prices.contains_key(target));
+        prices.extend(client.fetch_many(&remaining).await);
+        remaining.retain(|target| !prices.contains_key(target));
     }
 
     for (index, stocks, invalid) in targets {
@@ -391,7 +387,7 @@ async fn refresh_quotes(jobs: &mut [Job], prices: &mut market::Prices) {
 mod tests {
     use super::*;
     use crate::{db, model, portfolio_db, xlsx_import::ParsedHolding};
-    use std::cell::Cell;
+    use std::{cell::Cell, collections::BTreeMap};
 
     #[tokio::test]
     async fn round_reuses_prices_for_watchlists_and_only_unpriced_holdings() {
@@ -405,9 +401,9 @@ mod tests {
             .to_utc();
         for (id, symbol, provider) in [
             (0_i64, "005930", Some("kb")),
-            (1, "005930.KS", Some("kiwoom")),
+            (1, "005930.KS", Some("kb")),
             (2, "005930", None),
-            (3, "005930", Some("korsec")),
+            (3, "005930", Some("kb")),
         ] {
             let ledger = portfolio_db::PortfolioDb::new(conn.clone(), id);
             if id != 0 {
@@ -452,7 +448,7 @@ mod tests {
         let mut prices = market::Prices::new();
         market::remember_holding_prices(
             &mut prices,
-            "samsungpop",
+            "kb",
             &[ParsedHolding {
                 name: "삼성전자".into(),
                 symbol: Some("005930".into()),
@@ -490,7 +486,7 @@ mod tests {
             if matches!(job.store.db.id, 0 | 1) {
                 let row = row.unwrap();
                 assert_eq!(row.try_get_by_index::<f64>(0).unwrap(), 100.0);
-                assert_eq!(row.try_get_by_index::<String>(1).unwrap(), "samsungpop");
+                assert_eq!(row.try_get_by_index::<String>(1).unwrap(), "kb");
             } else {
                 assert!(row.is_none());
             }

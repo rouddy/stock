@@ -1,7 +1,13 @@
 //! 서버는 필드별 데이터 키를 공개키로 봉인한다. 개인키는 워커에만 있다.
 use crate::{auth::sql, integrations::Fields, kb::Kb, web::AppConfig};
 use anyhow::{Context, Result, anyhow, ensure};
-use aws_lc_rs::rsa::{OAEP_SHA256_MGF1SHA256, OaepPublicEncryptingKey, PublicEncryptingKey};
+use aws_lc_rs::{
+    encoding::{AsDer, PublicKeyX509Der},
+    rsa::{
+        OAEP_SHA256_MGF1SHA256, OaepPrivateDecryptingKey, OaepPublicEncryptingKey,
+        PrivateDecryptingKey, PublicEncryptingKey,
+    },
+};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use ring::{
     aead,
@@ -9,16 +15,14 @@ use ring::{
     rand::{SecureRandom, SystemRandom},
 };
 use sea_orm::{ConnectionTrait, DatabaseConnection, TransactionTrait};
+use zeroize::Zeroizing;
 
 pub fn enabled() -> bool {
     std::env::var_os("STOCK_PUBLIC_KEY_FILE").is_some()
 }
 
 pub fn secret(field: &str) -> bool {
-    matches!(
-        field,
-        "app_key" | "app_secret" | "api_key" | "user_password" | "account_password"
-    )
+    matches!(field, "app_key" | "app_secret" | "api_key" | "client_id" | "client_secret")
 }
 
 pub struct PublicKey {
@@ -79,6 +83,83 @@ impl PublicKey {
     }
 }
 
+pub(crate) struct PrivateKey {
+    key: OaepPrivateDecryptingKey,
+    id: String,
+}
+
+impl PrivateKey {
+    pub fn load() -> Result<Self> {
+        let private_path =
+            std::env::var_os("WORKER_PRIVATE_KEY_FILE").context("연동 개인키가 없습니다")?;
+        let public_path =
+            std::env::var_os("STOCK_PUBLIC_KEY_FILE").context("연동 공개키가 없습니다")?;
+        let pem = Zeroizing::new(
+            std::fs::read_to_string(private_path).context("연동 개인키를 읽을 수 없습니다")?,
+        );
+        let public = std::fs::read(public_path).context("연동 공개키를 읽을 수 없습니다")?;
+        Self::parse(&pem, &public)
+    }
+
+    fn parse(pem: &str, public: &[u8]) -> Result<Self> {
+        let pem = pem.trim();
+        let encoded = pem
+            .strip_prefix("-----BEGIN PRIVATE KEY-----")
+            .and_then(|pem| pem.strip_suffix("-----END PRIVATE KEY-----"))
+            .context("잘못된 연동 개인키 형식")?;
+        let encoded = Zeroizing::new(encoded.split_ascii_whitespace().collect::<String>());
+        let der = Zeroizing::new(
+            STANDARD
+                .decode(encoded.as_bytes())
+                .context("잘못된 연동 개인키 형식")?,
+        );
+        let key = PrivateDecryptingKey::from_pkcs8(&der)
+            .ok()
+            .context("잘못된 연동 개인키")?;
+        let public_der = AsDer::<PublicKeyX509Der>::as_der(&key.public_key())
+            .ok()
+            .context("연동 공개키를 확인할 수 없습니다")?;
+        ensure!(
+            key.key_size_bits() == 3072 && public_der.as_ref() == public,
+            "연동 키 쌍이 일치하지 않습니다"
+        );
+        Ok(Self {
+            key: OaepPrivateDecryptingKey::new(key)
+                .ok()
+                .context("RSA 초기화 실패")?,
+            id: STANDARD.encode(digest(&SHA256, public)),
+        })
+    }
+
+    pub fn open(&self, portfolio: i64, provider: &str, field: &str, value: &str) -> Result<String> {
+        let fail = || anyhow!("연동 자격증명 복호화 실패");
+        let parts: Vec<_> = value.splitn(6, '.').collect();
+        let ["v1", id, wrapped, nonce, data] = parts.as_slice() else {
+            return Err(fail());
+        };
+        ensure!(*id == self.id, fail());
+        let wrapped = STANDARD.decode(wrapped).map_err(|_| fail())?;
+        let nonce = STANDARD.decode(nonce).map_err(|_| fail())?;
+        let mut data = Zeroizing::new(STANDARD.decode(data).map_err(|_| fail())?);
+        ensure!(
+            wrapped.len() == self.key.key_size_bytes() && (17..=528).contains(&data.len()),
+            fail()
+        );
+        let nonce = aead::Nonce::try_assume_unique_for_key(&nonce).map_err(|_| fail())?;
+        let mut dek = Zeroizing::new(vec![0; self.key.min_output_size()]);
+        let dek = self
+            .key
+            .decrypt(&OAEP_SHA256_MGF1SHA256, &wrapped, &mut dek, None)
+            .map_err(|_| fail())?;
+        let key = aead::UnboundKey::new(&aead::AES_256_GCM, dek).map_err(|_| fail())?;
+        let aad = format!("stock:v1:{id}:{portfolio}:{provider}:{field}");
+        let clear = aead::LessSafeKey::new(key)
+            .open_in_place(nonce, aead::Aad::from(aad.as_bytes()), &mut data)
+            .map_err(|_| fail())?;
+        Ok(std::str::from_utf8(clear).map_err(|_| fail())?.to_owned())
+    }
+}
+
 pub fn protect(id: i64, provider: &str, field: &str, value: String) -> Result<String> {
     if enabled() && secret(field) {
         PublicKey::load()?.seal(id, provider, field, &value)
@@ -118,7 +199,8 @@ pub async fn migrate(db: &DatabaseConnection, config: &AppConfig) -> Result<()> 
             "워커 사용 시 연동 공개키가 필요합니다"
         );
         let query = "SELECT 1 FROM portfolio_kb_connection WHERE substr(sealed,1,11)=?
-            UNION ALL SELECT 1 FROM integration_connections WHERE substr(sealed,1,11)=? LIMIT 1";
+            UNION ALL SELECT 1 FROM integration_connections
+            WHERE provider IN ('kb','koreaexim','hana','kis','kiwoom_rest','toss','ls') AND substr(sealed,1,11)=? LIMIT 1";
         ensure!(
             db.query_one_raw(sql(
                 db,
@@ -140,7 +222,8 @@ pub async fn migrate(db: &DatabaseConnection, config: &AppConfig) -> Result<()> 
     let portfolios =
         "SELECT p.id,u.portfolio_key FROM portfolios p LEFT JOIN users u ON u.id=p.user_id
         WHERE EXISTS (SELECT 1 FROM portfolio_kb_connection k WHERE k.portfolio_id=p.id)
-        OR EXISTS (SELECT 1 FROM integration_connections c WHERE c.portfolio_id=p.id)";
+        OR EXISTS (SELECT 1 FROM integration_connections c WHERE c.portfolio_id=p.id
+                   AND c.provider IN ('kb','koreaexim','hana','kis','kiwoom_rest','toss','ls'))";
     let rows = txn.query_all_raw(sql(db, portfolios, [])).await?;
     for row in rows {
         let id: i64 = row.try_get_by_index(0)?;
@@ -156,7 +239,8 @@ pub async fn migrate(db: &DatabaseConnection, config: &AppConfig) -> Result<()> 
         let mut binding = None;
         // KB 키를 먼저 이관해 계좌에 저장된 연결 해시도 같은 트랜잭션에서 교체한다.
         let query = "SELECT '' AS provider,sealed FROM portfolio_kb_connection WHERE portfolio_id=?
-            UNION ALL SELECT provider,sealed FROM integration_connections WHERE portfolio_id=? ORDER BY provider";
+            UNION ALL SELECT provider,sealed FROM integration_connections
+            WHERE portfolio_id=? AND provider IN ('kb','koreaexim','hana','kis','kiwoom_rest','toss','ls') ORDER BY provider";
         let records = txn
             .query_all_raw(sql(db, query, [id.into(), id.into()]))
             .await?;
@@ -247,6 +331,7 @@ mod tests {
                 ])
                 .env("STOCK_MIGRATION_TEST", dir.path())
                 .env("STOCK_PUBLIC_KEY_FILE", path)
+                .env("WORKER_PRIVATE_KEY_FILE", dir.path().join("private.pem"))
                 .env("STOCK_BROKER_WORKER_URL", "https://localhost")
                 .status()?;
             assert!(status.success());
@@ -336,24 +421,18 @@ mod tests {
         let stored:Vec<u8>=db.query_one_raw(sql(&db,"SELECT sealed FROM integration_connections WHERE portfolio_id=0 AND provider='hana'",[])).await?.unwrap().try_get_by_index(0)?;
         let fx = current.unpack(0, "hana", &stored)?;
         assert!(fx["api_key"].starts_with("v1."));
-        fs::write(root.join("fields.json"), serde_json::to_vec(&fields)?)?;
-        let script = r#"
-            import {loadKey, integrationRequest} from '../k8s/app/envelope.mjs';
-            import assert from 'node:assert/strict';
-            import {readFileSync} from 'node:fs';
-            const dir=process.env.STOCK_MIGRATION_TEST;
-            const keys=loadKey(dir+'/private.pem',dir+'/public.der');
-            const fields=JSON.parse(readFileSync(dir+'/fields.json'));
-            const job={portfolioId:'0',provider:'',operation:'verify',fields};
-            assert.equal(integrationRequest(keys,job).fields.app_secret,'test-secret');
-            assert.throws(()=>integrationRequest(keys,{...job,portfolioId:'1'}));
-        "#;
-        assert!(
-            Command::new("node")
-                .args(["--input-type=module", "-e", script])
-                .status()?
-                .success()
+        let key = PrivateKey::load()?;
+        assert_eq!(
+            key.open(0, "", "app_secret", &fields["app_secret"])?,
+            "test-secret"
         );
+        assert_eq!(key.open(0, "hana", "api_key", &fx["api_key"])?, "fx-secret");
+        assert!(
+            key.open(1, "", "app_secret", &fields["app_secret"])
+                .is_err()
+        );
+        assert!(key.open(0, "", "app_key", &fields["app_secret"]).is_err());
+        assert!(key.open(0, "koreaexim", "api_key", &fx["api_key"]).is_err());
         Ok(())
     }
 }

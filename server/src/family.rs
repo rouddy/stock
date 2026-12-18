@@ -21,16 +21,20 @@ pub const UNASSIGNED: &str = ":unassigned";
 pub struct Store {
     pub db: PortfolioDb,
     pub kb: Kb,
+    pub(crate) kis: crate::integrations::KisApi,
+    pub(crate) kiwoom: crate::integrations::KiwoomApi,
     pub sync: Arc<Mutex<()>>,
-    pub broker_dir: PathBuf,
-    pub quote_session: Mutex<Option<crate::integrations::QuoteSession>>,
 }
 
 impl Store {
     pub(crate) fn new(db: PortfolioDb, path: &std::path::Path) -> Self {
-        let mut directory = path.as_os_str().to_owned();
-        directory.push(".brokers");
-        Self { db, kb: Kb::new(path), sync: Arc::default(), broker_dir: directory.into(), quote_session: Mutex::default() }
+        Self {
+            db,
+            kb: Kb::new(path),
+            kis: crate::integrations::KisApi::new(),
+            kiwoom: crate::integrations::KiwoomApi::new(),
+            sync: Arc::default(),
+        }
     }
 }
 

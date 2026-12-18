@@ -1,12 +1,18 @@
 //! 원장별 연결 설정과 자동·수동 동기화.
 mod brokers;
 mod gateway;
+mod kis;
+mod kiwoom;
+mod ls;
 mod market;
 mod scheduled;
+mod tokens;
+mod toss;
 pub(crate) mod worker;
 pub use gateway::serve;
+pub(crate) use kis::Api as KisApi;
+pub(crate) use kiwoom::Api as KiwoomApi;
 pub(crate) use gateway::{ApiErrorKind, ApiLookupResult};
-pub use market::Session as QuoteSession;
 
 use std::{collections::BTreeMap, sync::Arc, time::Duration};
 
@@ -22,18 +28,8 @@ use crate::{
     kb::Kb,
 };
 
-const FX_SOURCES: &[&str] = &["koreaexim", "hana", "kb"];
-const QUOTE_SOURCES: &[&str] = &["kb", "korsec", "kiwoom"];
-const BROKERS: &[&str] = &[
-    "kb",
-    "samsungpop",
-    "shinhansec",
-    "miraeasset",
-    "nhsec",
-    "korsec",
-    "kiwoom",
-];
-
+const FX_SOURCES: &[&str] = &["koreaexim", "hana", "kb", toss::PROVIDER];
+const QUOTE_SOURCES: &[&str] = &["kb", kis::PROVIDER, kiwoom::PROVIDER, toss::PROVIDER, ls::PROVIDER];
 #[derive(Clone, Deserialize, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Schedule {
@@ -73,16 +69,9 @@ fn allowed_fields(provider: &str) -> Option<&'static [&'static str]> {
     Some(match provider {
         "koreaexim" | "hana" => &["api_key"],
         "kb" => &["account_number"],
-        "samsungpop" => &[
-            "user_id",
-            "user_password",
-            "account_password",
-            "account_number",
-        ],
-        "shinhansec" => &["user_id", "user_password", "account_password"],
-        "miraeasset" | "nhsec" => &["user_id", "user_password"],
-        "korsec" => &["app_key", "app_secret", "account_number", "product_code"],
-        "kiwoom" => &["app_key", "app_secret"],
+        kis::PROVIDER => &["app_key", "app_secret", "account_number", "product_code"],
+        kiwoom::PROVIDER | ls::PROVIDER => &["app_key", "app_secret", "account_number"],
+        toss::PROVIDER => &["client_id", "client_secret", "account_number"],
         _ => return None,
     })
 }
@@ -102,8 +91,8 @@ async fn load_schedule(store: &Store) -> Result<SavedSchedule> {
     Ok(SavedSchedule {
         schedule: Schedule {
             interval_hours: row.try_get_by_index::<i32>(0)?.try_into()?,
-            fx_provider: row.try_get_by_index(1)?,
-            quote_provider: row.try_get_by_index(2)?,
+            fx_provider: row.try_get_by_index::<Option<String>>(1)?.filter(|provider| FX_SOURCES.contains(&provider.as_str())),
+            quote_provider: row.try_get_by_index::<Option<String>>(2)?.filter(|provider| QUOTE_SOURCES.contains(&provider.as_str())),
         },
         active_since: row.try_get_by_index(3)?,
         last_slot: row.try_get_by_index(4)?,
@@ -128,29 +117,20 @@ pub async fn status(store: &Store) -> Result<Value> {
     let mut connections = BTreeMap::new();
     for row in rows {
         let provider: String = row.try_get_by_index(0)?;
+        let Some(allowed) = allowed_fields(&provider) else { continue };
         let sealed: Vec<u8> = row.try_get_by_index(2)?;
         // 복호화할 수 없는 연결도 화면에서 해제할 수 있어야 한다.
         let fields: Fields = store
             .kb
             .unpack(store.db.id, &provider, &sealed)
             .unwrap_or_default();
-        let mut public_fields = Fields::new();
-        let mut saved_secrets = Vec::new();
-        for &key in allowed_fields(&provider).unwrap_or_default() {
-            if let Some(value) = fields.get(key) {
-                if matches!(key, "user_id" | "product_code") {
-                    public_fields.insert(key.to_owned(), value.clone());
-                } else {
-                    saved_secrets.push(key);
-                }
-            }
-        }
+        let saved_secrets: Vec<_> = allowed.iter().filter(|key| fields.contains_key(**key)).collect();
         connections.insert(
             provider,
             json!({
                 "configured": true,
                 "sync_holdings": row.try_get_by_index::<bool>(1)?,
-                "public_fields": public_fields,
+                "public_fields": {},
                 "saved_secrets": saved_secrets,
             }),
         );
@@ -234,8 +214,8 @@ async fn credentials(store: &Store, provider: &str) -> Result<Fields> {
 pub async fn save_connection(store: &Store, provider: &str, input: ConnectionInput) -> Result<()> {
     let allowed = allowed_fields(provider).context("지원하지 않는 연동입니다")?;
     ensure!(
-        !input.sync_holdings || BROKERS.contains(&provider),
-        "보유종목 조회는 증권사에서만 지원합니다"
+        !input.sync_holdings || QUOTE_SOURCES.contains(&provider),
+        "보유종목 조회는 증권사 연결에서 지원합니다"
     );
     let _lock = store.sync.try_lock().context("동기화가 진행 중입니다")?;
     let stored = sealed_credentials(store, provider).await?;
@@ -265,9 +245,8 @@ pub async fn save_connection(store: &Store, provider: &str, input: ConnectionInp
     }
     let kb_account_changed =
         provider == "kb" && fields.contains_key("account_number") && fields != previous;
-    let has = |key| fields.contains_key(key);
     match provider {
-        "koreaexim" | "hana" => ensure!(has("api_key"), "API Key를 입력하세요"),
+        "koreaexim" | "hana" => ensure!(fields.contains_key("api_key"), "API Key를 입력하세요"),
         "kb" if input.sync_holdings || kb_account_changed => {
             let binding = store
                 .kb
@@ -283,55 +262,61 @@ pub async fn save_connection(store: &Store, provider: &str, input: ConnectionInp
             );
             fields.insert("_binding".into(), binding);
         }
-        "korsec" | "kiwoom" => {
-            ensure!(
-                has("app_key") && has("app_secret"),
-                "App Key와 App Secret을 입력하세요"
-            );
-            if provider == "korsec" && input.sync_holdings {
-                ensure!(
-                    fields
-                        .get("account_number")
-                        .is_some_and(|n| n.len() == 8 && n.bytes().all(|b| b.is_ascii_digit()))
-                        && fields
-                            .get("product_code")
-                            .is_some_and(|n| n.len() == 2 && n.bytes().all(|b| b.is_ascii_digit())),
-                    "한국투자증권 계좌번호 앞 8자리와 상품코드 2자리를 입력하세요"
-                );
-            }
-        }
-        "kb" => {}
-        "samsungpop" if has("user_id") && has("user_password") => ensure!(
-            has("account_password"),
-            "삼성증권 자동 로그인에 사용할 4자리 계좌 비밀번호를 입력하세요."
-        ),
-        _ => ensure!(
-            has("user_id") == has("user_password"),
-            "조회용 ID와 비밀번호를 함께 입력하세요"
-        ),
+        _ => {}
     }
     let changed = stored.is_none() || fields != previous;
     let sealed = match stored {
         Some(sealed) if !changed => sealed,
         _ => store.kb.pack(store.db.id, provider, &fields)?,
     };
-    let api_broker = matches!(provider, "korsec" | "kiwoom");
-    let verify_holdings = input.sync_holdings
-        || kb_account_changed
-        || (changed && !api_broker && provider != "kb" && BROKERS.contains(&provider));
-    let verified_quote = if verify_holdings {
-        brokers::verify_connection(store, provider, &fields, &sealed).await?;
-        None
-    } else if api_broker && changed {
-        if crate::envelope::enabled() {
-            worker::api(store.db.id, provider, &fields, "verify", Value::Null).await?;
-            None
-        } else {
-            Some(market::issue_quote_session(provider, &fields).await?)
+    if provider == "kb" && (input.sync_holdings || kb_account_changed) {
+        brokers::verify_connection(store, &fields).await?;
+    }
+    if provider == kis::PROVIDER {
+        ensure!(fields.contains_key("app_key") && fields.contains_key("app_secret"),
+            "한국투자증권 App Key와 App Secret을 등록하세요");
+        let account = (input.sync_holdings || fields.contains_key("account_number") || fields.contains_key("product_code"))
+            .then(|| kis::Account::from_fields(&fields)).transpose()?;
+        if changed || input.sync_holdings {
+            kis::query(store, &fields, kis::Inquiry::Verify { account }).await?;
         }
-    } else {
-        None
-    };
+    }
+    if provider == kiwoom::PROVIDER {
+        let account = fields
+            .get("account_number")
+            .map(|number| kiwoom::account_number(number))
+            .transpose()?;
+        ensure!(
+            !input.sync_holdings || account.is_some(),
+            "키움증권 계좌번호 10자리를 입력하세요"
+        );
+        if changed || input.sync_holdings {
+            kiwoom::query(store, &fields, kiwoom::Inquiry::Verify { account }).await?;
+        }
+    }
+    if provider == toss::PROVIDER {
+        let account = fields
+            .get("account_number")
+            .map(|number| toss::account_number(number))
+            .transpose()?;
+        ensure!(
+            !input.sync_holdings || account.is_some(),
+            "토스증권 계좌번호를 입력하세요"
+        );
+        if changed || input.sync_holdings {
+            toss::query(store, &fields, toss::Inquiry::Verify { account }).await?;
+        }
+    }
+    if provider == ls::PROVIDER {
+        let account = fields
+            .get("account_number")
+            .map(|number| ls::account_number(number))
+            .transpose()?;
+        ensure!(!input.sync_holdings || account.is_some(), "LS증권 계좌번호를 입력하세요");
+        if changed || input.sync_holdings {
+            ls::query(store, &fields, ls::Inquiry::Verify { account }).await?;
+        }
+    }
 
     let query = if store.db.conn.get_database_backend() == DbBackend::MySql {
         "INSERT INTO integration_connections (portfolio_id,provider,sealed,sync_holdings) VALUES (?,?,?,?)
@@ -369,18 +354,12 @@ pub async fn save_connection(store: &Store, provider: &str, input: ConnectionInp
             .await?;
     }
     txn.commit().await?;
-    if changed && api_broker {
-        *store.quote_session.lock().await = verified_quote;
-    }
     Ok(())
 }
 
 pub async fn remove_connection(store: &Store, provider: &str) -> Result<()> {
+    allowed_fields(provider).context("지원하지 않는 연동입니다")?;
     let _lock = store.sync.try_lock().context("동기화가 진행 중입니다")?;
-    delete_connection(store, provider).await
-}
-
-async fn delete_connection(store: &Store, provider: &str) -> Result<()> {
     store
         .db
         .conn
@@ -430,7 +409,7 @@ impl Report {
     }
 }
 
-async fn perform(store: &Store, schedule: Schedule, enabled: Vec<String>, report: &mut Report) {
+async fn perform(store: &Store, schedule: Schedule, brokers_enabled: Vec<String>, report: &mut Report) {
     if let Some(provider) = schedule.fx_provider {
         let result = match market::fetch_fx(store, &provider).await {
             Ok(rates) => market::save_fx(store, rates).await,
@@ -441,7 +420,7 @@ async fn perform(store: &Store, schedule: Schedule, enabled: Vec<String>, report
             Err(e) => report.errors.push(format!("환율 ({provider}) · {e}")),
         }
     }
-    for provider in enabled {
+    for provider in brokers_enabled {
         match brokers::sync(store, &provider, None, false).await {
             Ok(result) => record_holdings(report, &provider, result),
             Err(e) => report.errors.push(format!("보유종목 ({provider}) · {e}")),
@@ -473,9 +452,11 @@ fn record_holdings(report: &mut Report, provider: &str, result: brokers::SyncRes
 }
 
 async fn enabled_brokers(store: &Store) -> Result<Vec<String>> {
-    Ok(store.db.conn.query_all_raw(store.db.statement(
-        "SELECT provider FROM integration_connections WHERE portfolio_id=? AND sync_holdings=TRUE ORDER BY provider"
-    )).await?.into_iter().map(|row| row.try_get_by_index(0)).collect::<Result<Vec<_>, _>>()?)
+    let rows = store.db.conn.query_all_raw(store.db.statement(
+        "SELECT provider FROM integration_connections WHERE portfolio_id=? AND sync_holdings=TRUE
+         AND provider IN ('kb','kis','kiwoom_rest','toss','ls') ORDER BY provider"
+    )).await?;
+    Ok(rows.into_iter().map(|row| row.try_get_by_index(0)).collect::<Result<Vec<_>, _>>()?)
 }
 
 fn has_work(schedule: &Schedule, enabled: &[String]) -> bool {
@@ -537,6 +518,30 @@ pub async fn schedule_loop(stores: &Portfolios, mut shutdown: rocket::Shutdown) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn retired_providers_are_excluded_from_status_and_scheduling() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("portfolio.db");
+        let store = Store::new(crate::db::connect(&path).await?, &path);
+        let db = &store.db.conn;
+        db.execute_unprepared(
+            "INSERT INTO integration_schedule (portfolio_id, interval_hours, active_since, quote_provider)
+             VALUES (0, 24, 0, 'kiwoom');
+             INSERT INTO integration_connections (portfolio_id, provider, sealed, sync_holdings)
+             VALUES (0, 'samsungpop', X'01', TRUE);",
+        ).await?;
+
+        let status = status(&store).await?;
+        assert!(status["schedule"]["quote_provider"].is_null());
+        assert_eq!(status["connections"], json!({}));
+        let saved = load_schedule(&store).await?;
+        assert!(!has_work(&saved.schedule, &enabled_brokers(&store).await?));
+        assert!(db.query_one_raw(store.db.statement(
+            "SELECT 1 FROM integration_connections WHERE portfolio_id=? AND provider='samsungpop'",
+        )).await?.is_some());
+        Ok(())
+    }
 
     #[test]
     fn schedules_are_anchored_to_korean_midnight() {

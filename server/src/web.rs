@@ -420,11 +420,11 @@ fn origin_allowed(origin: &str, extra: &[String]) -> bool {
     matches!(host.as_str(), "localhost" | "127.0.0.1" | "[::1]")
 }
 
-fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+pub(crate) fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
-fn bearer<'r>(req: &'r Request<'_>) -> Option<&'r str> {
+pub(crate) fn bearer<'r>(req: &'r Request<'_>) -> Option<&'r str> {
     let (scheme, token) = req.headers().get_one("Authorization")?.split_once(' ')?;
     let token = token.trim_start_matches(' ');
     (scheme.eq_ignore_ascii_case("Bearer") && !token.is_empty()).then_some(token)
@@ -977,8 +977,32 @@ mod tests {
         assert_eq!(response.status(), Status::BadRequest);
         assert_eq!(
             response.into_string().await.unwrap(),
-            "삼성증권 자동 로그인에 사용할 4자리 계좌 비밀번호를 입력하세요."
+            "지원하지 않는 연동입니다"
         );
+        let response = post("connections/kis", json!({
+            "sync_holdings": true,
+            "fields":{"app_key":"fixture-key","app_secret":"fixture-secret","account_number":"123","product_code":"01"}
+        })).dispatch().await;
+        assert_eq!(response.status(), Status::BadRequest);
+        assert!(response.into_string().await.unwrap().contains("계좌번호 앞 8자리"));
+        let response = post("connections/kiwoom_rest", json!({
+            "sync_holdings": true,
+            "fields":{"app_key":"fixture-key","app_secret":"fixture-secret","account_number":"123"}
+        })).dispatch().await;
+        assert_eq!(response.status(), Status::BadRequest);
+        assert!(response.into_string().await.unwrap().contains("키움증권 계좌번호 10자리"));
+        let response = post("connections/toss", json!({
+            "sync_holdings": true,
+            "fields":{"client_id":"fixture-id","client_secret":"fixture-secret"}
+        })).dispatch().await;
+        assert_eq!(response.status(), Status::BadRequest);
+        assert_eq!(response.into_string().await.unwrap(), "토스증권 계좌번호를 입력하세요");
+        let response = post("connections/ls", json!({
+            "sync_holdings": true,
+            "fields":{"app_key":"fixture-key","app_secret":"fixture-secret"}
+        })).dispatch().await;
+        assert_eq!(response.status(), Status::BadRequest);
+        assert_eq!(response.into_string().await.unwrap(), "LS증권 계좌번호를 입력하세요");
 
         let response = post("connections/koreaexim", json!({"sync_holdings":false,"fields":{"api_key":"private-key-value"}}))
             .dispatch().await;
@@ -996,15 +1020,22 @@ mod tests {
             })
         );
         assert_eq!(post("sync", json!({})).dispatch().await.status(), Status::BadRequest);
-        for hours in [12, 24, 168, 13] {
-            let response = post("schedule", json!({"interval_hours":hours,"fx_provider":"koreaexim","quote_provider":"kb"}))
+        for (hours, fx_provider, provider) in [
+            (12, "koreaexim", "kiwoom_rest"),
+            (24, "koreaexim", "kis"),
+            (168, "toss", "toss"),
+            (24, "koreaexim", "ls"),
+            (13, "koreaexim", "kb"),
+        ] {
+            let response = post("schedule", json!({"interval_hours":hours,"fx_provider":fx_provider,"quote_provider":provider}))
                 .dispatch().await;
             if hours == 13 {
                 assert_eq!(response.status(), Status::BadRequest);
             } else {
                 let body = response.into_json::<Value>().await.unwrap();
                 assert_eq!(body["schedule"]["interval_hours"], hours);
-                assert_eq!(body["schedule"]["fx_provider"], "koreaexim");
+                assert_eq!(body["schedule"]["fx_provider"], fx_provider);
+                assert_eq!(body["schedule"]["quote_provider"], provider);
             }
         }
         let other = login(client, "integration-other", "integration-other@example.com").await;

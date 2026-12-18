@@ -68,8 +68,6 @@ spec:
     spec:
       automountServiceAccountToken: false
       enableServiceLinks: false
-      nodeSelector:
-        kubernetes.io/arch: amd64
       securityContext:
         runAsNonRoot: true
         runAsUser: 10001
@@ -81,27 +79,13 @@ spec:
       containers:
         - name: integration-api
           image: stock-server
+          imagePullPolicy: IfNotPresent
           args: ["integration-worker"]
-          resources:
-            requests:
-              cpu: 25m
-              memory: 32Mi
-            limits:
-              memory: 128Mi
-          securityContext:
-            allowPrivilegeEscalation: false
-            readOnlyRootFilesystem: true
-            capabilities:
-              drop: [ALL]
-        - name: broker-worker
           env:
             - name: WORKER_PRIVATE_KEY_FILE
               value: /run/stock-private/private.pem
             - name: STOCK_PUBLIC_KEY_FILE
               value: /run/stock-public/public.der
-          image: ghcr.io/rootnix/oh-my-stock-mcp@sha256:eb756a6f3e42691eaf2a06f1cddf684f84358876021ec4976f9da92117c04094
-          imagePullPolicy: IfNotPresent
-          command: ["node", "/runner/broker-worker.mjs"]
           ports:
             - name: https
               containerPort: 8443
@@ -117,10 +101,10 @@ spec:
               port: https
           resources:
             requests:
-              cpu: 100m
-              memory: 256Mi
+              cpu: 25m
+              memory: 32Mi
             limits:
-              memory: 512Mi
+              memory: 128Mi
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true
@@ -133,33 +117,19 @@ spec:
             - name: public-key
               mountPath: /run/stock-public
               readOnly: true
-            - name: runner
-              mountPath: /runner
-              readOnly: true
             - name: tls
               mountPath: /run/stock-tls
               readOnly: true
             - name: auth
               mountPath: /run/stock-auth
               readOnly: true
-            - name: sessions
-              mountPath: /data
-            - name: tmp
-              mountPath: /tmp
       volumes:
-        - name: runner
-          configMap:
-            name: stock-broker-runner
         - name: tls
           secret:
             secretName: stock-broker-worker-tls
         - name: auth
           secret:
             secretName: stock-broker-worker-auth
-        - name: sessions
-          emptyDir:
-            medium: Memory
-            sizeLimit: 128Mi
         - name: private-key
           secret:
             secretName: stock-integration-private
@@ -167,10 +137,7 @@ spec:
         - name: public-key
           configMap:
             name: stock-integration-public
-        - name: tmp
-          emptyDir:
-            medium: Memory
-            sizeLimit: 256Mi
+
 ---
 apiVersion: v1
 kind: Service
