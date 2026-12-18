@@ -968,6 +968,18 @@ mod tests {
 
         let post = |path: &str, body: Value| client.post(format!("{base}/{path}"))
             .cookie(session.clone()).header(ContentType::JSON).body(body.to_string());
+        let response = post(
+            "connections/samsungpop",
+            json!({"sync_holdings":false,"fields":{"user_id":"viewer","user_password":"fixture-password"}}),
+        )
+        .dispatch()
+        .await;
+        assert_eq!(response.status(), Status::BadRequest);
+        assert_eq!(
+            response.into_string().await.unwrap(),
+            "삼성증권 자동 로그인에 사용할 4자리 계좌 비밀번호를 입력하세요."
+        );
+
         let response = post("connections/koreaexim", json!({"sync_holdings":false,"fields":{"api_key":"private-key-value"}}))
             .dispatch().await;
         assert_eq!(response.status(), Status::Ok);

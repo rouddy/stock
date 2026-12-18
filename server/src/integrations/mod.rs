@@ -5,6 +5,7 @@ mod market;
 mod scheduled;
 pub(crate) mod worker;
 pub use gateway::serve;
+pub(crate) use gateway::{ApiErrorKind, ApiLookupResult};
 pub use market::Session as QuoteSession;
 
 use std::{collections::BTreeMap, sync::Arc, time::Duration};
@@ -300,6 +301,10 @@ pub async fn save_connection(store: &Store, provider: &str, input: ConnectionInp
             }
         }
         "kb" => {}
+        "samsungpop" if has("user_id") && has("user_password") => ensure!(
+            has("account_password"),
+            "삼성증권 자동 로그인에 사용할 4자리 계좌 비밀번호를 입력하세요."
+        ),
         _ => ensure!(
             has("user_id") == has("user_password"),
             "조회용 ID와 비밀번호를 함께 입력하세요"

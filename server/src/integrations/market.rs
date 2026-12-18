@@ -4,7 +4,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use chrono::Utc;
 use reqwest::{Method, RequestBuilder, Url};
 use sea_orm::{
@@ -14,7 +14,7 @@ use sea_orm::{
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use super::{Fields, credentials, kst, worker};
+use super::{ApiErrorKind, Fields, credentials, kst, worker};
 use crate::{
     entity::{holding, settings},
     family::Store,
@@ -37,12 +37,11 @@ pub(super) async fn response(request: RequestBuilder) -> Result<Value> {
     let res = request
         .send()
         .await
-        .map_err(|_| anyhow::anyhow!("외부 API에 연결할 수 없습니다"))?;
+        .context("외부 API에 연결할 수 없습니다")?;
     let body = limited_body(res, 4 * 1024 * 1024)
         .await
-        .map_err(|_| anyhow::anyhow!("외부 API 응답을 읽을 수 없습니다"))?;
-    serde_json::from_slice(&body)
-        .map_err(|_| anyhow::anyhow!("외부 API 응답 형식이 올바르지 않습니다"))
+        .context("외부 API 응답을 읽을 수 없습니다")?;
+    serde_json::from_slice(&body).context("외부 API 응답 형식이 올바르지 않습니다")
 }
 
 fn rate_pair(unit: &str, rate: f64) -> Result<Option<(String, f64)>> {
@@ -70,7 +69,7 @@ fn parse_exim(body: &Value) -> Result<BTreeMap<String, f64>> {
     for row in body.as_array().context("수출입은행 환율 목록이 없습니다")? {
         ensure!(
             number(&row["result"]) == Some(1.0),
-            "수출입은행 API Key와 호출 한도를 확인하세요"
+            anyhow!(ApiErrorKind::UpstreamRejected).context("수출입은행 API Key와 호출 한도를 확인하세요")
         );
         let unit = row["cur_unit"]
             .as_str()
@@ -137,7 +136,7 @@ fn parse_hana(spec: &HanaSpec, data: &Value) -> Result<BTreeMap<String, f64>> {
     if let Some(check) = &spec.success {
         ensure!(
             data.pointer(&check.pointer) == Some(&check.equals),
-            "하나은행 API가 요청을 거절했습니다"
+            anyhow!(ApiErrorKind::UpstreamRejected).context("하나은행 API가 요청을 거절했습니다")
         );
     }
     let rows = data
@@ -320,6 +319,7 @@ pub(super) async fn issue_quote_session(provider: &str, keys: &Fields) -> Result
     let token = data[field]
         .as_str()
         .filter(|s| !s.is_empty())
+        .ok_or(ApiErrorKind::MissingToken)
         .context("토큰 발급에 실패했습니다. API 키와 사용 권한을 확인하세요")?;
     let ttl = data["expires_in"].as_u64().unwrap_or(1800).clamp(60, 86400);
     Ok(Session {
@@ -401,6 +401,7 @@ impl QuoteTarget {
         keys: &Fields,
         session: Option<&Session>,
     ) -> Result<f64> {
+        let mut last_error = None;
         for &exchange in self.exchanges {
             let domestic = exchange == "KRX";
             let result = match provider {
@@ -458,12 +459,10 @@ impl QuoteTarget {
                             ("SYMB", self.symbol.as_str()),
                         ])
                     };
-                    response(req).await.map(|data| {
-                        (number(&data["rt_cd"]) == Some(0.0))
-                            .then(|| {
-                                number(&data["output"][if domestic { "stck_prpr" } else { "last" }])
-                            })
-                            .flatten()
+                    response(req).await.and_then(|data| {
+                        ensure!(number(&data["rt_cd"]) == Some(0.0), ApiErrorKind::UpstreamRejected);
+                        let field = if domestic { "stck_prpr" } else { "last" };
+                        Ok(number(&data["output"][field]))
                     })
                 }
                 "kiwoom" if domestic => response(
@@ -474,18 +473,20 @@ impl QuoteTarget {
                         .json(&json!({"stk_cd": self.symbol})),
                 )
                 .await
-                .map(|data| {
-                    (number(&data["return_code"]) == Some(0.0))
-                        .then(|| number(&data["cur_prc"]).map(f64::abs))
-                        .flatten()
+                .and_then(|data| {
+                    ensure!(number(&data["return_code"]) == Some(0.0), ApiErrorKind::UpstreamRejected);
+                    Ok(number(&data["cur_prc"]).map(f64::abs))
                 }),
                 _ => break,
             };
-            if let Ok(Some(price)) = result
-                && price > 0.0
-            {
-                return Ok(price);
+            match result {
+                Ok(Some(price)) if price > 0.0 => return Ok(price),
+                Err(error) => last_error = Some(error),
+                _ => {}
             }
+        }
+        if let Some(error) = last_error {
+            return Err(error.context("시세를 확인할 수 없습니다"));
         }
         bail!("시세를 확인할 수 없습니다")
     }

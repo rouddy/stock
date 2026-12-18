@@ -59,11 +59,16 @@ const loginFields: Field[] = [
 ]
 const accountPassword: Field = { id: 'account_password', label: '계좌 비밀번호 (선택)', secret: true }
 const accountNumber: Field = { id: 'account_number', label: '계좌번호', secret: true }
+const samsungAccountPasswordError = '삼성증권 자동 로그인에 사용할 4자리 계좌 비밀번호를 입력하세요.'
 const fields: Record<Provider, Field[]> = {
   koreaexim: [apiKey],
   hana: [apiKey],
   kb: [accountNumber],
-  samsungpop: [...loginFields, accountPassword, { ...accountNumber, label: '계좌번호 힌트 (선택)' }],
+  samsungpop: [
+    ...loginFields,
+    { ...accountPassword, label: '계좌 비밀번호 (자동 로그인 시 필수)' },
+    { ...accountNumber, label: '계좌번호 힌트 (선택)' },
+  ],
   shinhansec: [...loginFields, accountPassword],
   miraeasset: loginFields,
   nhsec: loginFields,
@@ -108,15 +113,24 @@ function ConnectionForm({ provider, connection, disabled, onStatus, onDirty }: {
   const dirty = holdings !== (connection?.sync_holdings ?? false) || changedFields.length > 0
   const canSave = dirty || (provider === 'kb' && holdings)
   const broker = brokerSources.includes(provider)
+  const savedSecrets = connection?.saved_secrets ?? []
+  const samsungAutoLogin = provider === 'samsungpop' &&
+    Boolean((entries.user_id ?? connection?.public_fields?.user_id)?.trim()) &&
+    (Boolean(entries.user_password?.trim()) || savedSecrets.includes('user_password'))
+  const samsungAccountPasswordRequired = samsungAutoLogin && !savedSecrets.includes('account_password')
 
   useEffect(() => {
     onDirty(provider, dirty)
   }, [provider, onDirty, dirty])
 
   async function submit(erase: boolean) {
-    setBusy(true)
     setError('')
     setSaved('')
+    if (!erase && samsungAccountPasswordRequired && !entries.account_password?.trim()) {
+      setError(samsungAccountPasswordError)
+      return
+    }
+    setBusy(true)
     try {
       const path = '/connections/' + provider
       const value = erase
@@ -141,14 +155,15 @@ function ConnectionForm({ provider, connection, disabled, onStatus, onDirty }: {
       {provider === 'kb' && <p className="muted">KB 잔고 응답에는 계좌번호가 없습니다. 보유종목을 반영하려면 키에 연결된 계좌를 원장에 등록하고 같은 계좌번호를 입력하세요. 키를 교체한 뒤에는 계좌번호를 다시 저장하세요.</p>}
       {(['samsungpop', 'shinhansec', 'miraeasset', 'nhsec'] as Provider[]).includes(provider) &&
         <p className="muted">조회용 ID와 비밀번호 또는 서버에 저장한 로그인 세션을 사용합니다.</p>}
-      {!!connection?.saved_secrets?.length && <p className="muted">가려진 값은 새 값을 입력하면 교체됩니다.</p>}
+      {savedSecrets.length > 0 && <p className="muted">가려진 값은 새 값을 입력하면 교체됩니다.</p>}
       <div className="integration-fields">
         {fields[provider].map(field => (
           <label key={field.id}>
             {field.label}
             <input type={field.secret ? 'password' : 'text'} maxLength={512} autoComplete={field.secret ? 'new-password' : 'off'}
               value={entries[field.id] ?? connection?.public_fields?.[field.id] ?? ''}
-              placeholder={connection?.saved_secrets?.includes(field.id) ? '***********' : undefined}
+              placeholder={savedSecrets.includes(field.id) ? '***********' : undefined}
+              aria-required={field.id === 'account_password' && samsungAccountPasswordRequired ? true : undefined}
               disabled={disabled || busy} spellCheck={false}
               onChange={e => { setSaved(''); setEntries(current => ({ ...current, [field.id]: e.target.value })) }} />
           </label>

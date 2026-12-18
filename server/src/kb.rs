@@ -7,7 +7,11 @@ use ring::{
 };
 use sea_orm::{ConnectionTrait, DbBackend, Statement};
 
-use crate::{portfolio_db::PortfolioDb, envelope, integrations::{Fields, worker}};
+use crate::{
+    envelope,
+    integrations::{ApiErrorKind, ApiLookupResult, Fields, worker},
+    portfolio_db::PortfolioDb,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
@@ -211,7 +215,8 @@ impl Kb {
         if let Some(code) = header.get("resultCode") {
             ensure!(
                 code == "200" || code.as_u64() == Some(200),
-                "KB 요청이 거절되었습니다. 키·서비스 권한을 확인하세요"
+                anyhow!(ApiErrorKind::UpstreamRejected)
+                    .context("KB 요청이 거절되었습니다. 키·서비스 권한을 확인하세요")
             );
         }
         // 조회 완료 응답은 processFlag가 A여도 업무 메시지 코드(예: 0024)를 포함한다.
@@ -221,10 +226,15 @@ impl Kb {
                 .as_str()
                 .is_none_or(|code| code.chars().all(|c| c == '0')),
         };
-        ensure!(processed, "KB 업무 처리 실패. 권한과 조회 조건을 확인하세요");
+        ensure!(
+            processed,
+            anyhow!(ApiErrorKind::UpstreamRejected)
+                .context("KB 업무 처리 실패. 권한과 조회 조건을 확인하세요")
+        );
         data.get("dataBody")
             .filter(|v| !v.is_null())
             .cloned()
+            .ok_or(ApiErrorKind::MissingResponseBody)
             .context("KB 응답에 dataBody가 없습니다")
     }
 
@@ -245,6 +255,7 @@ impl Kb {
         let token = body["access_token"]
             .as_str()
             .filter(|s| !s.is_empty())
+            .ok_or(ApiErrorKind::MissingToken)
             .context("KB 토큰 발급 실패")?;
         let ttl = body["expires_in"]
             .as_u64()
@@ -314,17 +325,22 @@ impl Kb {
         if envelope::enabled() {
             return worker::api(db.id,"",&fields,"kb",json!(query)).await;
         }
-        self.lookup(&fields, &sealed, Some(query)).await
+        self.lookup(&fields, &sealed, Some(query))
+            .await
+            .map_err(|(_, error)| error)
     }
 
-    pub async fn lookup(&self, fields:&Fields, sealed: &[u8], query:Option<Inquiry>) -> Result<Value> {
-        let keys:Credentials=serde_json::from_value(json!(fields))?;
-        let Some(query)=query else {
-            *self.session.lock().await=Some(self.issue(&keys,sealed.to_vec()).await?);
+    pub(crate) async fn lookup(&self, fields: &Fields, sealed: &[u8], query: Option<Inquiry>) -> ApiLookupResult {
+        let keys: Credentials = serde_json::from_value(json!(fields))
+            .map_err(|e| ("credential_validation", e.into()))?;
+        let Some(query) = query else {
+            *self.session.lock().await = Some(
+                self.issue(&keys, sealed.to_vec()).await.map_err(|e| ("token_issue", e))?,
+            );
             return Ok(Value::Null);
         };
-        let (tr, body) = query.request()?;
-        let (mut key, mut token) = self.auth(&keys, sealed, None).await?;
+        let (tr, body) = query.request().map_err(|e| ("request_validation", e))?;
+        let (mut key, mut token) = self.auth(&keys, sealed, None).await.map_err(|e| ("token_issue", e))?;
         let request = |key: &str, token: &str| {
             self.post(&format!("/api/v1/{tr}"), body.clone())
                 .header("appKey", key)
@@ -338,10 +354,11 @@ impl Kb {
             .and_then(|e| e.status())
             == Some(StatusCode::UNAUTHORIZED)
         {
-            (key, token) = self.auth(&keys, sealed, Some(&token)).await?;
+            (key, token) = self.auth(&keys, sealed, Some(&token)).await.map_err(|e| ("token_issue", e))?;
             result = Self::response(request(&key, &token)).await;
         }
-        Ok(json!({"source":"KB증권","tr":tr,"retrieved_at":chrono::Utc::now().to_rfc3339(),"data":result?}))
+        let data = result.map_err(|e| ("kb_lookup", e))?;
+        Ok(json!({"source":"KB증권","tr":tr,"retrieved_at":chrono::Utc::now().to_rfc3339(),"data":data}))
     }
 }
 
@@ -508,6 +525,7 @@ mod tests {
         let overseas = serde_json::from_value(json!({"kind":"quote","symbol":"AAPL","exchange":"NAS"})).unwrap();
         let error = stdio.query(&db, overseas).await.unwrap_err();
         assert!(error.to_string().contains("KB 업무 처리 실패"));
+        assert!(matches!(error.downcast_ref(), Some(ApiErrorKind::UpstreamRejected)));
         assert_eq!(kb.connect(&db, secret_only("fixture-secreT")).await.unwrap()["configured"], true);
         kb.disconnect(&db).await.unwrap();
         assert!(stdio.query(&db, quote()).await.is_err());
