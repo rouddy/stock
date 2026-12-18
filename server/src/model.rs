@@ -199,7 +199,7 @@ pub struct Account {
     /// 계좌 종류 표시 이름 (종합, ISA, 연금저축, CMA, 금거래)
     pub account_type_name: String,
     pub updated_at: String,
-    /// 보유종목 조회 또는 엑셀 가져오기가 마지막으로 반영된 시각 (UTC)
+    /// 마지막 보유종목 반영 시각 또는 웹에서 가져온 엑셀의 기준 시각 (UTC)
     pub last_synced_at: Option<String>,
 }
 

@@ -138,6 +138,7 @@ async fn import_xlsx_upload(
     db: Editable<'_>,
     form: Form<ImportUpload<'_>>,
 ) -> Result<(Status, (ContentType, String)), (Status, String)> {
+    let uploaded_at = chrono::Utc::now();
     let mut bytes = Vec::new();
     let mut file = form
         .file
@@ -162,7 +163,9 @@ async fn import_xlsx_upload(
         valuation_date: form.valuation_date.as_deref(),
         fx_rates: fx_rates.as_ref(),
     };
-    match crate::xlsx_import::import_bytes(db.inner(), bytes, &opts).await {
+    // Rocket의 간소화된 이름은 첫 점 앞까지만 남긴다. 원래 이름에서 날짜만 추출한다.
+    let file_name = form.file.raw_name().map(|name| name.dangerous_unsafe_unsanitized_raw().as_str());
+    match crate::xlsx_import::import_bytes(db.inner(), bytes, file_name, uploaded_at, &opts).await {
         Ok(result) => Ok((Status::Ok, to_json_response(&result)?)),
         Err(err) => {
             if let Some(missing) = err.downcast_ref::<crate::xlsx_import::MissingFxRates>() {
@@ -799,19 +802,20 @@ mod tests {
 
     #[tokio::test]
     async fn xlsx_upload_registers_missing_fx_rates_with_holdings() {
+        use crate::entity::holding;
+        use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, QueryOrder};
+
         let (client, dir, session) = test_client(false).await;
         let db = crate::db::connect(&dir.path().join("portfolio.db")).await.unwrap();
-        let upload = |fields: &[(&str, &str)]| {
+        let upload = |file_name: &str, fields: &[(&str, &str)]| {
             let mut body = Vec::new();
             for (name, value) in fields {
                 body.extend_from_slice(
                     format!("--test-boundary\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n{value}\r\n").as_bytes(),
                 );
             }
-            body.extend_from_slice(concat!(
-                "--test-boundary\r\n",
-                "Content-Disposition: form-data; name=\"file\"; filename=\"holdings.xlsx\"\r\n",
-                "Content-Type: application/vnd.openxmlformats-officedocument.spreadsheetml.sheet\r\n\r\n",
+            body.extend_from_slice(format!(
+                "--test-boundary\r\nContent-Disposition: form-data; name=\"file\"; filename=\"{file_name}\"\r\nContent-Type: application/vnd.openxmlformats-officedocument.spreadsheetml.sheet\r\n\r\n",
             ).as_bytes());
             body.extend_from_slice(include_bytes!("../tests/fixtures/multi_currency_holdings.xlsx"));
             body.extend_from_slice(b"\r\n--test-boundary--\r\n");
@@ -822,21 +826,22 @@ mod tests {
                 .body(body)
         };
 
-        let res = upload(&[]).dispatch().await;
+        let file = "holdings.report-2025-12-18.xlsx";
+        let res = upload(file, &[]).dispatch().await;
         assert_eq!(res.status(), Status::UnprocessableEntity);
         assert_eq!(res.into_json::<Value>().await.unwrap()["missing_fx_rates"], json!(["JPY", "USD"]));
 
-        let res = upload(&[("fx_rates", r#"{"USD":1400,"JPY":0}"#)]).dispatch().await;
+        let res = upload(file, &[("fx_rates", r#"{"USD":1400,"JPY":0}"#)]).dispatch().await;
         assert_eq!(res.status(), Status::BadRequest);
         assert!(res.into_string().await.unwrap().contains("JPY 환율"));
 
         let rates = ("fx_rates", r#"{"USD":1400,"JPY":9}"#);
-        let res = upload(&[rates, ("allow_new_account", "false")]).dispatch().await;
+        let res = upload(file, &[rates, ("allow_new_account", "false")]).dispatch().await;
         assert_eq!(res.status(), Status::BadRequest);
         assert!(res.into_string().await.unwrap().contains("등록되지 않은 계좌"));
         assert_eq!(crate::model::load_fx_rates(&db).await.unwrap().len(), 1);
 
-        let res = upload(&[rates, ("dry_run", "true")]).dispatch().await;
+        let res = upload(file, &[rates, ("dry_run", "true")]).dispatch().await;
         assert_eq!(res.status(), Status::Ok);
         assert_eq!(res.into_json::<Value>().await.unwrap()["accounts"][0]["inserted"], 2);
         assert_eq!(crate::model::load_fx_rates(&db).await.unwrap().len(), 1);
@@ -844,11 +849,11 @@ mod tests {
         assert!(crate::model::load_stocks(&db).await.unwrap().is_empty());
         assert!(crate::model::load_holdings(&db).await.unwrap().is_empty());
 
-        let res = upload(&[rates]).dispatch().await;
+        let res = upload(file, &[rates]).dispatch().await;
         assert_eq!(res.status(), Status::Ok);
         assert_eq!(res.into_json::<Value>().await.unwrap()["accounts"][0]["inserted"], 2);
 
-        let res = upload(&[("fx_rates", r#"{"USD":1500}"#)]).dispatch().await;
+        let res = upload("holdings-2025-12-19.xlsx", &[("fx_rates", r#"{"USD":1500}"#)]).dispatch().await;
         assert_eq!(res.status(), Status::Ok);
         assert_eq!(res.into_json::<Value>().await.unwrap()["accounts"][0]["updated"], 2);
         let rates: BTreeMap<_, _> = crate::model::load_fx_rates(&db).await.unwrap()
@@ -859,7 +864,7 @@ mod tests {
 
         let response = client
             .post("/api/graphql")
-            .cookie(session)
+            .cookie(session.clone())
             .header(ContentType::JSON)
             .body(r#"{"query":"{ summary { accounts { lastSyncedAt } } }"}"#)
             .dispatch()
@@ -869,8 +874,30 @@ mod tests {
             .unwrap();
         let accounts = response["data"]["summary"]["accounts"].as_array().unwrap();
         assert_eq!(accounts.len(), 1);
-        let synced_at = accounts[0]["lastSyncedAt"].as_str().unwrap();
-        assert!(chrono::DateTime::parse_from_rfc3339(synced_at).is_ok());
+        assert_eq!(accounts[0]["lastSyncedAt"], "2025-12-18T15:00:00.000Z");
+
+        let holdings = || holding::Entity::find()
+            .filter(holding::Column::PortfolioId.eq(db.id))
+            .order_by_asc(holding::Column::Id);
+        let before = holdings().all(&db.conn).await.unwrap();
+        let valuation_date = crate::model::load_settings(&db).await.unwrap().valuation_date;
+        let res = upload("holdings-2025-12-17.xlsx", &[("valuation_date", "2025-12-17")]).dispatch().await;
+        assert_eq!(res.status(), Status::BadRequest);
+        assert!(res.into_string().await.unwrap().contains("마지막 동기화 시각(2025-12-19 00:00:00)보다 오래되었습니다"));
+        assert_eq!(crate::model::load_settings(&db).await.unwrap().valuation_date, valuation_date);
+        assert_eq!(crate::model::load_accounts(&db).await.unwrap()[0].last_synced_at.as_deref(), Some("2025-12-18T15:00:00.000Z"));
+        assert_eq!(holdings().all(&db.conn).await.unwrap(), before);
+
+        let before_upload = chrono::Utc::now().timestamp_millis();
+        let res = upload("holdings.xlsx", &[]).dispatch().await;
+        let after_upload = chrono::Utc::now().timestamp_millis();
+        assert_eq!(res.status(), Status::Ok);
+        assert_eq!(res.into_json::<Value>().await.unwrap()["accounts"][0]["updated"], 2);
+        let accounts = crate::model::load_accounts(&db).await.unwrap();
+        let synced_at = chrono::DateTime::parse_from_rfc3339(accounts[0].last_synced_at.as_deref().unwrap())
+            .unwrap()
+            .timestamp_millis();
+        assert!((before_upload..=after_upload).contains(&synced_at));
     }
 
     #[tokio::test]

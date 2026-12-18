@@ -276,6 +276,8 @@ flowchart LR
 
 정적 파일 서버는 rank 10이라 `/api/*`, `/mcp` 라우트가 먼저 매칭됩니다.
 
+`POST /api/import-xlsx`의 계좌 동기화 시각은 파일명에 있는 `YYYY-MM-DD` 날짜의 한국 시간 자정과 엑셀 문서의 생성 시각 순으로 확인합니다. 둘 다 확인할 수 없으면 서버가 업로드를 받은 시각을 사용합니다. 파일에 포함된 계좌 중 하나라도 마지막 동기화 시각이 업로드 기준 시각보다 최신이면 파일 전체를 거절합니다. `POST /api/import-xlsx-path`와 CLI의 `import` 명령은 서버가 잔고를 반영한 시각을 기록합니다.
+
 `POST /api/allocation/stocks`는 `stocks[]`의 각 항목에 `id`와 `asset_class`를 받습니다. `sector_allocations`를 보내면 해당 종목의 섹터 비중 전체를 교체합니다. 빈 배열이나 `null`은 모두 비우며, 생략하면 기존 배정을 유지합니다. 기존 배정이 바뀔 때는 `sector_change_reason`이 필요합니다. `POST /api/stocks`는 같은 비중 필드로 신규 종목도 등록할 수 있습니다. 두 경로의 `sector` 호환 입력은 단일 섹터를 100%로 배정합니다. 예시는 [MCP 종목 저장 명세](../docs/mcp.md#upsert_stocks)를 참고하세요.
 
 ### 5.3 요청 처리 흐름
@@ -506,7 +508,7 @@ erDiagram
 | `account_number` | TEXT | | — | 계좌번호. 입력한 형식 그대로 저장 |
 | `account_type` | TEXT | | — | 계좌 종류. `CHECK`로 아래 5개만 허용 |
 | `created_at`, `updated_at` | TEXT | | `datetime('now')` | 앱이 쓰기마다 `updated_at`을 갱신 |
-| `last_synced_at` | TEXT | ✓ | `NULL` | 보유종목 조회 또는 엑셀 가져오기가 마지막으로 반영된 시각 (RFC 3339, UTC) |
+| `last_synced_at` | TEXT | ✓ | `NULL` | 마지막 보유종목 반영 시각 또는 웹에서 가져온 엑셀의 기준 시각 (RFC 3339, UTC) |
 
 제약: `UNIQUE (portfolio_id, company, account_number)`.
 

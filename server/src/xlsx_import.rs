@@ -14,8 +14,8 @@ use std::io::{Cursor, Read, Seek};
 use std::path::Path;
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
-use calamine::{Data, Reader, Xlsx, open_workbook_auto};
-use chrono::{SecondsFormat, Utc};
+use calamine::{Data, Reader, WorkbookProperties, Xlsx, open_workbook_auto};
+use chrono::{DateTime, FixedOffset, NaiveDate, SecondsFormat, Utc};
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, ConnectionTrait, DatabaseTransaction, EntityTrait,
     QueryFilter, Set,
@@ -24,7 +24,7 @@ use serde::Serialize;
 
 use crate::portfolio_db::{LocalId, PortfolioDb};
 use crate::entity::{account, fx_rate, holding, settings, stock};
-use crate::model::{self, AccountType, EQUITY, Sector, Stock};
+use crate::model::{self, Account, AccountType, EQUITY, Sector, Stock};
 use crate::ops::{check_date, normalize_currency, now, replace_stock_sectors};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -1313,13 +1313,61 @@ async fn register_missing_fx_rates<C: ConnectionTrait>(
 
 /// 파싱된 계좌/종목 데이터를 DB에 반영한다.
 /// 같은 계좌번호의 기존 보유 잔고는 덮어쓰고, xlsx에 없는 보유 행은 삭제한다(stocks 마스터 행은 유지).
-pub async fn apply_import(
+async fn apply_import(
     db: &PortfolioDb<DatabaseTransaction>,
     format: BrokerFormat,
     accounts_data: Vec<ParsedAccountData>,
     opts: &ImportOptions<'_>,
+    snapshot_time: SnapshotTime,
 ) -> Result<ImportResult> {
-    apply_snapshot(db, format, accounts_data, opts, |_, _| true).await
+    apply_snapshot(db, format, accounts_data, opts, snapshot_time, |_, _| true).await
+}
+
+pub enum SnapshotTime {
+    AtApply,
+    Upload(DateTime<Utc>),
+}
+
+fn find_import_account<'a>(accounts: &'a [Account], data: &ParsedAccountData) -> Option<&'a Account> {
+    let acc_key = data.account_number
+        .chars()
+        .filter(char::is_ascii_alphanumeric)
+        .collect::<String>()
+        .to_ascii_uppercase();
+    accounts.iter().find(|account| {
+        account.company.eq_ignore_ascii_case(&data.company)
+            && account.account_number
+                .chars()
+                .filter(char::is_ascii_alphanumeric)
+                .collect::<String>()
+                .to_ascii_uppercase()
+                == acc_key
+    })
+}
+
+fn check_upload_time(
+    accounts: &[Account],
+    accounts_data: &[ParsedAccountData],
+    file_time: DateTime<Utc>,
+) -> Result<()> {
+    for data in accounts_data {
+        let Some(last_sync) = find_import_account(accounts, data)
+            .and_then(|account| account.last_synced_at.as_deref())
+        else {
+            continue;
+        };
+        let last_sync = DateTime::parse_from_rfc3339(last_sync)
+            .context("계좌의 마지막 동기화 시각을 읽을 수 없습니다")?;
+        ensure!(
+            file_time.timestamp_millis() >= last_sync.timestamp_millis(),
+            "엑셀 기준 시각({})이 {} {} 계좌의 마지막 동기화 시각({})보다 오래되었습니다 (한국 시간).",
+            crate::integrations::kst(file_time).format("%Y-%m-%d %H:%M:%S"),
+            data.company,
+            data.account_number,
+            crate::integrations::kst(last_sync.to_utc()).format("%Y-%m-%d %H:%M:%S"),
+        );
+    }
+    Ok(())
 }
 
 pub async fn apply_snapshot(
@@ -1327,15 +1375,24 @@ pub async fn apply_snapshot(
     format: BrokerFormat,
     mut accounts_data: Vec<ParsedAccountData>,
     opts: &ImportOptions<'_>,
+    snapshot_time: SnapshotTime,
     replace: impl Fn(&holding::Model, Option<&Stock>) -> bool,
 ) -> Result<ImportResult> {
     let mut warnings = Vec::new();
     let mut summaries = Vec::new();
     let mut priced_holding_ids = Vec::new();
 
+    let mut known_accounts = crate::model::load_accounts(db).await?;
+    let file_time = match snapshot_time {
+        SnapshotTime::AtApply => None,
+        SnapshotTime::Upload(file_time) => {
+            check_upload_time(&known_accounts, &accounts_data, file_time)?;
+            Some(file_time)
+        }
+    };
+
     let mut known_stocks = crate::model::load_stocks(db).await?;
     let db_sectors = crate::model::load_sectors(db).await?;
-    let mut known_accounts = crate::model::load_accounts(db).await?;
     let mut asset_classes: HashSet<_> = crate::model::load_asset_classes(db)
         .await?
         .into_iter()
@@ -1351,25 +1408,8 @@ pub async fn apply_snapshot(
 
     for account_data in &mut accounts_data {
         // 1. 계좌 찾기 또는 생성
-        let acc_key = account_data
-            .account_number
-            .chars()
-            .filter(char::is_ascii_alphanumeric)
-            .collect::<String>()
-            .to_ascii_uppercase();
-
-        let target_account = known_accounts.iter().find(|a| {
-            a.company.eq_ignore_ascii_case(&account_data.company)
-                && a.account_number
-                    .chars()
-                    .filter(char::is_ascii_alphanumeric)
-                    .collect::<String>()
-                    .to_ascii_uppercase()
-                    == acc_key
-        });
-
         let ts = now();
-        let account_id = match target_account {
+        let account_id = match find_import_account(&known_accounts, account_data) {
             Some(a) => a.id,
             None => {
                 if !opts.allow_new_account {
@@ -1557,7 +1597,9 @@ pub async fn apply_snapshot(
         account::ActiveModel {
             portfolio_id: Set(db.id),
             id: Set(account_id),
-            last_synced_at: Set(Some(Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true))),
+            last_synced_at: Set(Some(
+                file_time.unwrap_or_else(Utc::now).to_rfc3339_opts(SecondsFormat::Millis, true),
+            )),
             ..Default::default()
         }
         .update(&db.conn)
@@ -1596,6 +1638,33 @@ pub async fn apply_snapshot(
     })
 }
 
+fn file_name_sync_time(file_name: Option<&str>) -> Option<DateTime<Utc>> {
+    let name = file_name?.rsplit(['/', '\\']).next()?;
+    let bytes = name.as_bytes();
+    let date = bytes.windows(10).enumerate().find_map(|(start, candidate)| {
+        let end = start + candidate.len();
+        if !candidate[..4].iter().all(u8::is_ascii_digit)
+            || candidate[4] != b'-'
+            || !candidate[5..7].iter().all(u8::is_ascii_digit)
+            || candidate[7] != b'-'
+            || !candidate[8..].iter().all(u8::is_ascii_digit)
+            || start.checked_sub(1).is_some_and(|i| bytes[i].is_ascii_digit())
+            || bytes.get(end).is_some_and(u8::is_ascii_digit)
+        {
+            return None;
+        }
+        NaiveDate::parse_from_str(name.get(start..end)?, "%Y-%m-%d").ok()
+    })?;
+    let korea = FixedOffset::east_opt(9 * 3600)?;
+    Some(date.and_hms_opt(0, 0, 0)?.and_local_timezone(korea).single()?.to_utc())
+}
+
+fn workbook_sync_time(properties: WorkbookProperties) -> Option<DateTime<Utc>> {
+    DateTime::parse_from_rfc3339(properties.created.as_deref()?.trim())
+        .ok()
+        .map(|created| created.to_utc())
+}
+
 /// 파일 경로에서 임포트 실행
 pub async fn import_file(
     db: &PortfolioDb,
@@ -1608,23 +1677,29 @@ pub async fn import_file(
 
     let reader =
         open_workbook_auto(path).with_context(|| format!("엑셀 파일 열기 실패: {}", path.display()))?;
-    import_workbook(db, reader, opts).await
+    import_workbook(db, reader, opts, SnapshotTime::AtApply).await
 }
 
 /// 메모리 바이트 버퍼에서 임포트 실행 (웹 업로드용)
 pub async fn import_bytes(
     db: &PortfolioDb,
     bytes: Vec<u8>,
+    file_name: Option<&str>,
+    uploaded_at: DateTime<Utc>,
     opts: &ImportOptions<'_>,
 ) -> Result<ImportResult> {
-    let reader = Xlsx::new(Cursor::new(bytes)).context("엑셀 파일 파싱 실패")?;
-    import_workbook(db, reader, opts).await
+    let mut reader = Xlsx::new(Cursor::new(bytes)).context("엑셀 파일 파싱 실패")?;
+    let file_time = file_name_sync_time(file_name)
+        .or_else(|| reader.workbook_properties().ok().and_then(workbook_sync_time))
+        .unwrap_or(uploaded_at);
+    import_workbook(db, reader, opts, SnapshotTime::Upload(file_time)).await
 }
 
 async fn import_workbook<R: Reader<RS>, RS: Read + Seek>(
     db: &PortfolioDb,
     reader: R,
     opts: &ImportOptions<'_>,
+    snapshot_time: SnapshotTime,
 ) -> Result<ImportResult> {
     let txn = db.begin_write().await?;
     let usd_fx = fx_rate::Entity::find_by_id((txn.id, "USD".to_string()))
@@ -1637,7 +1712,7 @@ async fn import_workbook<R: Reader<RS>, RS: Read + Seek>(
 
     let (format, accounts_data) = parse_xlsx_reader(reader, opts.account_number, opts.company, usd_fx)?;
 
-    let result = apply_import(&txn, format, accounts_data, opts).await?;
+    let result = apply_import(&txn, format, accounts_data, opts, snapshot_time).await?;
     if opts.dry_run {
         txn.rollback().await?;
     } else {
@@ -1681,6 +1756,33 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn path_import_uses_apply_time_for_an_older_file_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = crate::db::connect(&dir.path().join("portfolio.db")).await.unwrap();
+        let workbook = include_bytes!("../tests/fixtures/multi_currency_holdings.xlsx");
+        let rates = BTreeMap::from([("USD".to_owned(), 1400.0), ("JPY".to_owned(), 9.0)]);
+        let opts = ImportOptions {
+            fx_rates: Some(&rates),
+            ..Default::default()
+        };
+        import_bytes(&db, workbook.to_vec(), Some("holdings-2025-12-18.xlsx"), Utc::now(), &opts)
+            .await.unwrap();
+
+        let path = dir.path().join("holdings-2025-12-17.xlsx");
+        std::fs::write(&path, workbook).unwrap();
+        let before_import = Utc::now().timestamp_millis();
+        let result = import_file(&db, &path, &opts).await.unwrap();
+        let after_import = Utc::now().timestamp_millis();
+        assert_eq!(result.accounts[0].updated, 2);
+
+        let accounts = crate::model::load_accounts(&db).await.unwrap();
+        let synced_at = DateTime::parse_from_rfc3339(accounts[0].last_synced_at.as_deref().unwrap())
+            .unwrap()
+            .timestamp_millis();
+        assert!((before_import..=after_import).contains(&synced_at));
+    }
+
+    #[tokio::test]
     async fn apply_import_enforces_account_guard_dry_run_and_preserves_stocks() {
         static CTR: AtomicUsize = AtomicUsize::new(0);
         let n = CTR.fetch_add(1, Ordering::Relaxed);
@@ -1713,7 +1815,7 @@ mod tests {
                 valuation_date: Some("2026-12-01"),
                 ..Default::default()
             };
-            apply_import(&txn, BrokerFormat::Kb, sample_parsed("111-222", vec![sample_nvda_holding(1_000_000.0)]), &opts).await
+            apply_import(&txn, BrokerFormat::Kb, sample_parsed("111-222", vec![sample_nvda_holding(1_000_000.0)]), &opts, SnapshotTime::AtApply).await
         }
         .unwrap_err();
         assert!(err.to_string().contains("등록되지 않은 계좌"));
@@ -1740,7 +1842,7 @@ mod tests {
                 valuation_date: Some("2026-12-01"),
                 ..Default::default()
             };
-            let res = apply_import(&txn, BrokerFormat::Kb, sample_parsed("111-222", vec![sample_nvda_holding(1_000_000.0)]), &opts)
+            let res = apply_import(&txn, BrokerFormat::Kb, sample_parsed("111-222", vec![sample_nvda_holding(1_000_000.0)]), &opts, SnapshotTime::AtApply)
                 .await
                 .unwrap();
             txn.rollback().await.unwrap();
@@ -1761,7 +1863,7 @@ mod tests {
                 valuation_date: Some("2026-12-01"),
                 ..Default::default()
             };
-            let res = apply_import(&txn, BrokerFormat::Kb, sample_parsed("111-222", vec![sample_nvda_holding(1_000_000.0)]), &opts)
+            let res = apply_import(&txn, BrokerFormat::Kb, sample_parsed("111-222", vec![sample_nvda_holding(1_000_000.0)]), &opts, SnapshotTime::AtApply)
                 .await
                 .unwrap();
             txn.commit().await.unwrap();
@@ -1782,7 +1884,7 @@ mod tests {
                 valuation_date: Some("2026-12-02"),
                 ..Default::default()
             };
-            let res = apply_import(&txn, BrokerFormat::Kb, sample_parsed("111-222", vec![]), &opts)
+            let res = apply_import(&txn, BrokerFormat::Kb, sample_parsed("111-222", vec![]), &opts, SnapshotTime::AtApply)
                 .await
                 .unwrap();
             txn.commit().await.unwrap();

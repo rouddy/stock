@@ -25,7 +25,7 @@ use crate::{
     kb::Inquiry,
     model::{self, AccountType},
     ops,
-    xlsx_import::{self, BrokerFormat, ImportOptions, ParsedAccountData, ParsedHolding},
+    xlsx_import::{self, BrokerFormat, ImportOptions, ParsedAccountData, ParsedHolding, SnapshotTime},
 };
 
 pub(super) fn account_key(value: &str) -> Option<String> {
@@ -255,6 +255,7 @@ async fn apply_account(
             valuation_date: Some(&date),
             ..Default::default()
         },
+        SnapshotTime::AtApply,
         |old, stock| match provider {
             // 이 API들은 예수금·별도 금융상품까지 포함하는 계좌 전체 스냅샷을 반환하지 않는다.
             "kb" | "korsec" | "kiwoom" => stock.is_some_and(|s| {

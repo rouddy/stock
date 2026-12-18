@@ -222,7 +222,7 @@ curl -s -G http://127.0.0.1:8000/api/graphql \
 | `accountNumber` | 계좌번호 (입력한 형식 그대로) |
 | `accountType`, `accountTypeName` | `AccountType` enum과 표시 이름 (아래 [값 규칙](#5-값-규칙)) |
 | `updatedAt` | 마지막 수정 시각 (UTC) |
-| `lastSyncedAt` | 보유종목 조회 또는 엑셀 가져오기가 마지막으로 반영된 시각 (RFC 3339, UTC). 기록이 없으면 `null` |
+| `lastSyncedAt` | 마지막 보유종목 반영 시각 또는 웹에서 가져온 엑셀의 기준 시각 (RFC 3339, UTC). 기록이 없으면 `null` |
 | `holdingCount` | 이 계좌의 종목 행 수 |
 | `value`, `weight` | 원화 평가액, 가족 전체 대비 비중 |
 
@@ -459,7 +459,7 @@ type AccountView {
   accountTypeName: String!
   updatedAt: String!
   """
-  보유종목 조회 또는 엑셀 가져오기가 마지막으로 반영된 시각 (UTC)
+  마지막 보유종목 반영 시각 또는 웹에서 가져온 엑셀의 기준 시각 (UTC)
   """
   lastSyncedAt: String
   holdingCount: Int!
