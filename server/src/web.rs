@@ -985,6 +985,12 @@ mod tests {
         })).dispatch().await;
         assert_eq!(response.status(), Status::BadRequest);
         assert!(response.into_string().await.unwrap().contains("계좌번호 앞 8자리"));
+        let response = post("connections/kiwoom_rest", json!({
+            "sync_holdings": true,
+            "fields":{"app_key":"fixture-key","app_secret":"fixture-secret","account_number":"123"}
+        })).dispatch().await;
+        assert_eq!(response.status(), Status::BadRequest);
+        assert!(response.into_string().await.unwrap().contains("키움증권 계좌번호 10자리"));
 
         let response = post("connections/koreaexim", json!({"sync_holdings":false,"fields":{"api_key":"private-key-value"}}))
             .dispatch().await;
@@ -1003,7 +1009,11 @@ mod tests {
         );
         assert_eq!(post("sync", json!({})).dispatch().await.status(), Status::BadRequest);
         for hours in [12, 24, 168, 13] {
-            let provider = if hours == 24 { "kis" } else { "kb" };
+            let provider = match hours {
+                12 => "kiwoom_rest",
+                24 => "kis",
+                _ => "kb",
+            };
             let response = post("schedule", json!({"interval_hours":hours,"fx_provider":"koreaexim","quote_provider":provider}))
                 .dispatch().await;
             if hours == 13 {

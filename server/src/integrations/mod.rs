@@ -2,11 +2,14 @@
 mod brokers;
 mod gateway;
 mod kis;
+mod kiwoom;
 mod market;
 mod scheduled;
+mod tokens;
 pub(crate) mod worker;
 pub use gateway::serve;
 pub(crate) use kis::Api as KisApi;
+pub(crate) use kiwoom::Api as KiwoomApi;
 pub(crate) use gateway::{ApiErrorKind, ApiLookupResult};
 
 use std::{collections::BTreeMap, sync::Arc, time::Duration};
@@ -24,7 +27,7 @@ use crate::{
 };
 
 const FX_SOURCES: &[&str] = &["koreaexim", "hana", "kb"];
-const QUOTE_SOURCES: &[&str] = &["kb", kis::PROVIDER];
+const QUOTE_SOURCES: &[&str] = &["kb", kis::PROVIDER, kiwoom::PROVIDER];
 #[derive(Clone, Deserialize, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Schedule {
@@ -65,6 +68,7 @@ fn allowed_fields(provider: &str) -> Option<&'static [&'static str]> {
         "koreaexim" | "hana" => &["api_key"],
         "kb" => &["account_number"],
         kis::PROVIDER => &["app_key", "app_secret", "account_number", "product_code"],
+        kiwoom::PROVIDER => &["app_key", "app_secret", "account_number"],
         _ => return None,
     })
 }
@@ -208,7 +212,7 @@ pub async fn save_connection(store: &Store, provider: &str, input: ConnectionInp
     let allowed = allowed_fields(provider).context("지원하지 않는 연동입니다")?;
     ensure!(
         !input.sync_holdings || QUOTE_SOURCES.contains(&provider),
-        "보유종목 조회는 KB증권과 한국투자증권에서 지원합니다"
+        "보유종목 조회는 KB증권·한국투자증권·키움증권에서 지원합니다"
     );
     let _lock = store.sync.try_lock().context("동기화가 진행 중입니다")?;
     let stored = sealed_credentials(store, provider).await?;
@@ -272,6 +276,19 @@ pub async fn save_connection(store: &Store, provider: &str, input: ConnectionInp
             .then(|| kis::Account::from_fields(&fields)).transpose()?;
         if changed || input.sync_holdings {
             kis::query(store, &fields, kis::Inquiry::Verify { account }).await?;
+        }
+    }
+    if provider == kiwoom::PROVIDER {
+        let account = fields
+            .get("account_number")
+            .map(|number| kiwoom::account_number(number))
+            .transpose()?;
+        ensure!(
+            !input.sync_holdings || account.is_some(),
+            "키움증권 계좌번호 10자리를 입력하세요"
+        );
+        if changed || input.sync_holdings {
+            kiwoom::query(store, &fields, kiwoom::Inquiry::Verify { account }).await?;
         }
     }
 
@@ -411,7 +428,7 @@ fn record_holdings(report: &mut Report, provider: &str, result: brokers::SyncRes
 async fn enabled_brokers(store: &Store) -> Result<Vec<String>> {
     let rows = store.db.conn.query_all_raw(store.db.statement(
         "SELECT provider FROM integration_connections WHERE portfolio_id=? AND sync_holdings=TRUE
-         AND provider IN ('kb','kis') ORDER BY provider"
+         AND provider IN ('kb','kis','kiwoom_rest') ORDER BY provider"
     )).await?;
     Ok(rows.into_iter().map(|row| row.try_get_by_index(0)).collect::<Result<Vec<_>, _>>()?)
 }

@@ -1,5 +1,5 @@
 //! 증권사와 환율 API 전용 내부 조회기. 원장 데이터베이스에 연결하지 않는다.
-use super::{Fields, kis, market};
+use super::{Fields, kis, kiwoom, market};
 use crate::{
     envelope::PrivateKey,
     kb::Kb,
@@ -28,6 +28,7 @@ pub(crate) type ApiLookupResult = Result<Value, (&'static str, anyhow::Error)>;
 
 #[derive(Debug)]
 pub(crate) enum ApiErrorKind {
+    AccountMismatch,
     UpstreamRejected,
     MissingToken,
     MissingResponseBody,
@@ -36,6 +37,7 @@ pub(crate) enum ApiErrorKind {
 impl ApiErrorKind {
     fn code(&self) -> &'static str {
         match self {
+            Self::AccountMismatch => "account_mismatch",
             Self::UpstreamRejected => "upstream_rejected",
             Self::MissingToken => "missing_token",
             Self::MissingResponseBody => "missing_response_body",
@@ -45,7 +47,10 @@ impl ApiErrorKind {
 
 impl std::fmt::Display for ApiErrorKind {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str(self.code())
+        formatter.write_str(match self {
+            Self::AccountMismatch => "키움증권 API 키에 연결된 계좌번호와 일치하지 않습니다",
+            _ => self.code(),
+        })
     }
 }
 
@@ -70,7 +75,9 @@ impl Lookup {
             "잘못된 원장 ID"
         );
         let allowed: &[_] = match (self.provider.as_str(), self.operation.as_str()) {
-            ("", "kb" | "verify") | (kis::PROVIDER, "kis") => &["app_key", "app_secret"],
+            ("", "kb" | "verify") | (kis::PROVIDER, "kis") | (kiwoom::PROVIDER, "kiwoom") => {
+                &["app_key", "app_secret"]
+            }
             ("koreaexim" | "hana", "fx") => &["api_key"],
             _ => return Err(anyhow!("지원하지 않는 조회입니다")),
         };
@@ -89,6 +96,7 @@ impl Lookup {
 struct Gateway {
     kb: Kb,
     kis: kis::Api,
+    kiwoom: kiwoom::Api,
     key: PrivateKey,
     token_file: PathBuf,
     in_flight: Mutex<()>,
@@ -139,6 +147,14 @@ impl Gateway {
                     .lookup(&job.fields, inquiry)
                     .await
                     .map_err(|error| ("kis_lookup", error))
+            }
+            (kiwoom::PROVIDER, "kiwoom") => {
+                let inquiry = serde_json::from_value(job.input)
+                    .map_err(|error| ("request_validation", error.into()))?;
+                self.kiwoom
+                    .lookup(&job.fields, inquiry)
+                    .await
+                    .map_err(|error| ("kiwoom_lookup", error))
             }
             ("koreaexim" | "hana", "fx") => market::rates(&job.provider, &job.fields)
                 .await
@@ -213,7 +229,14 @@ async fn lookup(
                 json!({"provider": provider, "operation": operation,
                    "stage": stage, "error_type": error_type, "http_status": http_status})
             );
-            Status::BadGateway
+            if matches!(
+                error.downcast_ref::<ApiErrorKind>(),
+                Some(ApiErrorKind::AccountMismatch)
+            ) {
+                Status::Conflict
+            } else {
+                Status::BadGateway
+            }
         })
 }
 
@@ -244,6 +267,7 @@ pub async fn serve() -> Result<()> {
         .manage(Gateway {
             kb: Kb::new(Path::new("/unused")),
             kis: kis::Api::new(),
+            kiwoom: kiwoom::Api::new(),
             key,
             token_file,
             in_flight: Mutex::default(),

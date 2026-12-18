@@ -1,12 +1,12 @@
-//! KB증권 보유종목 조회를 등록된 계좌에 반영한다.
-use std::collections::HashSet;
+//! 증권사 API에서 조회한 보유종목을 등록된 계좌에 반영한다.
+use std::collections::{BTreeMap, HashSet};
 
 use anyhow::{Context, Result, bail, ensure};
 use chrono::Utc;
 use serde_json::Value;
 
 use super::{
-    Fields, kis, kst,
+    Fields, kis, kiwoom, kst,
     market::{Prices, holding_price, kb_domestic_price, number, remember_holding_prices},
     sealed_credentials,
 };
@@ -55,6 +55,12 @@ fn currency_name(name: &str) -> Option<&str> {
     }
 }
 
+#[derive(serde::Deserialize, serde::Serialize)]
+pub(super) struct Balances {
+    pub domestic: Option<Vec<Value>>,
+    pub overseas: Option<Vec<Value>>,
+}
+
 struct AccountSnapshot {
     provider: &'static str,
     key: String,
@@ -66,15 +72,24 @@ struct AccountSnapshot {
 async fn apply_account(store: &Store, snapshot: &AccountSnapshot) -> Result<Vec<i64>> {
     let txn = store.db.begin_write().await?;
     let accounts = model::load_accounts(&txn).await?;
-    let companies: &[_] = if snapshot.provider == "kb" {
-        &["KB증권", "KB Securities"]
-    } else {
-        &[
-            "한국투자증권",
-            "한국투자",
-            "한투",
-            "Korea Investment & Securities",
-        ]
+    let (companies, missing_account): (&[_], _) = match snapshot.provider {
+        "kb" => (
+            &["KB증권", "KB Securities"],
+            "KB Open API 키에 연결된 계좌를 먼저 원장에 등록하세요",
+        ),
+        kiwoom::PROVIDER => (
+            &["키움증권", "Kiwoom Securities", "Kiwoom Securities OpenAPI"],
+            "키움증권 계좌번호 10자리를 원장에 등록하세요",
+        ),
+        _ => (
+            &[
+                "한국투자증권",
+                "한국투자",
+                "한투",
+                "Korea Investment & Securities",
+            ],
+            "한국투자증권 계좌번호 10자리를 원장에 등록하세요",
+        ),
     };
     let mut matches = accounts.iter().filter(|account| {
         companies
@@ -82,13 +97,7 @@ async fn apply_account(store: &Store, snapshot: &AccountSnapshot) -> Result<Vec<
             .any(|company| account.company.trim().eq_ignore_ascii_case(company))
             && account_key(&account.account_number).as_deref() == Some(snapshot.key.as_str())
     });
-    let account = matches.next().with_context(|| {
-        if snapshot.provider == "kb" {
-            "KB Open API 키에 연결된 계좌를 먼저 원장에 등록하세요"
-        } else {
-            "한국투자증권 계좌번호 10자리를 원장에 등록하세요"
-        }
-    })?;
+    let account = matches.next().context(missing_account)?;
     ensure!(
         matches.next().is_none(),
         "계좌번호가 중복 등록되어 있습니다"
@@ -120,16 +129,19 @@ async fn apply_account(store: &Store, snapshot: &AccountSnapshot) -> Result<Vec<
             };
             covered
                 && stock.is_some_and(|stock| {
-                    let is_stock = if snapshot.provider == "kb" {
+                    let is_stock = if matches!(snapshot.provider, "kb" | kiwoom::PROVIDER) {
                         stock.asset_class != "cash"
                     } else {
                         stock.asset_class == model::EQUITY
                     };
                     is_stock
-                        && stock
-                            .symbol
-                            .as_deref()
-                            .is_some_and(super::market::is_quote_symbol)
+                        && stock.symbol.as_deref().is_some_and(|symbol| {
+                            if snapshot.provider == kiwoom::PROVIDER {
+                                super::market::is_kiwoom_stock(symbol, &old.currency)
+                            } else {
+                                super::market::is_quote_symbol(symbol)
+                            }
+                        })
                 })
         },
     )
@@ -296,6 +308,7 @@ fn account_error(error: &anyhow::Error) -> anyhow::Error {
     if message == "계좌번호가 중복 등록되어 있습니다"
         || message == "KB Open API 키에 연결된 계좌를 먼저 원장에 등록하세요"
         || message == "한국투자증권 계좌번호 10자리를 원장에 등록하세요"
+        || message == "키움증권 계좌번호 10자리를 원장에 등록하세요"
     {
         return anyhow::anyhow!("{message}");
     }
@@ -355,14 +368,32 @@ pub(super) async fn sync(
         let account = kb_holdings(store, &fields, prices.as_deref()).await?;
         return Ok(apply_snapshot(store, account, prices, defer_missing_fx).await);
     }
-    let account = kis::Account::from_fields(&fields)?;
-    let key = account.full_number();
-    let response: kis::Balances = serde_json::from_value(
-        kis::query(store, &fields, kis::Inquiry::Balances { account }).await?,
-    )?;
+    let (provider, key, response) = match provider {
+        kis::PROVIDER => {
+            let account = kis::Account::from_fields(&fields)?;
+            let key = account.full_number();
+            let response = kis::query(store, &fields, kis::Inquiry::Balances { account }).await?;
+            (kis::PROVIDER, key, response)
+        }
+        kiwoom::PROVIDER => {
+            let key =
+                kiwoom::account_number(fields.get("account_number").map_or("", String::as_str))?;
+            let response = kiwoom::query(
+                store,
+                &fields,
+                kiwoom::Inquiry::Balances {
+                    account: key.clone(),
+                },
+            )
+            .await?;
+            (kiwoom::PROVIDER, key, response)
+        }
+        _ => bail!("지원하지 않는 증권사입니다"),
+    };
+    let response: Balances = serde_json::from_value(response)?;
     let mut errors = Vec::new();
-    let domestic = checked_kis_rows(response.domestic, false, &mut errors);
-    let overseas = checked_kis_rows(response.overseas, true, &mut errors);
+    let domestic = checked_rows(provider, response.domestic, false, &mut errors);
+    let overseas = checked_rows(provider, response.overseas, true, &mut errors);
     if domestic.is_none() && overseas.is_none() {
         return Ok(SyncResult {
             errors,
@@ -370,7 +401,7 @@ pub(super) async fn sync(
         });
     }
     let snapshot = AccountSnapshot {
-        provider: kis::PROVIDER,
+        provider,
         key,
         domestic: domestic.is_some(),
         overseas: overseas.is_some(),
@@ -385,23 +416,151 @@ pub(super) async fn sync(
     Ok(result)
 }
 
-fn checked_kis_rows(
+fn checked_rows(
+    provider: &str,
     rows: Option<Vec<Value>>,
     overseas: bool,
     errors: &mut Vec<String>,
 ) -> Option<Vec<ParsedHolding>> {
-    let market = if overseas { "해외" } else { "국내" };
+    let market = match (provider, overseas) {
+        (_, false) => "국내",
+        (kiwoom::PROVIDER, true) => "미국",
+        _ => "해외",
+    };
+    let broker = if provider == kiwoom::PROVIDER {
+        "키움증권"
+    } else {
+        "한국투자증권"
+    };
     let Some(rows) = rows else {
-        errors.push(format!("한국투자증권 {market} 잔고를 조회할 수 없습니다"));
+        errors.push(format!("{broker} {market} 잔고를 조회할 수 없습니다"));
         return None;
     };
-    match kis_holdings(rows, overseas) {
+    let result = if provider == kiwoom::PROVIDER {
+        kiwoom_holdings(rows, overseas)
+    } else {
+        kis_holdings(rows, overseas)
+    };
+    match result {
         Ok(holdings) => Some(holdings),
         Err(error) => {
-            errors.push(format!("한국투자증권 {market} 잔고 · {error}"));
+            errors.push(format!("{broker} {market} 잔고 · {error}"));
             None
         }
     }
+}
+
+fn kiwoom_holdings(rows: Vec<Value>, us: bool) -> Result<Vec<ParsedHolding>> {
+    let (currency, name_key, qty_key, price_key, cost_key, average_key) = if us {
+        (
+            "USD",
+            "frgn_stk_nm",
+            "poss_qty",
+            "now_pric",
+            "frgn_stk_book_amt",
+            "frgn_stk_book_uv",
+        )
+    } else {
+        (
+            "KRW", "stk_nm", "rmnd_qty", "cur_prc", "pur_amt", "pur_pric",
+        )
+    };
+    struct Position {
+        name: String,
+        quantity: f64,
+        value: f64,
+        purchase: Option<f64>,
+    }
+    let mut positions = BTreeMap::<String, Position>::new();
+    for row in rows {
+        let quantity = number(&row[qty_key])
+            .filter(|qty| *qty >= 0.0)
+            .context("보유 수량이 올바르지 않습니다")?;
+        if quantity == 0.0 {
+            continue;
+        }
+        let code = string(&row, "stk_cd")
+            .context("종목코드가 없습니다")?
+            .to_ascii_uppercase();
+        let ticker = if us {
+            ensure!(
+                string(&row, "crnc_code").is_none_or(|code| code == "USD"),
+                "미국주식 거래 통화가 올바르지 않습니다"
+            );
+            ensure!(
+                kiwoom::is_us_symbol(&code),
+                "미국 종목코드가 올바르지 않습니다"
+            );
+            code
+        } else {
+            let ticker = if code.len() == 7 {
+                code.strip_prefix(['A', 'J', 'Q']).unwrap_or(&code)
+            } else {
+                &code
+            };
+            ensure!(
+                kiwoom::is_domestic_symbol(ticker),
+                "국내 종목코드가 올바르지 않습니다"
+            );
+            ticker.to_owned()
+        };
+        let value = number(&row["evlt_amt"])
+            .filter(|amount| *amount >= 0.0)
+            .or_else(|| number(&row[price_key]).map(|price| price.abs() * quantity))
+            .filter(|value| value.is_finite())
+            .context("현재가 또는 평가액이 없습니다")?;
+        let purchase = number(&row[cost_key])
+            .filter(|cost| *cost > 0.0)
+            .or_else(|| number(&row[average_key]).map(|price| price.abs() * quantity))
+            .filter(|cost| cost.is_finite() && *cost > 0.0);
+        // 국내 잔고 TR은 같은 종목을 여러 행으로 반환할 수 있다.
+        positions
+            .entry(ticker.clone())
+            .and_modify(|position| {
+                position.quantity += quantity;
+                position.value += value;
+                position.purchase = position
+                    .purchase
+                    .zip(purchase)
+                    .map(|(left, right)| left + right);
+            })
+            .or_insert_with(|| Position {
+                name: string(&row, name_key).unwrap_or(&ticker).to_owned(),
+                quantity,
+                value,
+                purchase,
+            });
+    }
+    positions
+        .into_iter()
+        .map(|(ticker, position)| {
+            let price = position.value / position.quantity;
+            ensure!(
+                position.quantity.is_finite() && position.value.is_finite() && price.is_finite(),
+                "합산한 보유 수량 또는 평가액이 올바르지 않습니다"
+            );
+            let purchase = position.purchase.filter(|cost| cost.is_finite());
+            Ok(ParsedHolding {
+                name: position.name,
+                symbol: Some(ticker),
+                currency: currency.into(),
+                quantity: Some(position.quantity),
+                price: Some(price),
+                market_value: position.value,
+                cost_basis: purchase
+                    .map(|cost| cost / position.quantity)
+                    .filter(|basis| basis.is_finite()),
+                purchase_amount: purchase,
+                unrealized_gain: purchase.map(|cost| position.value - cost),
+                return_rate: purchase
+                    .map(|cost| (position.value / cost - 1.0) * 100.0)
+                    .filter(|rate| rate.is_finite()),
+                asset_class: None,
+                sector_name: None,
+                strategy_tags: Vec::new(),
+            })
+        })
+        .collect()
 }
 
 fn kis_holdings(rows: Vec<Value>, overseas: bool) -> Result<Vec<ParsedHolding>> {
@@ -521,7 +680,94 @@ async fn apply_snapshot(
 mod tests {
     use super::*;
     use crate::{db, ops};
-    use std::collections::BTreeMap;
+    use serde_json::json;
+
+    #[tokio::test]
+    async fn kiwoom_combines_lots_and_replaces_only_covered_markets() -> Result<()> {
+        let folder = tempfile::tempdir()?;
+        let path = folder.path().join("integration.db");
+        let store = Store::new(db::connect(&path).await?, &path);
+        ops::upsert_accounts(
+            &store.db,
+            vec![ops::AccountInput {
+                company: Some("키움증권".into()),
+                account_number: Some("0123-456701".into()),
+                account_type: Some("general".into()),
+                ..Default::default()
+            }],
+        )
+        .await?;
+        super::super::market::save_fx(
+            &store,
+            BTreeMap::from([("USD".into(), 1400.0), ("JPY".into(), 9.0)]),
+        )
+        .await?;
+        let domestic = kiwoom_holdings(
+            vec![
+                json!({"stk_cd":"A005930","stk_nm":"삼성전자","rmnd_qty":"0002","cur_prc":"-60000","pur_amt":"100000"}),
+                json!({"stk_cd":"A005930","stk_nm":"삼성전자","rmnd_qty":"0003","evlt_amt":"195000","pur_pric":"55000"}),
+            ],
+            false,
+        )?;
+        assert_eq!(domestic.len(), 1);
+        assert_eq!(domestic[0].symbol.as_deref(), Some("005930"));
+        assert_eq!(domestic[0].quantity, Some(5.0));
+        assert_eq!(domestic[0].price, Some(63_000.0));
+        assert_eq!(domestic[0].cost_basis, Some(53_000.0));
+        assert_eq!(domestic[0].unrealized_gain, Some(50_000.0));
+        let us = kiwoom_holdings(
+            vec![
+                json!({"stk_cd":"AAPL","crnc_code":"USD","qty":"0","poss_qty":"0.25","now_pric":"-180.00","frgn_stk_book_amt":"40.12"}),
+            ],
+            true,
+        )?;
+        assert_eq!(us[0].quantity, Some(0.25));
+        assert_eq!(us[0].market_value, 45.0);
+
+        let mut holdings: Vec<_> = domestic.into_iter().chain(us).collect();
+        holdings.push(ParsedHolding {
+            name: "닌텐도".into(),
+            symbol: Some("7974.T".into()),
+            currency: "JPY".into(),
+            ..holdings[0].clone()
+        });
+        holdings.push(ParsedHolding {
+            name: "예수금".into(),
+            symbol: None,
+            currency: "USD".into(),
+            asset_class: Some("cash".into()),
+            ..holdings[1].clone()
+        });
+        let mut snapshot = AccountSnapshot {
+            provider: kiwoom::PROVIDER,
+            key: "0123456701".into(),
+            domestic: true,
+            overseas: true,
+            holdings,
+        };
+        apply_account(&store, &snapshot).await?;
+        assert_eq!(model::load_holdings(&store.db).await?.len(), 4);
+
+        snapshot.domestic = false;
+        snapshot.holdings.clear();
+        apply_account(&store, &snapshot).await?;
+        let rows = model::load_holdings(&store.db).await?;
+        assert_eq!(rows.len(), 3);
+        assert!(rows.iter().any(|row| row.currency == "KRW"));
+        assert!(rows.iter().any(|row| row.currency == "JPY"));
+        let stocks = model::load_stocks(&store.db).await?;
+        let usd = rows
+            .iter()
+            .filter(|row| row.currency == "USD")
+            .collect::<Vec<_>>();
+        assert_eq!(usd.len(), 1);
+        assert!(
+            stocks
+                .iter()
+                .any(|stock| stock.id == usd[0].stock_id && stock.asset_class == "cash")
+        );
+        Ok(())
+    }
 
     #[tokio::test]
     async fn kis_snapshot_preserves_holdings_in_the_unavailable_market() -> Result<()> {

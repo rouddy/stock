@@ -1,6 +1,6 @@
 //! 한국투자증권 실전계좌용 읽기 전용 REST API.
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashSet,
     time::{Duration, Instant},
 };
 
@@ -9,9 +9,14 @@ use reqwest::StatusCode;
 use ring::digest::{SHA256, digest};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use tokio::sync::Mutex;
 
-use super::{Fields, market::number, worker};
+use super::{
+    Fields,
+    brokers::Balances,
+    market::number,
+    tokens::{AccessToken, TokenCache, api_keys},
+    worker,
+};
 use crate::{
     family::Store,
     kb::{http_client, limited_body},
@@ -63,21 +68,10 @@ pub(super) enum Inquiry {
     Quote { exchange: String, symbol: String },
 }
 
-#[derive(Deserialize, Serialize)]
-pub(super) struct Balances {
-    pub domestic: Option<Vec<Value>>,
-    pub overseas: Option<Vec<Value>>,
-}
-
-struct Session {
-    token: String,
-    expires: Instant,
-}
-
 pub(crate) struct Api {
     client: reqwest::Client,
     base: String,
-    sessions: Mutex<HashMap<[u8; 32], Session>>,
+    tokens: TokenCache,
 }
 
 impl Api {
@@ -85,7 +79,7 @@ impl Api {
         Self {
             client: http_client(),
             base: BASE.into(),
-            sessions: Mutex::default(),
+            tokens: TokenCache::default(),
         }
     }
 
@@ -96,37 +90,28 @@ impl Api {
         let secret = keys
             .get("app_secret")
             .context("한국투자증권 App Secret이 없습니다")?;
-        let binding = digest(&SHA256, &serde_json::to_vec(&(app_key, secret))?);
-        let binding: [u8; 32] = binding.as_ref().try_into().expect("SHA-256 출력 길이");
-        let mut sessions = self.sessions.lock().await;
-        sessions.retain(|_, session| session.expires > Instant::now());
-        if let Some(session) = sessions.get(&binding)
-            && rejected != Some(session.token.as_str())
-        {
-            return Ok(session.token.clone());
-        }
-        let body = super::market::response(self.client.post(format!("{}/oauth2/tokenP", self.base))
-            .json(&json!({"grant_type":"client_credentials", "appkey":app_key, "appsecret":secret})))
-            .await?;
-        let token = body["access_token"]
-            .as_str()
-            .filter(|token| !token.is_empty())
-            .context("한국투자증권 토큰을 발급받을 수 없습니다")?
-            .to_owned();
-        let lifetime = body["expires_in"]
-            .as_u64()
-            .or_else(|| body["expires_in"].as_str()?.parse().ok())
-            .filter(|seconds| *seconds > 0)
-            .context("한국투자증권 토큰 유효기간이 없습니다")?;
-        let expires = Instant::now() + Duration::from_secs(lifetime.min(86400).saturating_sub(60));
-        sessions.insert(
-            binding,
-            Session {
-                token: token.clone(),
+        let issue = async {
+            let request = self.client.post(format!("{}/oauth2/tokenP", self.base))
+                .json(&json!({"grant_type":"client_credentials", "appkey":app_key, "appsecret":secret}));
+            let body = super::market::response(request).await?;
+            let token = body["access_token"]
+                .as_str()
+                .filter(|token| !token.is_empty())
+                .context("한국투자증권 토큰을 발급받을 수 없습니다")?
+                .to_owned();
+            let lifetime = body["expires_in"]
+                .as_u64()
+                .or_else(|| body["expires_in"].as_str()?.parse().ok())
+                .filter(|seconds| *seconds > 0)
+                .context("한국투자증권 토큰 유효기간이 없습니다")?;
+            let expires =
+                Instant::now() + Duration::from_secs(lifetime.min(86400).saturating_sub(60));
+            Ok(AccessToken {
+                value: token,
                 expires,
-            },
-        );
-        Ok(token)
+            })
+        };
+        self.tokens.get(keys, rejected, issue).await
     }
 
     async fn get(
@@ -359,18 +344,7 @@ impl Api {
 }
 
 pub(super) async fn query(store: &Store, fields: &Fields, inquiry: Inquiry) -> Result<Value> {
-    let keys = ["app_key", "app_secret"]
-        .into_iter()
-        .map(|name| {
-            Ok((
-                name.to_owned(),
-                fields
-                    .get(name)
-                    .cloned()
-                    .context("한국투자증권 App Key와 App Secret을 등록하세요")?,
-            ))
-        })
-        .collect::<Result<Fields>>()?;
+    let keys = api_keys(fields, "한국투자증권")?;
     if crate::envelope::enabled() {
         worker::api(
             store.db.id,

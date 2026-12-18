@@ -86,6 +86,9 @@ pub(crate) async fn api(
         })?;
     match response.status() {
         StatusCode::OK => {}
+        StatusCode::CONFLICT if provider == super::kiwoom::PROVIDER => {
+            bail!(super::ApiErrorKind::AccountMismatch)
+        }
         StatusCode::UNAUTHORIZED => bail!("연동 워커 인증에 실패했습니다"),
         StatusCode::SERVICE_UNAVAILABLE => bail!("연동 워커에서 다른 조회를 처리 중입니다"),
         StatusCode::GATEWAY_TIMEOUT => bail!("연동 조회 시간이 초과되었습니다"),

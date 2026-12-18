@@ -11,9 +11,12 @@ const labels = {
   hana: '하나은행',
   kb: 'KB증권',
   kis: '한국투자증권',
+  kiwoom_rest: '키움증권',
 }
 
 type Provider = keyof typeof labels
+const quoteSources = ['kb', 'kis', 'kiwoom_rest'] as const
+type QuoteProvider = typeof quoteSources[number]
 type Connection = {
   configured: boolean
   sync_holdings: boolean
@@ -22,7 +25,7 @@ type Connection = {
 type Schedule = {
   interval_hours: number
   fx_provider: Provider | null
-  quote_provider: 'kb' | 'kis' | null
+  quote_provider: QuoteProvider | null
 }
 
 type IntegrationStatus = {
@@ -37,7 +40,7 @@ type IntegrationStatus = {
 }
 
 const fxSources: Provider[] = ['koreaexim', 'hana', 'kb']
-const connectionProviders: Provider[] = ['koreaexim', 'hana', 'kb', 'kis']
+const connectionProviders: Provider[] = ['koreaexim', 'hana', ...quoteSources]
 
 type Field = { id: string; label: string; numeric?: boolean }
 const apiKey: Field = { id: 'api_key', label: 'API Key' }
@@ -50,6 +53,11 @@ const fields: Record<Provider, Field[]> = {
     { id: 'app_secret', label: 'App Secret' },
     { id: 'account_number', label: '계좌번호 앞 8자리', numeric: true },
     { id: 'product_code', label: '상품코드 2자리', numeric: true },
+  ],
+  kiwoom_rest: [
+    { id: 'app_key', label: 'App Key' },
+    { id: 'app_secret', label: 'App Secret' },
+    { id: 'account_number', label: '계좌번호 10자리', numeric: true },
   ],
 }
 
@@ -86,7 +94,7 @@ function ConnectionForm({ provider, connection, disabled, onStatus, onDirty }: {
   const [saved, setSaved] = useState('')
   const holdings = holdingsDraft ?? connection?.sync_holdings ?? false
   const changed = Object.entries(entries).filter(([, value]) => value.trim())
-  const broker = provider === 'kb' || provider === 'kis'
+  const broker = quoteSources.some(source => source === provider)
   const dirty = holdings !== (connection?.sync_holdings ?? false) || changed.length > 0
   const canSave = dirty || (broker && holdings)
   const savedSecrets = connection?.saved_secrets ?? []
@@ -122,6 +130,7 @@ function ConnectionForm({ provider, connection, disabled, onStatus, onDirty }: {
     <form className="integration-form" onSubmit={e => { e.preventDefault(); void submit(false) }}>
       {provider === 'kb' && <p className="muted">KB 잔고 응답에는 계좌번호가 없습니다. 보유종목을 반영하려면 키에 연결된 계좌를 원장에 등록하고 같은 계좌번호를 입력하세요. 키를 교체한 뒤에는 계좌번호를 다시 저장하세요.</p>}
       {provider === 'kis' && <p className="muted">실전계좌용 Open API 키를 사용합니다. 보유종목을 가져오려면 계좌번호 앞 8자리와 상품코드 2자리를 입력하고, 같은 10자리 계좌를 원장에 등록하세요.</p>}
+      {provider === 'kiwoom_rest' && <p className="muted">키움증권 REST API에 서버의 공인 IP를 등록하고 실전계좌용 키를 입력하세요. 국내·미국주식 보유종목을 가져오려면 키에 연결된 10자리 계좌번호를 원장과 연동 설정에 등록하세요.</p>}
       {savedSecrets.length > 0 && <p className="muted">가려진 값은 새 값을 입력하면 교체됩니다.</p>}
       <div className="integration-fields">
         {fields[provider].map(field => (
@@ -250,10 +259,9 @@ export function Integrations({ onSaved, onDirtyChange }: {
             </label>
             <label>종목 현재가
               <select disabled={disabled} value={schedule.quote_provider ?? ''}
-                onChange={e => { setSaved(''); setDraft({ ...schedule, quote_provider: e.target.value === 'kis' || e.target.value === 'kb' ? e.target.value : null }) }}>
+                onChange={e => { setSaved(''); setDraft({ ...schedule, quote_provider: quoteSources.find(source => source === e.target.value) ?? null }) }}>
                 <option value="">조회 안 함</option>
-                <option value="kb">{labels.kb}</option>
-                <option value="kis">{labels.kis}</option>
+                {quoteSources.map(p => <option key={p} value={p}>{labels[p]}</option>)}
               </select>
             </label>
           </div>

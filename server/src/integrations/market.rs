@@ -16,7 +16,7 @@ use serde_json::Value;
 #[cfg(test)]
 use serde_json::json;
 
-use super::{ApiErrorKind, Fields, credentials, kis, kst, worker};
+use super::{ApiErrorKind, Fields, credentials, kis, kiwoom, kst, tokens::api_keys, worker};
 use crate::{
     entity::{holding, settings},
     family::Store,
@@ -354,7 +354,21 @@ pub(super) fn is_quote_symbol(symbol: &str) -> bool {
     target(symbol).is_some()
 }
 
+pub(super) fn is_kiwoom_stock(symbol: &str, currency: &str) -> bool {
+    match target(symbol) {
+        Some(target) => target.currency == currency && target.supported_by(kiwoom::PROVIDER),
+        None if currency == "USD" => kiwoom::is_us_symbol(symbol),
+        None if currency == "KRW" => kiwoom::is_domestic_symbol(symbol),
+        None => false,
+    }
+}
+
 impl QuoteTarget {
+    pub(super) fn supported_by(&self, provider: &str) -> bool {
+        provider != kiwoom::PROVIDER
+            || self.exchanges.iter().any(|exchange| kiwoom::is_quote_exchange(exchange))
+    }
+
     async fn quote(&self, store: &Store) -> Result<f64> {
         let mut last_error = None;
         for &exchange in self.exchanges {
@@ -399,41 +413,65 @@ pub(super) async fn kb_domestic_price(store: &Store, symbol: &str) -> Result<f64
 
 pub(super) struct QuoteClient<'a> {
     store: &'a Store,
-    kis_keys: Option<Fields>,
+    provider: &'static str,
+    keys: Option<Fields>,
 }
 
 impl<'a> QuoteClient<'a> {
     pub(super) async fn new(store: &'a Store, provider: &str) -> Result<Self> {
-        let kis_keys = if provider == kis::PROVIDER {
-            let keys = credentials(store, provider).await?;
-            ensure!(keys.contains_key("app_key") && keys.contains_key("app_secret"),
-                "한국투자증권 App Key와 App Secret을 등록하세요");
-            Some(keys)
-        } else {
-            ensure!(crate::kb::Kb::status(&store.db).await?["configured"] == true,
-                "KB증권 Open API 키를 등록하세요");
-            None
+        let (provider, keys) = match provider {
+            "kb" => {
+                ensure!(
+                    crate::kb::Kb::status(&store.db).await?["configured"] == true,
+                    "KB증권 Open API 키를 등록하세요"
+                );
+                ("kb", None)
+            }
+            kis::PROVIDER | kiwoom::PROVIDER => {
+                let (provider, name) = if provider == kis::PROVIDER {
+                    (kis::PROVIDER, "한국투자증권")
+                } else {
+                    (kiwoom::PROVIDER, "키움증권")
+                };
+                let fields = credentials(store, provider).await?;
+                (provider, Some(api_keys(&fields, name)?))
+            }
+            _ => bail!("현재가 조회 API를 확인하세요"),
         };
-        Ok(Self { store, kis_keys })
+        Ok(Self { store, provider, keys })
     }
 
     pub(super) async fn fetch(&self, target: &QuoteTarget) -> Result<Price> {
-        if let Some(keys) = &self.kis_keys {
+        if let Some(keys) = &self.keys {
             let mut last = None;
-            for exchange in target.exchanges {
-                let result = kis::query(self.store, keys, kis::Inquiry::Quote {
-                    exchange: (*exchange).into(), symbol: target.symbol.clone(),
-                }).await;
-                tokio::time::sleep(Duration::from_millis(100)).await;
+            for &exchange in target.exchanges {
+                let result = if self.provider == kiwoom::PROVIDER {
+                    if !kiwoom::is_quote_exchange(exchange) {
+                        continue;
+                    }
+                    kiwoom::query(self.store, keys, kiwoom::Inquiry::Quote {
+                        exchange: exchange.into(),
+                        symbol: target.symbol.clone(),
+                    }).await
+                } else {
+                    let result = kis::query(self.store, keys, kis::Inquiry::Quote {
+                        exchange: exchange.into(),
+                        symbol: target.symbol.clone(),
+                    }).await;
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    result
+                };
                 match result {
                     Ok(value) => {
-                        let value = number(&value).filter(|price| *price > 0.0).context("한국투자증권 시세 응답 오류")?;
-                        return Ok(Price { value, source: kis::PROVIDER });
+                        let value = number(&value)
+                            .filter(|price| *price > 0.0)
+                            .context("현재가 응답 오류")?;
+                        return Ok(Price { value, source: self.provider });
                     }
                     Err(error) => last = Some(error),
                 }
             }
-            return Err(last.unwrap_or_else(|| anyhow!("한국투자증권 시세를 확인할 수 없습니다")));
+            return Err(last.unwrap_or_else(|| anyhow!("현재가를 확인할 수 없습니다")));
         }
         let result = target.quote(self.store).await;
         tokio::time::sleep(Duration::from_millis(100)).await;
@@ -533,6 +571,9 @@ pub(super) async fn sync_quotes(store: &Store, provider: &str) -> Result<(usize,
             failed += 1;
             continue;
         };
+        if !stock.target.supported_by(provider) {
+            continue;
+        }
         match client.fetch(&stock.target).await {
             Ok(price) => prices.push((stock, price)),
             Err(_) => failed += 1,

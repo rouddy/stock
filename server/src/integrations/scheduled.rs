@@ -324,12 +324,13 @@ async fn refresh_quotes(jobs: &mut [Job], prices: &mut market::Prices) {
     let mut remaining = BTreeSet::new();
     let mut sources = Vec::new();
     for (index, job) in jobs.iter_mut().enumerate() {
-        if job.saved.schedule.quote_provider.is_none() {
+        let Some(provider) = job.saved.schedule.quote_provider.as_deref() else {
             continue;
-        }
+        };
         sources.push(index);
         match market::pending_quotes(&job.store, &job.priced_holding_ids).await {
-            Ok((stocks, invalid)) => {
+            Ok((mut stocks, invalid)) => {
+                stocks.retain(|stock| stock.target.supported_by(provider));
                 for stock in &stocks {
                     if !prices.contains_key(&stock.target) {
                         remaining.insert(stock.target.clone());
@@ -348,6 +349,9 @@ async fn refresh_quotes(jobs: &mut [Job], prices: &mut market::Prices) {
             break;
         }
         let provider = job.saved.schedule.quote_provider.as_deref().unwrap();
+        if !remaining.iter().any(|target| target.supported_by(provider)) {
+            continue;
+        }
         let client = match market::QuoteClient::new(&job.store, provider).await {
             Ok(client) => client,
             Err(e) => {
@@ -355,7 +359,10 @@ async fn refresh_quotes(jobs: &mut [Job], prices: &mut market::Prices) {
                 continue;
             }
         };
-        for target in &remaining {
+        for target in remaining
+            .iter()
+            .filter(|target| target.supported_by(provider))
+        {
             if let Ok(price) = client.fetch(target).await {
                 prices.insert(target.clone(), price);
             }
