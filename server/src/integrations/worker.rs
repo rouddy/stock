@@ -86,7 +86,12 @@ pub(crate) async fn api(
         })?;
     match response.status() {
         StatusCode::OK => {}
-        StatusCode::CONFLICT if matches!(provider, super::kiwoom::PROVIDER | super::toss::PROVIDER) => {
+        StatusCode::CONFLICT
+            if matches!(
+                provider,
+                super::kiwoom::PROVIDER | super::toss::PROVIDER | super::ls::PROVIDER
+            ) =>
+        {
             bail!(super::ApiErrorKind::AccountMismatch)
         }
         StatusCode::UNAUTHORIZED => bail!("연동 워커 인증에 실패했습니다"),

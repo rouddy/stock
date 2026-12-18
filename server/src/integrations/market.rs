@@ -16,7 +16,7 @@ use serde_json::Value;
 #[cfg(test)]
 use serde_json::json;
 
-use super::{ApiErrorKind, Fields, credentials, kis, kiwoom, kst, tokens::api_keys, toss, worker};
+use super::{ApiErrorKind, Fields, credentials, kis, kiwoom, kst, ls, tokens::api_keys, toss, worker};
 use crate::{
     entity::{holding, settings},
     family::Store,
@@ -354,6 +354,19 @@ fn target(symbol: &str) -> Option<QuoteTarget> {
     })
 }
 
+pub(super) fn is_domestic_symbol(symbol: &str) -> bool {
+    symbol.len() == 6 && symbol.bytes().all(|byte| byte.is_ascii_alphanumeric())
+}
+
+pub(super) fn is_us_symbol(symbol: &str) -> bool {
+    !symbol.is_empty()
+        && symbol.len() <= 12
+        && symbol
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b".-".contains(&byte))
+        && symbol.bytes().any(|byte| byte.is_ascii_alphabetic())
+}
+
 pub(super) fn is_quote_symbol(symbol: &str) -> bool {
     target(symbol).is_some()
 }
@@ -361,13 +374,13 @@ pub(super) fn is_quote_symbol(symbol: &str) -> bool {
 pub(super) fn is_kiwoom_stock(symbol: &str, currency: &str) -> bool {
     match target(symbol) {
         Some(target) => target.currency == currency && target.supported_by(kiwoom::PROVIDER),
-        None if currency == "USD" => kiwoom::is_us_symbol(symbol),
-        None if currency == "KRW" => kiwoom::is_domestic_symbol(symbol),
+        None if currency == "USD" => is_us_symbol(symbol),
+        None if currency == "KRW" => is_domestic_symbol(symbol),
         None => false,
     }
 }
 
-pub(super) fn is_toss_stock(symbol: &str, currency: &str) -> bool {
+pub(super) fn is_kr_us_stock(symbol: &str, currency: &str) -> bool {
     target(symbol)
         .is_some_and(|target| target.currency == currency && target.supported_by(toss::PROVIDER))
 }
@@ -379,7 +392,9 @@ impl QuoteTarget {
                 .exchanges
                 .iter()
                 .any(|exchange| kiwoom::is_quote_exchange(exchange)),
-            toss::PROVIDER => matches!(self.currency, "KRW" | "USD") && toss::is_symbol(&self.symbol),
+            toss::PROVIDER | ls::PROVIDER => {
+                matches!(self.currency, "KRW" | "USD") && toss::is_symbol(&self.symbol)
+            }
             _ => true,
         }
     }
@@ -442,11 +457,11 @@ impl<'a> QuoteClient<'a> {
                 );
                 ("kb", None)
             }
-            kis::PROVIDER | kiwoom::PROVIDER => {
-                let (provider, name) = if provider == kis::PROVIDER {
-                    (kis::PROVIDER, "한국투자증권")
-                } else {
-                    (kiwoom::PROVIDER, "키움증권")
+            kis::PROVIDER | kiwoom::PROVIDER | ls::PROVIDER => {
+                let (provider, name) = match provider {
+                    kis::PROVIDER => (kis::PROVIDER, "한국투자증권"),
+                    kiwoom::PROVIDER => (kiwoom::PROVIDER, "키움증권"),
+                    _ => (ls::PROVIDER, "LS증권"),
                 };
                 let fields = credentials(store, provider).await?;
                 (provider, Some(api_keys(&fields, name)?))
@@ -526,6 +541,15 @@ impl<'a> QuoteClient<'a> {
                         continue;
                     }
                     kiwoom::query(self.store, keys, kiwoom::Inquiry::Quote {
+                        exchange: exchange.into(),
+                        symbol: target.symbol.clone(),
+                    }).await
+                } else if self.provider == ls::PROVIDER {
+                    // LS증권은 뉴욕과 아멕스에 같은 거래소 코드를 사용한다.
+                    if exchange == "AMX" && target.exchanges.contains(&"NYS") {
+                        continue;
+                    }
+                    ls::query(self.store, keys, ls::Inquiry::Quote {
                         exchange: exchange.into(),
                         symbol: target.symbol.clone(),
                     }).await

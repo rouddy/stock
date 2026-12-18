@@ -3,6 +3,7 @@ mod brokers;
 mod gateway;
 mod kis;
 mod kiwoom;
+mod ls;
 mod market;
 mod scheduled;
 mod tokens;
@@ -28,7 +29,7 @@ use crate::{
 };
 
 const FX_SOURCES: &[&str] = &["koreaexim", "hana", "kb", toss::PROVIDER];
-const QUOTE_SOURCES: &[&str] = &["kb", kis::PROVIDER, kiwoom::PROVIDER, toss::PROVIDER];
+const QUOTE_SOURCES: &[&str] = &["kb", kis::PROVIDER, kiwoom::PROVIDER, toss::PROVIDER, ls::PROVIDER];
 #[derive(Clone, Deserialize, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Schedule {
@@ -69,7 +70,7 @@ fn allowed_fields(provider: &str) -> Option<&'static [&'static str]> {
         "koreaexim" | "hana" => &["api_key"],
         "kb" => &["account_number"],
         kis::PROVIDER => &["app_key", "app_secret", "account_number", "product_code"],
-        kiwoom::PROVIDER => &["app_key", "app_secret", "account_number"],
+        kiwoom::PROVIDER | ls::PROVIDER => &["app_key", "app_secret", "account_number"],
         toss::PROVIDER => &["client_id", "client_secret", "account_number"],
         _ => return None,
     })
@@ -306,6 +307,16 @@ pub async fn save_connection(store: &Store, provider: &str, input: ConnectionInp
             toss::query(store, &fields, toss::Inquiry::Verify { account }).await?;
         }
     }
+    if provider == ls::PROVIDER {
+        let account = fields
+            .get("account_number")
+            .map(|number| ls::account_number(number))
+            .transpose()?;
+        ensure!(!input.sync_holdings || account.is_some(), "LS증권 계좌번호를 입력하세요");
+        if changed || input.sync_holdings {
+            ls::query(store, &fields, ls::Inquiry::Verify { account }).await?;
+        }
+    }
 
     let query = if store.db.conn.get_database_backend() == DbBackend::MySql {
         "INSERT INTO integration_connections (portfolio_id,provider,sealed,sync_holdings) VALUES (?,?,?,?)
@@ -443,7 +454,7 @@ fn record_holdings(report: &mut Report, provider: &str, result: brokers::SyncRes
 async fn enabled_brokers(store: &Store) -> Result<Vec<String>> {
     let rows = store.db.conn.query_all_raw(store.db.statement(
         "SELECT provider FROM integration_connections WHERE portfolio_id=? AND sync_holdings=TRUE
-         AND provider IN ('kb','kis','kiwoom_rest','toss') ORDER BY provider"
+         AND provider IN ('kb','kis','kiwoom_rest','toss','ls') ORDER BY provider"
     )).await?;
     Ok(rows.into_iter().map(|row| row.try_get_by_index(0)).collect::<Result<Vec<_>, _>>()?)
 }

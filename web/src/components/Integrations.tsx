@@ -13,10 +13,11 @@ const labels = {
   kis: '한국투자증권',
   kiwoom_rest: '키움증권',
   toss: '토스증권',
+  ls: 'LS증권',
 }
 
 type Provider = keyof typeof labels
-const quoteSources = ['kb', 'kis', 'kiwoom_rest', 'toss'] as const
+const quoteSources = ['kb', 'kis', 'kiwoom_rest', 'toss', 'ls'] as const
 type QuoteProvider = typeof quoteSources[number]
 type Connection = {
   configured: boolean
@@ -63,6 +64,11 @@ const fields: Record<Provider, Field[]> = {
   toss: [
     { id: 'client_id', label: 'Client ID' },
     { id: 'client_secret', label: 'Client Secret' },
+    { id: 'account_number', label: '계좌번호', numeric: true },
+  ],
+  ls: [
+    { id: 'app_key', label: 'App Key' },
+    { id: 'app_secret', label: 'App Secret' },
     { id: 'account_number', label: '계좌번호', numeric: true },
   ],
 }
@@ -138,6 +144,7 @@ function ConnectionForm({ provider, connection, disabled, onStatus, onDirty }: {
       {provider === 'kis' && <p className="muted">실전계좌용 Open API 키를 사용합니다. 보유종목을 가져오려면 계좌번호 앞 8자리와 상품코드 2자리를 입력하고, 같은 10자리 계좌를 원장에 등록하세요.</p>}
       {provider === 'kiwoom_rest' && <p className="muted">키움증권 REST API에 서버의 공인 IP를 등록하고 실전계좌용 키를 입력하세요. 국내·미국주식 보유종목을 가져오려면 키에 연결된 10자리 계좌번호를 원장과 연동 설정에 등록하세요.</p>}
       {provider === 'toss' && <p className="muted">토스증권 WTS의 설정 → Open API에서 Client ID와 Client Secret을 발급받고, 서버의 공인 IP를 허용 목록에 등록하세요. 보유종목을 가져오려면 같은 종합매매 계좌번호를 원장과 연동 설정에 등록하세요.</p>}
+      {provider === 'ls' && <p className="muted">LS증권에서 발급받은 실전계좌용 App Key와 App Secret을 입력하세요. 보유종목을 가져오려면 키에 연결된 계좌번호를 원장과 연동 설정에 등록하세요.</p>}
       {savedSecrets.length > 0 && <p className="muted">가려진 값은 새 값을 입력하면 교체됩니다.</p>}
       <div className="integration-fields">
         {fields[provider].map(field => (

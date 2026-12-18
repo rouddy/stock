@@ -15,7 +15,7 @@ use super::{
     ApiErrorKind, Fields,
     brokers::{Balances, account_key},
     kst,
-    market::{number, response},
+    market::{is_domestic_symbol, is_us_symbol, number, response},
     tokens::{AccessToken, TokenCache, api_keys},
     worker,
 };
@@ -32,19 +32,6 @@ const JSON_CONTENT_TYPE: &str = "application/json;charset=UTF-8";
 
 pub(super) fn is_quote_exchange(exchange: &str) -> bool {
     matches!(exchange, "KRX" | "NAS" | "NYS" | "AMX")
-}
-
-pub(super) fn is_domestic_symbol(symbol: &str) -> bool {
-    symbol.len() == 6 && symbol.bytes().all(|byte| byte.is_ascii_alphanumeric())
-}
-
-pub(super) fn is_us_symbol(symbol: &str) -> bool {
-    !symbol.is_empty()
-        && symbol.len() <= 12
-        && symbol
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || b".-".contains(&byte))
-        && symbol.bytes().any(|byte| byte.is_ascii_alphabetic())
 }
 
 pub(super) fn account_number(value: &str) -> Result<String> {

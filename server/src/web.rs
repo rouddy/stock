@@ -997,6 +997,12 @@ mod tests {
         })).dispatch().await;
         assert_eq!(response.status(), Status::BadRequest);
         assert_eq!(response.into_string().await.unwrap(), "토스증권 계좌번호를 입력하세요");
+        let response = post("connections/ls", json!({
+            "sync_holdings": true,
+            "fields":{"app_key":"fixture-key","app_secret":"fixture-secret"}
+        })).dispatch().await;
+        assert_eq!(response.status(), Status::BadRequest);
+        assert_eq!(response.into_string().await.unwrap(), "LS증권 계좌번호를 입력하세요");
 
         let response = post("connections/koreaexim", json!({"sync_holdings":false,"fields":{"api_key":"private-key-value"}}))
             .dispatch().await;
@@ -1014,14 +1020,13 @@ mod tests {
             })
         );
         assert_eq!(post("sync", json!({})).dispatch().await.status(), Status::BadRequest);
-        for hours in [12, 24, 168, 13] {
-            let provider = match hours {
-                12 => "kiwoom_rest",
-                24 => "kis",
-                168 => "toss",
-                _ => "kb",
-            };
-            let fx_provider = if hours == 168 { "toss" } else { "koreaexim" };
+        for (hours, fx_provider, provider) in [
+            (12, "koreaexim", "kiwoom_rest"),
+            (24, "koreaexim", "kis"),
+            (168, "toss", "toss"),
+            (24, "koreaexim", "ls"),
+            (13, "koreaexim", "kb"),
+        ] {
             let response = post("schedule", json!({"interval_hours":hours,"fx_provider":fx_provider,"quote_provider":provider}))
                 .dispatch().await;
             if hours == 13 {

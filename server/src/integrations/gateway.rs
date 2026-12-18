@@ -1,5 +1,5 @@
 //! 증권사와 환율 API 전용 내부 조회기. 원장 데이터베이스에 연결하지 않는다.
-use super::{Fields, kis, kiwoom, market, toss};
+use super::{Fields, kis, kiwoom, ls, market, toss};
 use crate::{
     envelope::PrivateKey,
     kb::Kb,
@@ -75,9 +75,10 @@ impl Lookup {
             "잘못된 원장 ID"
         );
         let allowed: &[_] = match (self.provider.as_str(), self.operation.as_str()) {
-            ("", "kb" | "verify") | (kis::PROVIDER, "kis") | (kiwoom::PROVIDER, "kiwoom") => {
-                &["app_key", "app_secret"]
-            }
+            ("", "kb" | "verify")
+            | (kis::PROVIDER, "kis")
+            | (kiwoom::PROVIDER, "kiwoom")
+            | (ls::PROVIDER, ls::PROVIDER) => &["app_key", "app_secret"],
             ("koreaexim" | "hana", "fx") => &["api_key"],
             (toss::PROVIDER, toss::PROVIDER) => toss::KEY_FIELDS,
             _ => return Err(anyhow!("지원하지 않는 조회입니다")),
@@ -163,6 +164,13 @@ impl Gateway {
                 toss::lookup(&job.fields, inquiry)
                     .await
                     .map_err(|error| ("toss_lookup", error))
+            }
+            (ls::PROVIDER, ls::PROVIDER) => {
+                let inquiry = serde_json::from_value(job.input)
+                    .map_err(|error| ("request_validation", error.into()))?;
+                ls::lookup(&job.fields, inquiry)
+                    .await
+                    .map_err(|error| ("ls_lookup", error))
             }
             ("koreaexim" | "hana", "fx") => market::rates(&job.provider, &job.fields)
                 .await

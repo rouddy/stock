@@ -6,8 +6,11 @@ use chrono::Utc;
 use serde_json::Value;
 
 use super::{
-    Fields, kis, kiwoom, kst,
-    market::{Prices, holding_price, kb_domestic_price, number, remember_holding_prices},
+    Fields, kis, kiwoom, kst, ls,
+    market::{
+        Prices, holding_price, is_domestic_symbol, is_us_symbol, kb_domestic_price, number,
+        remember_holding_prices,
+    },
     sealed_credentials, toss,
 };
 use crate::{
@@ -85,6 +88,15 @@ async fn apply_account(store: &Store, snapshot: &AccountSnapshot) -> Result<Vec<
             &["토스증권", "Toss Securities"],
             "토스증권 계좌번호를 원장에 등록하세요",
         ),
+        ls::PROVIDER => (
+            &[
+                "LS증권",
+                "LS Securities",
+                "이베스트투자증권",
+                "eBEST Investment & Securities",
+            ],
+            "LS증권 계좌번호를 원장에 등록하세요",
+        ),
         _ => (
             &[
                 "한국투자증권",
@@ -133,12 +145,14 @@ async fn apply_account(store: &Store, snapshot: &AccountSnapshot) -> Result<Vec<
             };
             covered
                 && stock.is_some_and(|stock| {
-                    let is_stock =
-                        if matches!(snapshot.provider, "kb" | kiwoom::PROVIDER | toss::PROVIDER) {
-                            stock.asset_class != "cash"
-                        } else {
-                            stock.asset_class == model::EQUITY
-                        };
+                    let is_stock = if matches!(
+                        snapshot.provider,
+                        "kb" | kiwoom::PROVIDER | toss::PROVIDER | ls::PROVIDER
+                    ) {
+                        stock.asset_class != "cash"
+                    } else {
+                        stock.asset_class == model::EQUITY
+                    };
                     is_stock
                         && stock
                             .symbol
@@ -147,8 +161,8 @@ async fn apply_account(store: &Store, snapshot: &AccountSnapshot) -> Result<Vec<
                                 kiwoom::PROVIDER => {
                                     super::market::is_kiwoom_stock(symbol, &old.currency)
                                 }
-                                toss::PROVIDER => {
-                                    super::market::is_toss_stock(symbol, &old.currency)
+                                toss::PROVIDER | ls::PROVIDER => {
+                                    super::market::is_kr_us_stock(symbol, &old.currency)
                                 }
                                 _ => super::market::is_quote_symbol(symbol),
                             })
@@ -320,6 +334,7 @@ fn account_error(error: &anyhow::Error) -> anyhow::Error {
         || message == "한국투자증권 계좌번호 10자리를 원장에 등록하세요"
         || message == "키움증권 계좌번호 10자리를 원장에 등록하세요"
         || message == "토스증권 계좌번호를 원장에 등록하세요"
+        || message == "LS증권 계좌번호를 원장에 등록하세요"
     {
         return anyhow::anyhow!("{message}");
     }
@@ -418,6 +433,18 @@ pub(super) async fn sync(
             .await?;
             (kiwoom::PROVIDER, key, response)
         }
+        ls::PROVIDER => {
+            let key = ls::account_number(fields.get("account_number").map_or("", String::as_str))?;
+            let response = ls::query(
+                store,
+                &fields,
+                ls::Inquiry::Balances {
+                    account: key.clone(),
+                },
+            )
+            .await?;
+            (ls::PROVIDER, key, response)
+        }
         _ => bail!("지원하지 않는 증권사입니다"),
     };
     let response: Balances = serde_json::from_value(response)?;
@@ -474,7 +501,7 @@ fn toss_holdings(data: &Value) -> Result<Vec<ParsedHolding>> {
             .context("토스증권 종목코드가 없습니다")?
             .to_ascii_uppercase();
         ensure!(
-            toss::is_symbol(&code) && (currency != "KRW" || kiwoom::is_domestic_symbol(&code)),
+            toss::is_symbol(&code) && (currency != "KRW" || is_domestic_symbol(&code)),
             "토스증권 종목코드가 올바르지 않습니다"
         );
         ensure!(
@@ -526,22 +553,22 @@ fn checked_rows(
 ) -> Option<Vec<ParsedHolding>> {
     let market = match (provider, overseas) {
         (_, false) => "국내",
-        (kiwoom::PROVIDER, true) => "미국",
+        (kiwoom::PROVIDER | ls::PROVIDER, true) => "미국",
         _ => "해외",
     };
-    let broker = if provider == kiwoom::PROVIDER {
-        "키움증권"
-    } else {
-        "한국투자증권"
+    let broker = match provider {
+        kiwoom::PROVIDER => "키움증권",
+        ls::PROVIDER => "LS증권",
+        _ => "한국투자증권",
     };
     let Some(rows) = rows else {
         errors.push(format!("{broker} {market} 잔고를 조회할 수 없습니다"));
         return None;
     };
-    let result = if provider == kiwoom::PROVIDER {
-        kiwoom_holdings(rows, overseas)
-    } else {
-        kis_holdings(rows, overseas)
+    let result = match provider {
+        kiwoom::PROVIDER => kiwoom_holdings(rows, overseas),
+        ls::PROVIDER => ls_holdings(rows, overseas),
+        _ => kis_holdings(rows, overseas),
     };
     match result {
         Ok(holdings) => Some(holdings),
@@ -552,21 +579,78 @@ fn checked_rows(
     }
 }
 
+struct BalanceFields {
+    code: &'static str,
+    name: &'static str,
+    quantity: &'static str,
+    price: &'static str,
+    evaluation: &'static str,
+    cost: &'static str,
+    average: &'static str,
+}
+
 fn kiwoom_holdings(rows: Vec<Value>, us: bool) -> Result<Vec<ParsedHolding>> {
-    let (currency, name_key, qty_key, price_key, cost_key, average_key) = if us {
-        (
-            "USD",
-            "frgn_stk_nm",
-            "poss_qty",
-            "now_pric",
-            "frgn_stk_book_amt",
-            "frgn_stk_book_uv",
-        )
+    let fields = if us {
+        BalanceFields {
+            code: "stk_cd",
+            name: "frgn_stk_nm",
+            quantity: "poss_qty",
+            price: "now_pric",
+            evaluation: "evlt_amt",
+            cost: "frgn_stk_book_amt",
+            average: "frgn_stk_book_uv",
+        }
     } else {
-        (
-            "KRW", "stk_nm", "rmnd_qty", "cur_prc", "pur_amt", "pur_pric",
-        )
+        BalanceFields {
+            code: "stk_cd",
+            name: "stk_nm",
+            quantity: "rmnd_qty",
+            price: "cur_prc",
+            evaluation: "evlt_amt",
+            cost: "pur_amt",
+            average: "pur_pric",
+        }
     };
+    combined_holdings(rows, &fields, us, |row| {
+        string(row, "crnc_code").is_none_or(|code| code == "USD")
+    })
+}
+
+fn ls_holdings(rows: Vec<Value>, us: bool) -> Result<Vec<ParsedHolding>> {
+    let fields = if us {
+        BalanceFields {
+            code: "ShtnIsuNo",
+            name: "JpnMktHanglIsuNm",
+            quantity: "AstkBalQty",
+            price: "OvrsScrtsCurpri",
+            evaluation: "FcurrEvalAmt",
+            cost: "FcurrBuyAmt",
+            average: "FcstckUprc",
+        }
+    } else {
+        // 매매기준잔고에는 당일 체결 수량이 포함된다.
+        BalanceFields {
+            code: "IsuNo",
+            name: "IsuNm",
+            quantity: "BnsBaseBalQty",
+            price: "NowPrc",
+            evaluation: "BalEvalAmt",
+            cost: "PchsAmt",
+            average: "AvrUprc",
+        }
+    };
+    combined_holdings(rows, &fields, us, |row| {
+        string(row, "CrcyCode") == Some("USD")
+    })
+}
+
+fn combined_holdings(
+    rows: Vec<Value>,
+    fields: &BalanceFields,
+    us: bool,
+    is_usd: impl Fn(&Value) -> bool,
+) -> Result<Vec<ParsedHolding>> {
+    let currency = if us { "USD" } else { "KRW" };
     struct Position {
         name: String,
         quantity: f64,
@@ -575,24 +659,18 @@ fn kiwoom_holdings(rows: Vec<Value>, us: bool) -> Result<Vec<ParsedHolding>> {
     }
     let mut positions = BTreeMap::<String, Position>::new();
     for row in rows {
-        let quantity = number(&row[qty_key])
+        let quantity = number(&row[fields.quantity])
             .filter(|qty| *qty >= 0.0)
             .context("보유 수량이 올바르지 않습니다")?;
         if quantity == 0.0 {
             continue;
         }
-        let code = string(&row, "stk_cd")
+        let code = string(&row, fields.code)
             .context("종목코드가 없습니다")?
             .to_ascii_uppercase();
         let ticker = if us {
-            ensure!(
-                string(&row, "crnc_code").is_none_or(|code| code == "USD"),
-                "미국주식 거래 통화가 올바르지 않습니다"
-            );
-            ensure!(
-                kiwoom::is_us_symbol(&code),
-                "미국 종목코드가 올바르지 않습니다"
-            );
+            ensure!(is_usd(&row), "미국주식 거래 통화가 올바르지 않습니다");
+            ensure!(is_us_symbol(&code), "미국 종목코드가 올바르지 않습니다");
             code
         } else {
             let ticker = if code.len() == 7 {
@@ -601,21 +679,21 @@ fn kiwoom_holdings(rows: Vec<Value>, us: bool) -> Result<Vec<ParsedHolding>> {
                 &code
             };
             ensure!(
-                kiwoom::is_domestic_symbol(ticker),
+                is_domestic_symbol(ticker),
                 "국내 종목코드가 올바르지 않습니다"
             );
             ticker.to_owned()
         };
-        let value = number(&row["evlt_amt"])
+        let value = number(&row[fields.evaluation])
             .filter(|amount| *amount >= 0.0)
-            .or_else(|| number(&row[price_key]).map(|price| price.abs() * quantity))
+            .or_else(|| number(&row[fields.price]).map(|price| price.abs() * quantity))
             .filter(|value| value.is_finite())
             .context("현재가 또는 평가액이 없습니다")?;
-        let purchase = number(&row[cost_key])
+        let purchase = number(&row[fields.cost])
             .filter(|cost| *cost > 0.0)
-            .or_else(|| number(&row[average_key]).map(|price| price.abs() * quantity))
+            .or_else(|| number(&row[fields.average]).map(|price| price.abs() * quantity))
             .filter(|cost| cost.is_finite() && *cost > 0.0);
-        // 국내 잔고 TR은 같은 종목을 여러 행으로 반환할 수 있다.
+        // 신용·현금 잔고나 일반·소수점 잔고가 종목별 여러 행으로 반환될 수 있다.
         positions
             .entry(ticker.clone())
             .and_modify(|position| {
@@ -627,7 +705,7 @@ fn kiwoom_holdings(rows: Vec<Value>, us: bool) -> Result<Vec<ParsedHolding>> {
                     .map(|(left, right)| left + right);
             })
             .or_insert_with(|| Position {
-                name: string(&row, name_key).unwrap_or(&ticker).to_owned(),
+                name: string(&row, fields.name).unwrap_or(&ticker).to_owned(),
                 quantity,
                 value,
                 purchase,
@@ -783,6 +861,35 @@ mod tests {
     use super::*;
     use crate::{db, ops};
     use serde_json::json;
+
+    #[test]
+    fn ls_uses_trade_date_quantities_and_combines_fractional_shares_in_usd() -> Result<()> {
+        let domestic = ls_holdings(
+            vec![json!({
+                "IsuNo":"A005930","IsuNm":"삼성전자","BnsBaseBalQty":1,"BalQty":0,
+                "BalEvalAmt":82700,"PchsAmt":60000
+            })],
+            false,
+        )?;
+        assert_eq!(domestic[0].symbol.as_deref(), Some("005930"));
+        assert_eq!(domestic[0].quantity, Some(1.0));
+        assert_eq!(domestic[0].market_value, 82700.0);
+        let overseas = ls_holdings(
+            vec![
+                json!({"CrcyCode":"USD","ShtnIsuNo":"TSLA","AstkBalQty":"2.0","FcurrBuyAmt":"400.00",
+                    "FcurrEvalAmt":"500.00","PchsAmt":574000}),
+                json!({"CrcyCode":"USD","ShtnIsuNo":"TSLA","AstkBalQty":"0.25","FcurrBuyAmt":"50.00",
+                    "OvrsScrtsCurpri":"250.00","PchsAmt":71750}),
+            ],
+            true,
+        )?;
+        assert_eq!(overseas.len(), 1);
+        assert_eq!(overseas[0].currency, "USD");
+        assert_eq!(overseas[0].quantity, Some(2.25));
+        assert_eq!(overseas[0].market_value, 562.5);
+        assert_eq!(overseas[0].purchase_amount, Some(450.0));
+        Ok(())
+    }
 
     #[tokio::test]
     async fn toss_snapshot_preserves_cash_and_foreign_positions_outside_the_api() -> Result<()> {
