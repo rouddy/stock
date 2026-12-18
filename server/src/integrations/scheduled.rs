@@ -359,14 +359,7 @@ async fn refresh_quotes(jobs: &mut [Job], prices: &mut market::Prices) {
                 continue;
             }
         };
-        for target in remaining
-            .iter()
-            .filter(|target| target.supported_by(provider))
-        {
-            if let Ok(price) = client.fetch(target).await {
-                prices.insert(target.clone(), price);
-            }
-        }
+        prices.extend(client.fetch_many(&remaining).await);
         remaining.retain(|target| !prices.contains_key(target));
     }
 

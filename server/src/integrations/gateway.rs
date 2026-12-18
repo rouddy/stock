@@ -1,5 +1,5 @@
 //! 증권사와 환율 API 전용 내부 조회기. 원장 데이터베이스에 연결하지 않는다.
-use super::{Fields, kis, kiwoom, market};
+use super::{Fields, kis, kiwoom, market, toss};
 use crate::{
     envelope::PrivateKey,
     kb::Kb,
@@ -48,7 +48,7 @@ impl ApiErrorKind {
 impl std::fmt::Display for ApiErrorKind {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter.write_str(match self {
-            Self::AccountMismatch => "키움증권 API 키에 연결된 계좌번호와 일치하지 않습니다",
+            Self::AccountMismatch => "입력한 계좌번호를 증권사 API에서 확인할 수 없습니다",
             _ => self.code(),
         })
     }
@@ -79,6 +79,7 @@ impl Lookup {
                 &["app_key", "app_secret"]
             }
             ("koreaexim" | "hana", "fx") => &["api_key"],
+            (toss::PROVIDER, toss::PROVIDER) => toss::KEY_FIELDS,
             _ => return Err(anyhow!("지원하지 않는 조회입니다")),
         };
         ensure!(
@@ -155,6 +156,13 @@ impl Gateway {
                     .lookup(&job.fields, inquiry)
                     .await
                     .map_err(|error| ("kiwoom_lookup", error))
+            }
+            (toss::PROVIDER, toss::PROVIDER) => {
+                let inquiry = serde_json::from_value(job.input)
+                    .map_err(|error| ("request_validation", error.into()))?;
+                toss::lookup(&job.fields, inquiry)
+                    .await
+                    .map_err(|error| ("toss_lookup", error))
             }
             ("koreaexim" | "hana", "fx") => market::rates(&job.provider, &job.fields)
                 .await

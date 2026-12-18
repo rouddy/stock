@@ -8,7 +8,7 @@ use serde_json::Value;
 use super::{
     Fields, kis, kiwoom, kst,
     market::{Prices, holding_price, kb_domestic_price, number, remember_holding_prices},
-    sealed_credentials,
+    sealed_credentials, toss,
 };
 use crate::{
     family::Store,
@@ -81,6 +81,10 @@ async fn apply_account(store: &Store, snapshot: &AccountSnapshot) -> Result<Vec<
             &["키움증권", "Kiwoom Securities", "Kiwoom Securities OpenAPI"],
             "키움증권 계좌번호 10자리를 원장에 등록하세요",
         ),
+        toss::PROVIDER => (
+            &["토스증권", "Toss Securities"],
+            "토스증권 계좌번호를 원장에 등록하세요",
+        ),
         _ => (
             &[
                 "한국투자증권",
@@ -129,19 +133,25 @@ async fn apply_account(store: &Store, snapshot: &AccountSnapshot) -> Result<Vec<
             };
             covered
                 && stock.is_some_and(|stock| {
-                    let is_stock = if matches!(snapshot.provider, "kb" | kiwoom::PROVIDER) {
-                        stock.asset_class != "cash"
-                    } else {
-                        stock.asset_class == model::EQUITY
-                    };
+                    let is_stock =
+                        if matches!(snapshot.provider, "kb" | kiwoom::PROVIDER | toss::PROVIDER) {
+                            stock.asset_class != "cash"
+                        } else {
+                            stock.asset_class == model::EQUITY
+                        };
                     is_stock
-                        && stock.symbol.as_deref().is_some_and(|symbol| {
-                            if snapshot.provider == kiwoom::PROVIDER {
-                                super::market::is_kiwoom_stock(symbol, &old.currency)
-                            } else {
-                                super::market::is_quote_symbol(symbol)
-                            }
-                        })
+                        && stock
+                            .symbol
+                            .as_deref()
+                            .is_some_and(|symbol| match snapshot.provider {
+                                kiwoom::PROVIDER => {
+                                    super::market::is_kiwoom_stock(symbol, &old.currency)
+                                }
+                                toss::PROVIDER => {
+                                    super::market::is_toss_stock(symbol, &old.currency)
+                                }
+                                _ => super::market::is_quote_symbol(symbol),
+                            })
                 })
         },
     )
@@ -309,6 +319,7 @@ fn account_error(error: &anyhow::Error) -> anyhow::Error {
         || message == "KB Open API 키에 연결된 계좌를 먼저 원장에 등록하세요"
         || message == "한국투자증권 계좌번호 10자리를 원장에 등록하세요"
         || message == "키움증권 계좌번호 10자리를 원장에 등록하세요"
+        || message == "토스증권 계좌번호를 원장에 등록하세요"
     {
         return anyhow::anyhow!("{message}");
     }
@@ -368,6 +379,25 @@ pub(super) async fn sync(
         let account = kb_holdings(store, &fields, prices.as_deref()).await?;
         return Ok(apply_snapshot(store, account, prices, defer_missing_fx).await);
     }
+    if provider == toss::PROVIDER {
+        let key = toss::account_number(fields.get("account_number").map_or("", String::as_str))?;
+        let response = toss::query(
+            store,
+            &fields,
+            toss::Inquiry::Holdings {
+                account: key.clone(),
+            },
+        )
+        .await?;
+        let snapshot = AccountSnapshot {
+            provider: toss::PROVIDER,
+            key,
+            domestic: true,
+            overseas: true,
+            holdings: toss_holdings(&response)?,
+        };
+        return Ok(apply_snapshot(store, snapshot, prices, defer_missing_fx).await);
+    }
     let (provider, key, response) = match provider {
         kis::PROVIDER => {
             let account = kis::Account::from_fields(&fields)?;
@@ -414,6 +444,78 @@ pub(super) async fn sync(
     let mut result = apply_snapshot(store, snapshot, prices, defer_missing_fx).await;
     result.errors.extend(errors);
     Ok(result)
+}
+
+fn toss_holdings(data: &Value) -> Result<Vec<ParsedHolding>> {
+    let items = data["items"]
+        .as_array()
+        .context("토스증권 보유종목 목록이 없습니다")?;
+    let mut holdings = Vec::new();
+    let mut seen = HashSet::new();
+    for row in items {
+        let currency = match string(row, "marketCountry")
+            .context("토스증권 보유종목 시장 정보가 없습니다")?
+        {
+            "KR" => "KRW",
+            "US" => "USD",
+            _ => continue,
+        };
+        ensure!(
+            row["currency"] == currency,
+            "토스증권 보유종목 거래 통화가 일치하지 않습니다"
+        );
+        let quantity = number(&row["quantity"])
+            .filter(|value| *value >= 0.0)
+            .context("토스증권 보유 수량이 올바르지 않습니다")?;
+        if quantity == 0.0 {
+            continue;
+        }
+        let code = string(row, "symbol")
+            .context("토스증권 종목코드가 없습니다")?
+            .to_ascii_uppercase();
+        ensure!(
+            toss::is_symbol(&code) && (currency != "KRW" || kiwoom::is_domestic_symbol(&code)),
+            "토스증권 종목코드가 올바르지 않습니다"
+        );
+        ensure!(
+            seen.insert((code.clone(), currency)),
+            "토스증권 잔고에 중복 종목이 있습니다"
+        );
+        let price = number(&row["lastPrice"])
+            .filter(|value| *value >= 0.0)
+            .context("토스증권 현재가가 올바르지 않습니다")?;
+        let market_value = quantity * price;
+        ensure!(
+            market_value.is_finite(),
+            "토스증권 평가액이 올바르지 않습니다"
+        );
+        let cost_basis = number(&row["averagePurchasePrice"]).filter(|value| *value >= 0.0);
+        let purchase_amount = number(&row["marketValue"]["purchaseAmount"])
+            .filter(|value| *value >= 0.0)
+            .or_else(|| {
+                cost_basis
+                    .map(|value| value * quantity)
+                    .filter(|value| value.is_finite())
+            });
+        holdings.push(ParsedHolding {
+            name: string(row, "name").unwrap_or(&code).to_owned(),
+            symbol: Some(code),
+            currency: currency.into(),
+            quantity: Some(quantity),
+            price: Some(price),
+            market_value,
+            cost_basis,
+            purchase_amount,
+            unrealized_gain: number(&row["profitLoss"]["amount"]),
+            return_rate: number(&row["profitLoss"]["rate"])
+                .map(|value| value * 100.0)
+                .filter(|value| value.is_finite()),
+            asset_class: None,
+            sector_name: None,
+            strategy_tags: Vec::new(),
+        });
+    }
+    Ok(holdings)
 }
 
 fn checked_rows(
@@ -681,6 +783,70 @@ mod tests {
     use super::*;
     use crate::{db, ops};
     use serde_json::json;
+
+    #[tokio::test]
+    async fn toss_snapshot_preserves_cash_and_foreign_positions_outside_the_api() -> Result<()> {
+        let folder = tempfile::tempdir()?;
+        let path = folder.path().join("integration.db");
+        let store = Store::new(db::connect(&path).await?, &path);
+        ops::upsert_accounts(
+            &store.db,
+            vec![ops::AccountInput {
+                company: Some("토스증권".into()),
+                account_number: Some("012-34567890".into()),
+                account_type: Some("general".into()),
+                ..Default::default()
+            }],
+        )
+        .await?;
+        super::super::market::save_fx(
+            &store,
+            BTreeMap::from([("USD".into(), 1400.0), ("JPY".into(), 9.0)]),
+        )
+        .await?;
+        let mut holdings = toss_holdings(&json!({"items":[
+            {"symbol":"005930","name":"삼성전자","marketCountry":"KR","currency":"KRW","quantity":"2","lastPrice":"75000"},
+            {"symbol":"AAPL","name":"애플","marketCountry":"US","currency":"USD","quantity":"0.5","lastPrice":"220",
+             "averagePurchasePrice":"200","marketValue":{"purchaseAmount":"100"},"profitLoss":{"amount":"10","rate":"0.10"}}
+        ]}))?;
+        assert_eq!(holdings[1].quantity, Some(0.5));
+        assert_eq!(holdings[1].market_value, 110.0);
+        assert_eq!(holdings[1].return_rate, Some(10.0));
+        holdings.push(ParsedHolding {
+            name: "닌텐도".into(),
+            symbol: Some("7974.T".into()),
+            currency: "JPY".into(),
+            ..holdings[1].clone()
+        });
+        holdings.push(ParsedHolding {
+            name: "예수금".into(),
+            symbol: None,
+            asset_class: Some("cash".into()),
+            ..holdings[1].clone()
+        });
+        let mut snapshot = AccountSnapshot {
+            provider: toss::PROVIDER,
+            key: "01234567890".into(),
+            domestic: true,
+            overseas: true,
+            holdings,
+        };
+        apply_account(&store, &snapshot).await?;
+        assert_eq!(model::load_holdings(&store.db).await?.len(), 4);
+        assert!(toss_holdings(&json!({"items":null})).is_err());
+        snapshot.holdings = toss_holdings(&json!({"items":[]}))?;
+        apply_account(&store, &snapshot).await?;
+        let holdings = model::load_holdings(&store.db).await?;
+        let stocks = model::load_stocks(&store.db).await?;
+        assert_eq!(holdings.len(), 2);
+        assert!(holdings.iter().any(|holding| holding.currency == "JPY"));
+        assert!(holdings.iter().any(|holding| {
+            stocks
+                .iter()
+                .any(|stock| stock.id == holding.stock_id && stock.asset_class == "cash")
+        }));
+        Ok(())
+    }
 
     #[tokio::test]
     async fn kiwoom_combines_lots_and_replaces_only_covered_markets() -> Result<()> {

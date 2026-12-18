@@ -22,7 +22,7 @@ pub fn enabled() -> bool {
 }
 
 pub fn secret(field: &str) -> bool {
-    matches!(field, "app_key" | "app_secret" | "api_key")
+    matches!(field, "app_key" | "app_secret" | "api_key" | "client_id" | "client_secret")
 }
 
 pub struct PublicKey {
@@ -200,7 +200,7 @@ pub async fn migrate(db: &DatabaseConnection, config: &AppConfig) -> Result<()> 
         );
         let query = "SELECT 1 FROM portfolio_kb_connection WHERE substr(sealed,1,11)=?
             UNION ALL SELECT 1 FROM integration_connections
-            WHERE provider IN ('kb','koreaexim','hana','kis','kiwoom_rest') AND substr(sealed,1,11)=? LIMIT 1";
+            WHERE provider IN ('kb','koreaexim','hana','kis','kiwoom_rest','toss') AND substr(sealed,1,11)=? LIMIT 1";
         ensure!(
             db.query_one_raw(sql(
                 db,
@@ -223,7 +223,7 @@ pub async fn migrate(db: &DatabaseConnection, config: &AppConfig) -> Result<()> 
         "SELECT p.id,u.portfolio_key FROM portfolios p LEFT JOIN users u ON u.id=p.user_id
         WHERE EXISTS (SELECT 1 FROM portfolio_kb_connection k WHERE k.portfolio_id=p.id)
         OR EXISTS (SELECT 1 FROM integration_connections c WHERE c.portfolio_id=p.id
-                   AND c.provider IN ('kb','koreaexim','hana','kis','kiwoom_rest'))";
+                   AND c.provider IN ('kb','koreaexim','hana','kis','kiwoom_rest','toss'))";
     let rows = txn.query_all_raw(sql(db, portfolios, [])).await?;
     for row in rows {
         let id: i64 = row.try_get_by_index(0)?;
@@ -240,7 +240,7 @@ pub async fn migrate(db: &DatabaseConnection, config: &AppConfig) -> Result<()> 
         // KB 키를 먼저 이관해 계좌에 저장된 연결 해시도 같은 트랜잭션에서 교체한다.
         let query = "SELECT '' AS provider,sealed FROM portfolio_kb_connection WHERE portfolio_id=?
             UNION ALL SELECT provider,sealed FROM integration_connections
-            WHERE portfolio_id=? AND provider IN ('kb','koreaexim','hana','kis','kiwoom_rest') ORDER BY provider";
+            WHERE portfolio_id=? AND provider IN ('kb','koreaexim','hana','kis','kiwoom_rest','toss') ORDER BY provider";
         let records = txn
             .query_all_raw(sql(db, query, [id.into(), id.into()]))
             .await?;

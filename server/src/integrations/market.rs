@@ -1,6 +1,6 @@
 //! 각 공급자의 환율과 시세를 원장 기준 통화 단위로 변환한다.
 use std::{
-    collections::{BTreeMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashSet},
     time::Duration,
 };
 
@@ -16,7 +16,7 @@ use serde_json::Value;
 #[cfg(test)]
 use serde_json::json;
 
-use super::{ApiErrorKind, Fields, credentials, kis, kiwoom, kst, tokens::api_keys, worker};
+use super::{ApiErrorKind, Fields, credentials, kis, kiwoom, kst, tokens::api_keys, toss, worker};
 use crate::{
     entity::{holding, settings},
     family::Store,
@@ -256,11 +256,11 @@ pub(super) async fn rates(provider: &str, keys: &Fields) -> Result<BTreeMap<Stri
 pub(super) type FxRates = BTreeMap<String, f64>;
 
 pub(super) async fn fx_configured(store: &Store, provider: &str) -> Result<bool> {
-    if provider == "kb" {
-        Ok(crate::kb::Kb::status(&store.db).await?["configured"] == true)
-    } else {
-        Ok(credentials(store, provider).await?.contains_key("api_key"))
-    }
+    Ok(match provider {
+        "kb" => crate::kb::Kb::status(&store.db).await?["configured"] == true,
+        toss::PROVIDER => toss::keys(&credentials(store, provider).await?).is_ok(),
+        _ => credentials(store, provider).await?.contains_key("api_key"),
+    })
 }
 
 pub(super) async fn fetch_fx(store: &Store, provider: &str) -> Result<FxRates> {
@@ -279,6 +279,10 @@ pub(super) async fn fetch_fx(store: &Store, provider: &str) -> Result<FxRates> {
                 )
                 .await?;
             parse_kb_fx(&result["data"])?
+        }
+        toss::PROVIDER => {
+            let keys = credentials(store, provider).await?;
+            serde_json::from_value(toss::query(store, &keys, toss::Inquiry::ExchangeRate).await?)?
         }
         _ => {
             let keys = credentials(store, provider).await?;
@@ -330,7 +334,7 @@ fn target(symbol: &str) -> Option<QuoteTarget> {
         _ if symbol.len() == 6 && symbol.as_bytes()[0].is_ascii_digit() => {
             (symbol, &["KRX"], "KRW")
         }
-        _ if symbol.split('.').all(|s| {
+        _ if symbol.split(['.', '-']).all(|s| {
             !s.is_empty() && s.bytes().all(|c| c.is_ascii_alphabetic()) && s.len() <= 5
         }) =>
         {
@@ -363,10 +367,21 @@ pub(super) fn is_kiwoom_stock(symbol: &str, currency: &str) -> bool {
     }
 }
 
+pub(super) fn is_toss_stock(symbol: &str, currency: &str) -> bool {
+    target(symbol)
+        .is_some_and(|target| target.currency == currency && target.supported_by(toss::PROVIDER))
+}
+
 impl QuoteTarget {
     pub(super) fn supported_by(&self, provider: &str) -> bool {
-        provider != kiwoom::PROVIDER
-            || self.exchanges.iter().any(|exchange| kiwoom::is_quote_exchange(exchange))
+        match provider {
+            kiwoom::PROVIDER => self
+                .exchanges
+                .iter()
+                .any(|exchange| kiwoom::is_quote_exchange(exchange)),
+            toss::PROVIDER => matches!(self.currency, "KRW" | "USD") && toss::is_symbol(&self.symbol),
+            _ => true,
+        }
     }
 
     async fn quote(&self, store: &Store) -> Result<f64> {
@@ -436,12 +451,73 @@ impl<'a> QuoteClient<'a> {
                 let fields = credentials(store, provider).await?;
                 (provider, Some(api_keys(&fields, name)?))
             }
+            toss::PROVIDER => {
+                let fields = credentials(store, provider).await?;
+                (toss::PROVIDER, Some(toss::keys(&fields)?))
+            }
             _ => bail!("현재가 조회 API를 확인하세요"),
         };
         Ok(Self { store, provider, keys })
     }
 
-    pub(super) async fn fetch(&self, target: &QuoteTarget) -> Result<Price> {
+    pub(super) async fn fetch_many(&self, targets: &BTreeSet<QuoteTarget>) -> Prices {
+        let targets: Vec<_> = targets
+            .iter()
+            .filter(|target| target.supported_by(self.provider))
+            .collect();
+        if self.provider == toss::PROVIDER {
+            return self.fetch_toss_quotes(&targets).await;
+        }
+        let mut prices = Prices::new();
+        for target in targets {
+            if let Ok(price) = self.fetch(target).await {
+                prices.insert(target.clone(), price);
+            }
+        }
+        prices
+    }
+
+    async fn fetch_toss_quotes(&self, targets: &[&QuoteTarget]) -> Prices {
+        let keys = self.keys.as_ref().expect("토스증권 인증 정보");
+        let symbols: Vec<_> = targets
+            .iter()
+            .map(|target| &target.symbol)
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .cloned()
+            .collect();
+        let mut quoted: BTreeMap<String, BTreeMap<String, Price>> = BTreeMap::new();
+        for batch in symbols.chunks(toss::QUOTE_LIMIT) {
+            let inquiry = toss::Inquiry::Quotes { symbols: batch.to_vec() };
+            let response = toss::query(self.store, keys, inquiry).await;
+            if let Ok(value) = response
+                && let Ok(quotes) = serde_json::from_value::<Vec<toss::Quote>>(value)
+            {
+                for quote in quotes {
+                    if batch.binary_search(&quote.symbol).is_ok()
+                        && let Ok(value) = quote.last_price.parse::<f64>()
+                        && value.is_finite()
+                        && value > 0.0
+                    {
+                        quoted.entry(quote.symbol).or_default().insert(
+                            quote.currency,
+                            Price { value, source: toss::PROVIDER },
+                        );
+                    }
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(70)).await;
+        }
+        targets
+            .iter()
+            .filter_map(|&target| {
+                let price = quoted.get(&target.symbol)?.get(target.currency)?;
+                Some((target.clone(), *price))
+            })
+            .collect()
+    }
+
+    async fn fetch(&self, target: &QuoteTarget) -> Result<Price> {
         if let Some(keys) = &self.keys {
             let mut last = None;
             for &exchange in target.exchanges {
@@ -558,28 +634,15 @@ pub(super) async fn pending_quotes(
 }
 
 pub(super) async fn sync_quotes(store: &Store, provider: &str) -> Result<(usize, usize)> {
-    let stocks = model::load_stocks(&store.db).await?;
+    let priced_holding_ids = HashSet::new();
+    let (mut stocks, invalid) = pending_quotes(store, &priced_holding_ids).await?;
     let client = QuoteClient::new(store, provider).await?;
-    let mut prices = Vec::new();
-    let mut failed = 0;
-    for stock in stocks {
-        if stock.asset_class == "cash" {
-            continue;
-        }
-        let Some(symbol) = stock.symbol else { continue };
-        let Some(stock) = QuotedStock::new(stock.id, symbol) else {
-            failed += 1;
-            continue;
-        };
-        if !stock.target.supported_by(provider) {
-            continue;
-        }
-        match client.fetch(&stock.target).await {
-            Ok(price) => prices.push((stock, price)),
-            Err(_) => failed += 1,
-        }
-    }
-    Ok((save_quotes(store, &prices, &HashSet::new()).await?, failed))
+    stocks.retain(|stock| stock.target.supported_by(provider));
+    let targets = stocks.iter().map(|stock| stock.target.clone()).collect();
+    let prices = client.fetch_many(&targets).await;
+    let failed = invalid + stocks.iter().filter(|stock| !prices.contains_key(&stock.target)).count();
+    let saved = save_shared_quotes(store, stocks, &prices, &priced_holding_ids).await?;
+    Ok((saved, failed))
 }
 
 pub(super) async fn save_shared_quotes(

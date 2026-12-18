@@ -39,13 +39,21 @@ impl TokenCache {
 }
 
 pub(super) fn api_keys(fields: &Fields, broker: &str) -> Result<Fields> {
-    ["app_key", "app_secret"]
-        .into_iter()
-        .map(|name| {
+    select_fields(
+        fields,
+        &["app_key", "app_secret"],
+        &format!("{broker} App Key와 App Secret을 등록하세요"),
+    )
+}
+
+pub(super) fn select_fields(fields: &Fields, names: &[&str], missing: &str) -> Result<Fields> {
+    names
+        .iter()
+        .map(|&name| {
             let value = fields
                 .get(name)
                 .cloned()
-                .with_context(|| format!("{broker} App Key와 App Secret을 등록하세요"))?;
+                .with_context(|| missing.to_owned())?;
             Ok((name.to_owned(), value))
         })
         .collect()
