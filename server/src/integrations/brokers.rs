@@ -6,7 +6,7 @@ use chrono::Utc;
 use serde_json::Value;
 
 use super::{
-    Fields, kst,
+    Fields, kis, kst,
     market::{Prices, holding_price, kb_domestic_price, number, remember_holding_prices},
     sealed_credentials,
 };
@@ -56,22 +56,39 @@ fn currency_name(name: &str) -> Option<&str> {
 }
 
 struct AccountSnapshot {
+    provider: &'static str,
     key: String,
+    domestic: bool,
+    overseas: bool,
     holdings: Vec<ParsedHolding>,
 }
 
 async fn apply_account(store: &Store, snapshot: &AccountSnapshot) -> Result<Vec<i64>> {
     let txn = store.db.begin_write().await?;
     let accounts = model::load_accounts(&txn).await?;
+    let companies: &[_] = if snapshot.provider == "kb" {
+        &["KB증권", "KB Securities"]
+    } else {
+        &[
+            "한국투자증권",
+            "한국투자",
+            "한투",
+            "Korea Investment & Securities",
+        ]
+    };
     let mut matches = accounts.iter().filter(|account| {
-        ["KB증권", "KB Securities"]
+        companies
             .iter()
             .any(|company| account.company.trim().eq_ignore_ascii_case(company))
             && account_key(&account.account_number).as_deref() == Some(snapshot.key.as_str())
     });
-    let account = matches
-        .next()
-        .context("KB Open API 키에 연결된 계좌를 먼저 원장에 등록하세요")?;
+    let account = matches.next().with_context(|| {
+        if snapshot.provider == "kb" {
+            "KB Open API 키에 연결된 계좌를 먼저 원장에 등록하세요"
+        } else {
+            "한국투자증권 계좌번호 10자리를 원장에 등록하세요"
+        }
+    })?;
     ensure!(
         matches.next().is_none(),
         "계좌번호가 중복 등록되어 있습니다"
@@ -94,15 +111,26 @@ async fn apply_account(store: &Store, snapshot: &AccountSnapshot) -> Result<Vec<
             ..Default::default()
         },
         SnapshotTime::AtApply,
-        // KB API는 예수금과 별도 금융상품을 포함한 계좌 전체를 반환하지 않는다.
-        |_, stock| {
-            stock.is_some_and(|stock| {
-                stock.asset_class != "cash"
-                    && stock
-                        .symbol
-                        .as_deref()
-                        .is_some_and(super::market::is_quote_symbol)
-            })
+        // 조회에 성공한 시장의 주식만 교체한다.
+        |old, stock| {
+            let covered = if old.currency == "KRW" {
+                snapshot.domestic
+            } else {
+                snapshot.overseas
+            };
+            covered
+                && stock.is_some_and(|stock| {
+                    let is_stock = if snapshot.provider == "kb" {
+                        stock.asset_class != "cash"
+                    } else {
+                        stock.asset_class == model::EQUITY
+                    };
+                    is_stock
+                        && stock
+                            .symbol
+                            .as_deref()
+                            .is_some_and(super::market::is_quote_symbol)
+                })
         },
     )
     .await;
@@ -252,7 +280,10 @@ async fn kb_holdings(
         }
     }
     Ok(AccountSnapshot {
+        provider: "kb",
         key: account,
+        domestic: true,
+        overseas: true,
         holdings,
     })
 }
@@ -264,6 +295,7 @@ fn account_error(error: &anyhow::Error) -> anyhow::Error {
     let message = error.to_string();
     if message == "계좌번호가 중복 등록되어 있습니다"
         || message == "KB Open API 키에 연결된 계좌를 먼저 원장에 등록하세요"
+        || message == "한국투자증권 계좌번호 10자리를 원장에 등록하세요"
     {
         return anyhow::anyhow!("{message}");
     }
@@ -311,15 +343,153 @@ impl SyncResult {
 
 pub(super) async fn sync(
     store: &Store,
+    provider: &str,
     prices: Option<&mut Prices>,
     defer_missing_fx: bool,
 ) -> Result<SyncResult> {
-    let sealed = sealed_credentials(store, "kb")
+    let sealed = sealed_credentials(store, provider)
         .await?
-        .context("KB증권 연동을 먼저 저장하세요")?;
-    let fields = store.kb.unpack(store.db.id, "kb", &sealed)?;
-    let account = kb_holdings(store, &fields, prices.as_deref()).await?;
-    Ok(apply_snapshot(store, account, prices, defer_missing_fx).await)
+        .context("증권사 연동을 먼저 저장하세요")?;
+    let fields = store.kb.unpack(store.db.id, provider, &sealed)?;
+    if provider == "kb" {
+        let account = kb_holdings(store, &fields, prices.as_deref()).await?;
+        return Ok(apply_snapshot(store, account, prices, defer_missing_fx).await);
+    }
+    let account = kis::Account::from_fields(&fields)?;
+    let key = account.full_number();
+    let response: kis::Balances = serde_json::from_value(
+        kis::query(store, &fields, kis::Inquiry::Balances { account }).await?,
+    )?;
+    let mut errors = Vec::new();
+    let domestic = checked_kis_rows(response.domestic, false, &mut errors);
+    let overseas = checked_kis_rows(response.overseas, true, &mut errors);
+    if domestic.is_none() && overseas.is_none() {
+        return Ok(SyncResult {
+            errors,
+            ..Default::default()
+        });
+    }
+    let snapshot = AccountSnapshot {
+        provider: kis::PROVIDER,
+        key,
+        domestic: domestic.is_some(),
+        overseas: overseas.is_some(),
+        holdings: domestic
+            .into_iter()
+            .flatten()
+            .chain(overseas.into_iter().flatten())
+            .collect(),
+    };
+    let mut result = apply_snapshot(store, snapshot, prices, defer_missing_fx).await;
+    result.errors.extend(errors);
+    Ok(result)
+}
+
+fn checked_kis_rows(
+    rows: Option<Vec<Value>>,
+    overseas: bool,
+    errors: &mut Vec<String>,
+) -> Option<Vec<ParsedHolding>> {
+    let market = if overseas { "해외" } else { "국내" };
+    let Some(rows) = rows else {
+        errors.push(format!("한국투자증권 {market} 잔고를 조회할 수 없습니다"));
+        return None;
+    };
+    match kis_holdings(rows, overseas) {
+        Ok(holdings) => Some(holdings),
+        Err(error) => {
+            errors.push(format!("한국투자증권 {market} 잔고 · {error}"));
+            None
+        }
+    }
+}
+
+fn kis_holdings(rows: Vec<Value>, overseas: bool) -> Result<Vec<ParsedHolding>> {
+    let (quantity_key, price_key, amount_key, average_key, cost_key) = if overseas {
+        (
+            "cblc_qty13",
+            "ovrs_now_pric1",
+            "frcr_evlu_amt2",
+            "avg_unpr3",
+            "frcr_pchs_amt",
+        )
+    } else {
+        ("hldg_qty", "prpr", "evlu_amt", "pchs_avg_pric", "pchs_amt")
+    };
+    let mut holdings = Vec::new();
+    let mut seen = HashSet::new();
+    for row in rows {
+        let quantity = number(&row[quantity_key])
+            .filter(|quantity| *quantity >= 0.0)
+            .context("보유 수량이 올바르지 않습니다")?;
+        if quantity == 0.0 {
+            continue;
+        }
+        let code = symbol(string(&row, "pdno").context("종목코드가 없습니다")?);
+        let ticker = if overseas {
+            let suffix = match string(&row, "ovrs_excg_cd") {
+                Some("SEHK" | "HKS") => Some("HK"),
+                Some("SHAA" | "SHS") => Some("SS"),
+                Some("SZAA" | "SZS") => Some("SZ"),
+                Some("TKSE" | "TSE") => Some("T"),
+                Some("HASE" | "HNX") => Some("HNX"),
+                Some("VNSE" | "HSX") => Some("HSX"),
+                _ => None,
+            };
+            suffix.map_or_else(|| code.clone(), |suffix| format!("{code}.{suffix}"))
+        } else {
+            code.clone()
+        };
+        let currency = if overseas {
+            crate::ops::normalize_currency(
+                string(&row, "buy_crcy_cd").context("거래 통화가 없습니다")?,
+            )?
+        } else {
+            "KRW".into()
+        };
+        ensure!(
+            !overseas || currency != "KRW",
+            "해외주식 거래 통화가 올바르지 않습니다"
+        );
+        ensure!(
+            seen.insert((ticker.clone(), currency.clone())),
+            "같은 종목이 잔고에 중복 반환되었습니다"
+        );
+        let price = number(&row[price_key])
+            .filter(|price| *price >= 0.0)
+            .or_else(|| {
+                number(&row[amount_key])
+                    .filter(|amount| *amount >= 0.0)
+                    .map(|amount| amount / quantity)
+            })
+            .filter(|price| price.is_finite())
+            .context("현재가 또는 평가액이 없습니다")?;
+        let market_value = quantity * price;
+        ensure!(market_value.is_finite(), "평가액이 올바르지 않습니다");
+        let basis = number(&row[average_key]).filter(|value| *value > 0.0);
+        let purchase = number(&row[cost_key])
+            .filter(|value| *value > 0.0)
+            .or_else(|| basis.map(|value| value * quantity));
+        holdings.push(ParsedHolding {
+            name: string(&row, "prdt_name")
+                .or_else(|| string(&row, "ovrs_item_name"))
+                .unwrap_or(&code)
+                .to_owned(),
+            symbol: Some(ticker),
+            currency,
+            quantity: Some(quantity),
+            price: Some(price),
+            market_value,
+            cost_basis: basis,
+            purchase_amount: purchase,
+            unrealized_gain: purchase.map(|value| market_value - value),
+            return_rate: purchase.map(|value| (market_value / value - 1.0) * 100.0),
+            asset_class: None,
+            sector_name: None,
+            strategy_tags: Vec::new(),
+        });
+    }
+    Ok(holdings)
 }
 
 async fn apply_snapshot(
@@ -337,7 +507,7 @@ async fn apply_snapshot(
     if let Some(prices) = prices
         && (applied.is_ok() || deferred)
     {
-        remember_holding_prices(prices, &account.holdings);
+        remember_holding_prices(prices, account.provider, &account.holdings);
     }
     if deferred {
         result.pending = Some(account);
@@ -354,12 +524,64 @@ mod tests {
     use std::collections::BTreeMap;
 
     #[tokio::test]
+    async fn kis_snapshot_preserves_holdings_in_the_unavailable_market() -> Result<()> {
+        let folder = tempfile::tempdir()?;
+        let path = folder.path().join("integration.db");
+        let store = Store::new(db::connect(&path).await?, &path);
+        ops::upsert_accounts(
+            &store.db,
+            vec![ops::AccountInput {
+                company: Some("한국투자증권".into()),
+                account_number: Some("12345678-01".into()),
+                account_type: Some("general".into()),
+                ..Default::default()
+            }],
+        )
+        .await?;
+        super::super::market::save_fx(&store, BTreeMap::from([("USD".into(), 1400.0)])).await?;
+        let domestic = kis_holdings(
+            vec![serde_json::json!({
+                "pdno":"005930","prdt_name":"삼성전자","hldg_qty":"2","prpr":"60000","pchs_amt":"110000"
+            })],
+            false,
+        )?;
+        let overseas = kis_holdings(
+            vec![serde_json::json!({
+                "pdno":"AAPL","buy_crcy_cd":"USD","ovrs_excg_cd":"NASD","cblc_qty13":"0.25",
+                "ovrs_now_pric1":"180","frcr_pchs_amt":"40"
+            })],
+            true,
+        )?;
+        assert_eq!(overseas[0].quantity, Some(0.25));
+        assert_eq!(overseas[0].market_value, 45.0);
+        let mut snapshot = AccountSnapshot {
+            provider: kis::PROVIDER,
+            key: "1234567801".into(),
+            domestic: true,
+            overseas: true,
+            holdings: domestic.into_iter().chain(overseas).collect(),
+        };
+        assert_eq!(apply_account(&store, &snapshot).await?.len(), 2);
+        snapshot.holdings.clear();
+        snapshot.overseas = false;
+        apply_account(&store, &snapshot).await?;
+        let rows = model::load_holdings(&store.db).await?;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].currency, "USD");
+        assert_eq!(rows[0].market_value, 45.0);
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn account_waits_for_missing_fx_without_refetching() {
         let folder = tempfile::tempdir().unwrap();
         let path = folder.path().join("integration.db");
         let store = Store::new(db::connect(&path).await.unwrap(), &path);
         let account = AccountSnapshot {
+            provider: "kb",
             key: "111111".into(),
+            domestic: true,
+            overseas: true,
             holdings: vec![ParsedHolding {
                 name: "NVIDIA".into(),
                 symbol: Some("NVDA".into()),

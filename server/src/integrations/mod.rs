@@ -1,10 +1,12 @@
 //! 원장별 연결 설정과 자동·수동 동기화.
 mod brokers;
 mod gateway;
+mod kis;
 mod market;
 mod scheduled;
 pub(crate) mod worker;
 pub use gateway::serve;
+pub(crate) use kis::Api as KisApi;
 pub(crate) use gateway::{ApiErrorKind, ApiLookupResult};
 
 use std::{collections::BTreeMap, sync::Arc, time::Duration};
@@ -22,6 +24,7 @@ use crate::{
 };
 
 const FX_SOURCES: &[&str] = &["koreaexim", "hana", "kb"];
+const QUOTE_SOURCES: &[&str] = &["kb", kis::PROVIDER];
 #[derive(Clone, Deserialize, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Schedule {
@@ -61,6 +64,7 @@ fn allowed_fields(provider: &str) -> Option<&'static [&'static str]> {
     Some(match provider {
         "koreaexim" | "hana" => &["api_key"],
         "kb" => &["account_number"],
+        kis::PROVIDER => &["app_key", "app_secret", "account_number", "product_code"],
         _ => return None,
     })
 }
@@ -81,7 +85,7 @@ async fn load_schedule(store: &Store) -> Result<SavedSchedule> {
         schedule: Schedule {
             interval_hours: row.try_get_by_index::<i32>(0)?.try_into()?,
             fx_provider: row.try_get_by_index::<Option<String>>(1)?.filter(|provider| FX_SOURCES.contains(&provider.as_str())),
-            quote_provider: row.try_get_by_index::<Option<String>>(2)?.filter(|provider| provider == "kb"),
+            quote_provider: row.try_get_by_index::<Option<String>>(2)?.filter(|provider| QUOTE_SOURCES.contains(&provider.as_str())),
         },
         active_since: row.try_get_by_index(3)?,
         last_slot: row.try_get_by_index(4)?,
@@ -149,7 +153,7 @@ pub async fn save_schedule(store: &Store, input: Schedule) -> Result<()> {
         input
             .quote_provider
             .as_deref()
-            .is_none_or(|p| p == "kb"),
+            .is_none_or(|p| QUOTE_SOURCES.contains(&p)),
         "현재가 조회 API를 확인하세요"
     );
     let _lock = store.sync.try_lock().context("동기화가 진행 중입니다")?;
@@ -203,8 +207,8 @@ async fn credentials(store: &Store, provider: &str) -> Result<Fields> {
 pub async fn save_connection(store: &Store, provider: &str, input: ConnectionInput) -> Result<()> {
     let allowed = allowed_fields(provider).context("지원하지 않는 연동입니다")?;
     ensure!(
-        !input.sync_holdings || provider == "kb",
-        "보유종목 조회는 KB증권에서 지원합니다"
+        !input.sync_holdings || QUOTE_SOURCES.contains(&provider),
+        "보유종목 조회는 KB증권과 한국투자증권에서 지원합니다"
     );
     let _lock = store.sync.try_lock().context("동기화가 진행 중입니다")?;
     let stored = sealed_credentials(store, provider).await?;
@@ -258,8 +262,17 @@ pub async fn save_connection(store: &Store, provider: &str, input: ConnectionInp
         Some(sealed) if !changed => sealed,
         _ => store.kb.pack(store.db.id, provider, &fields)?,
     };
-    if input.sync_holdings || kb_account_changed {
+    if provider == "kb" && (input.sync_holdings || kb_account_changed) {
         brokers::verify_connection(store, &fields).await?;
+    }
+    if provider == kis::PROVIDER {
+        ensure!(fields.contains_key("app_key") && fields.contains_key("app_secret"),
+            "한국투자증권 App Key와 App Secret을 등록하세요");
+        let account = (input.sync_holdings || fields.contains_key("account_number") || fields.contains_key("product_code"))
+            .then(|| kis::Account::from_fields(&fields)).transpose()?;
+        if changed || input.sync_holdings {
+            kis::query(store, &fields, kis::Inquiry::Verify { account }).await?;
+        }
     }
 
     let query = if store.db.conn.get_database_backend() == DbBackend::MySql {
@@ -353,7 +366,7 @@ impl Report {
     }
 }
 
-async fn perform(store: &Store, schedule: Schedule, sync_kb_holdings: bool, report: &mut Report) {
+async fn perform(store: &Store, schedule: Schedule, brokers_enabled: Vec<String>, report: &mut Report) {
     if let Some(provider) = schedule.fx_provider {
         let result = match market::fetch_fx(store, &provider).await {
             Ok(rates) => market::save_fx(store, rates).await,
@@ -364,46 +377,47 @@ async fn perform(store: &Store, schedule: Schedule, sync_kb_holdings: bool, repo
             Err(e) => report.errors.push(format!("환율 ({provider}) · {e}")),
         }
     }
-    if sync_kb_holdings {
-        match brokers::sync(store, None, false).await {
-            Ok(result) => record_holdings(report, result),
-            Err(e) => report.errors.push(format!("보유종목 (kb) · {e}")),
+    for provider in brokers_enabled {
+        match brokers::sync(store, &provider, None, false).await {
+            Ok(result) => record_holdings(report, &provider, result),
+            Err(e) => report.errors.push(format!("보유종목 ({provider}) · {e}")),
         }
     }
-    if schedule.quote_provider.is_some() {
-        match market::sync_quotes(store).await {
+    if let Some(provider) = schedule.quote_provider {
+        match market::sync_quotes(store, &provider).await {
             Ok((count, failed)) => {
                 report.prices = count;
                 if failed > 0 {
                     report.errors.push(format!(
-                        "현재가 (kb) · {failed}개 종목의 시세를 확인할 수 없습니다"
+                        "현재가 ({provider}) · {failed}개 종목의 시세를 확인할 수 없습니다"
                     ));
                 }
             }
-            Err(e) => report.errors.push(format!("현재가 (kb) · {e}")),
+            Err(e) => report.errors.push(format!("현재가 ({provider}) · {e}")),
         }
     }
 }
 
-fn record_holdings(report: &mut Report, result: brokers::SyncResult) {
+fn record_holdings(report: &mut Report, provider: &str, result: brokers::SyncResult) {
     report.accounts += result.accounts;
     report.errors.extend(
         result
             .errors
             .into_iter()
-            .map(|e| format!("보유종목 (kb) · {e}")),
+            .map(|e| format!("보유종목 ({provider}) · {e}")),
     );
 }
 
-async fn kb_holdings_enabled(store: &Store) -> Result<bool> {
-    let row = store.db.conn.query_one_raw(store.db.statement(
-        "SELECT 1 FROM integration_connections WHERE portfolio_id=? AND provider='kb' AND sync_holdings=TRUE"
+async fn enabled_brokers(store: &Store) -> Result<Vec<String>> {
+    let rows = store.db.conn.query_all_raw(store.db.statement(
+        "SELECT provider FROM integration_connections WHERE portfolio_id=? AND sync_holdings=TRUE
+         AND provider IN ('kb','kis') ORDER BY provider"
     )).await?;
-    Ok(row.is_some())
+    Ok(rows.into_iter().map(|row| row.try_get_by_index(0)).collect::<Result<Vec<_>, _>>()?)
 }
 
-fn has_work(schedule: &Schedule, sync_kb_holdings: bool) -> bool {
-    schedule.fx_provider.is_some() || schedule.quote_provider.is_some() || sync_kb_holdings
+fn has_work(schedule: &Schedule, enabled: &[String]) -> bool {
+    schedule.fx_provider.is_some() || schedule.quote_provider.is_some() || !enabled.is_empty()
 }
 
 async fn save_report(store: &Store, report: Report) {
@@ -428,15 +442,15 @@ pub async fn start(store: Arc<Store>) -> Result<()> {
         .try_lock_owned()
         .context("동기화가 이미 진행 중입니다")?;
     let saved = load_schedule(&store).await?;
-    let sync_kb_holdings = kb_holdings_enabled(&store).await?;
+    let enabled = enabled_brokers(&store).await?;
     ensure!(
-        has_work(&saved.schedule, sync_kb_holdings),
+        has_work(&saved.schedule, &enabled),
         "조회 API를 선택하거나 증권사의 보유종목 조회를 켜 주세요"
     );
     tokio::spawn(async move {
         let _lock = lock;
         let mut report = Report::default();
-        perform(&store, saved.schedule, sync_kb_holdings, &mut report).await;
+        perform(&store, saved.schedule, enabled, &mut report).await;
         save_report(&store, report).await;
     });
     Ok(())
@@ -479,7 +493,7 @@ mod tests {
         assert!(status["schedule"]["quote_provider"].is_null());
         assert_eq!(status["connections"], json!({}));
         let saved = load_schedule(&store).await?;
-        assert!(!has_work(&saved.schedule, kb_holdings_enabled(&store).await?));
+        assert!(!has_work(&saved.schedule, &enabled_brokers(&store).await?));
         assert!(db.query_one_raw(store.db.statement(
             "SELECT 1 FROM integration_connections WHERE portfolio_id=? AND provider='samsungpop'",
         )).await?.is_some());

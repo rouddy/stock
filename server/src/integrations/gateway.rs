@@ -1,5 +1,5 @@
-//! KB증권과 환율 API 전용 내부 조회기. 원장 데이터베이스에 연결하지 않는다.
-use super::{Fields, market};
+//! 증권사와 환율 API 전용 내부 조회기. 원장 데이터베이스에 연결하지 않는다.
+use super::{Fields, kis, market};
 use crate::{
     envelope::PrivateKey,
     kb::Kb,
@@ -70,7 +70,7 @@ impl Lookup {
             "잘못된 원장 ID"
         );
         let allowed: &[_] = match (self.provider.as_str(), self.operation.as_str()) {
-            ("", "kb" | "verify") => &["app_key", "app_secret"],
+            ("", "kb" | "verify") | (kis::PROVIDER, "kis") => &["app_key", "app_secret"],
             ("koreaexim" | "hana", "fx") => &["api_key"],
             _ => return Err(anyhow!("지원하지 않는 조회입니다")),
         };
@@ -88,6 +88,7 @@ impl Lookup {
 
 struct Gateway {
     kb: Kb,
+    kis: kis::Api,
     key: PrivateKey,
     token_file: PathBuf,
     in_flight: Mutex<()>,
@@ -130,6 +131,14 @@ impl Gateway {
                     None
                 };
                 self.kb.lookup(&job.fields, binding, inquiry).await
+            }
+            (kis::PROVIDER, "kis") => {
+                let inquiry = serde_json::from_value(job.input)
+                    .map_err(|error| ("request_validation", error.into()))?;
+                self.kis
+                    .lookup(&job.fields, inquiry)
+                    .await
+                    .map_err(|error| ("kis_lookup", error))
             }
             ("koreaexim" | "hana", "fx") => market::rates(&job.provider, &job.fields)
                 .await
@@ -234,6 +243,7 @@ pub async fn serve() -> Result<()> {
     let rocket = rocket::custom(config)
         .manage(Gateway {
             kb: Kb::new(Path::new("/unused")),
+            kis: kis::Api::new(),
             key,
             token_file,
             in_flight: Mutex::default(),

@@ -21,12 +21,13 @@ pub const UNASSIGNED: &str = ":unassigned";
 pub struct Store {
     pub db: PortfolioDb,
     pub kb: Kb,
+    pub(crate) kis: crate::integrations::KisApi,
     pub sync: Arc<Mutex<()>>,
 }
 
 impl Store {
     pub(crate) fn new(db: PortfolioDb, path: &std::path::Path) -> Self {
-        Self { db, kb: Kb::new(path), sync: Arc::default() }
+        Self { db, kb: Kb::new(path), kis: crate::integrations::KisApi::new(), sync: Arc::default() }
     }
 }
 

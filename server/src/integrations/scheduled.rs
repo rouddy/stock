@@ -12,7 +12,7 @@ use sea_orm::{ConnectionTrait, DatabaseConnection};
 use tokio::{sync::OwnedMutexGuard, time::Instant};
 
 use super::{
-    Report, SavedSchedule, brokers, current_slot, kb_holdings_enabled, has_work, load_schedule, market,
+    Report, SavedSchedule, brokers, current_slot, enabled_brokers, has_work, load_schedule, market,
     record_holdings, sql,
 };
 use crate::family::{Portfolios, Store};
@@ -24,7 +24,7 @@ struct Job {
     store: Arc<Store>,
     saved: SavedSchedule,
     slot: i64,
-    sync_kb_holdings: bool,
+    enabled: Vec<String>,
     report: Report,
     priced_holding_ids: HashSet<i64>,
     required_fx: BTreeSet<String>,
@@ -41,12 +41,12 @@ impl Job {
         if slot <= saved.last_slot || slot <= saved.active_since {
             return Ok(None);
         }
-        let sync_kb_holdings = kb_holdings_enabled(&store).await?;
-        Ok(has_work(&saved.schedule, sync_kb_holdings).then_some(Self {
+        let enabled = enabled_brokers(&store).await?;
+        Ok(has_work(&saved.schedule, &enabled).then_some(Self {
             store,
             saved,
             slot,
-            sync_kb_holdings,
+            enabled,
             report: Report::default(),
             priced_holding_ids: HashSet::new(),
             required_fx: BTreeSet::new(),
@@ -175,29 +175,29 @@ async fn run_jobs(due: Vec<Job>, lease: &RunLease) -> Result<()> {
     let mut prices = market::Prices::new();
     let mut first_pass = Vec::new();
     for (index, job) in jobs.iter_mut().enumerate() {
-        if job.sync_kb_holdings {
+        for provider in &job.enabled {
             let defer_fx = job.saved.schedule.fx_provider.is_some();
-            match brokers::sync(&job.store, Some(&mut prices), defer_fx).await {
+            match brokers::sync(&job.store, provider, Some(&mut prices), defer_fx).await {
                 Ok(result) => {
                     job.required_fx
                         .extend(result.pending_currencies().map(str::to_owned));
-                    first_pass.push((index, result));
+                    first_pass.push((index, provider.clone(), result));
                 }
                 Err(e) => job
                     .report
                     .errors
-                    .push(format!("보유종목 (kb) · {e}")),
+                    .push(format!("보유종목 ({provider}) · {e}")),
             }
         }
     }
 
     refresh_fx(&mut jobs).await;
-    for (index, mut result) in first_pass {
+    for (index, provider, mut result) in first_pass {
         let job = &mut jobs[index];
         result.apply_pending(&job.store).await;
         job.priced_holding_ids
             .extend(result.priced_holding_ids.drain(..));
-        record_holdings(&mut job.report, result);
+        record_holdings(&mut job.report, &provider, result);
     }
 
     refresh_quotes(&mut jobs, &mut prices).await;
@@ -347,10 +347,11 @@ async fn refresh_quotes(jobs: &mut [Job], prices: &mut market::Prices) {
         if remaining.is_empty() {
             break;
         }
-        let client = match market::QuoteClient::new(&job.store).await {
+        let provider = job.saved.schedule.quote_provider.as_deref().unwrap();
+        let client = match market::QuoteClient::new(&job.store, provider).await {
             Ok(client) => client,
             Err(e) => {
-                job.report.errors.push(format!("현재가 (kb) · {e}"));
+                job.report.errors.push(format!("현재가 ({provider}) · {e}"));
                 continue;
             }
         };
@@ -447,6 +448,7 @@ mod tests {
         let mut prices = market::Prices::new();
         market::remember_holding_prices(
             &mut prices,
+            "kb",
             &[ParsedHolding {
                 name: "삼성전자".into(),
                 symbol: Some("005930".into()),

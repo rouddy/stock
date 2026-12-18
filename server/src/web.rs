@@ -979,6 +979,12 @@ mod tests {
             response.into_string().await.unwrap(),
             "지원하지 않는 연동입니다"
         );
+        let response = post("connections/kis", json!({
+            "sync_holdings": true,
+            "fields":{"app_key":"fixture-key","app_secret":"fixture-secret","account_number":"123","product_code":"01"}
+        })).dispatch().await;
+        assert_eq!(response.status(), Status::BadRequest);
+        assert!(response.into_string().await.unwrap().contains("계좌번호 앞 8자리"));
 
         let response = post("connections/koreaexim", json!({"sync_holdings":false,"fields":{"api_key":"private-key-value"}}))
             .dispatch().await;
@@ -997,7 +1003,8 @@ mod tests {
         );
         assert_eq!(post("sync", json!({})).dispatch().await.status(), Status::BadRequest);
         for hours in [12, 24, 168, 13] {
-            let response = post("schedule", json!({"interval_hours":hours,"fx_provider":"koreaexim","quote_provider":"kb"}))
+            let provider = if hours == 24 { "kis" } else { "kb" };
+            let response = post("schedule", json!({"interval_hours":hours,"fx_provider":"koreaexim","quote_provider":provider}))
                 .dispatch().await;
             if hours == 13 {
                 assert_eq!(response.status(), Status::BadRequest);
@@ -1005,6 +1012,7 @@ mod tests {
                 let body = response.into_json::<Value>().await.unwrap();
                 assert_eq!(body["schedule"]["interval_hours"], hours);
                 assert_eq!(body["schedule"]["fx_provider"], "koreaexim");
+                assert_eq!(body["schedule"]["quote_provider"], provider);
             }
         }
         let other = login(client, "integration-other", "integration-other@example.com").await;

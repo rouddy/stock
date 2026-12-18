@@ -10,6 +10,7 @@ const labels = {
   koreaexim: '한국수출입은행',
   hana: '하나은행',
   kb: 'KB증권',
+  kis: '한국투자증권',
 }
 
 type Provider = keyof typeof labels
@@ -21,7 +22,7 @@ type Connection = {
 type Schedule = {
   interval_hours: number
   fx_provider: Provider | null
-  quote_provider: 'kb' | null
+  quote_provider: 'kb' | 'kis' | null
 }
 
 type IntegrationStatus = {
@@ -36,12 +37,20 @@ type IntegrationStatus = {
 }
 
 const fxSources: Provider[] = ['koreaexim', 'hana', 'kb']
-const connectionProviders: Provider[] = ['koreaexim', 'hana', 'kb']
+const connectionProviders: Provider[] = ['koreaexim', 'hana', 'kb', 'kis']
 
-const fields: Record<Provider, { id: string; label: string }> = {
-  koreaexim: { id: 'api_key', label: 'API Key' },
-  hana: { id: 'api_key', label: 'API Key' },
-  kb: { id: 'account_number', label: '계좌번호' },
+type Field = { id: string; label: string; numeric?: boolean }
+const apiKey: Field = { id: 'api_key', label: 'API Key' }
+const fields: Record<Provider, Field[]> = {
+  koreaexim: [apiKey],
+  hana: [apiKey],
+  kb: [{ id: 'account_number', label: '계좌번호' }],
+  kis: [
+    { id: 'app_key', label: 'App Key' },
+    { id: 'app_secret', label: 'App Secret' },
+    { id: 'account_number', label: '계좌번호 앞 8자리', numeric: true },
+    { id: 'product_code', label: '상품코드 2자리', numeric: true },
+  ],
 }
 
 async function request<T>(path = '', method = 'GET', body?: unknown, signal?: AbortSignal): Promise<T> {
@@ -70,16 +79,17 @@ function ConnectionForm({ provider, connection, disabled, onStatus, onDirty }: {
   onStatus: (status: IntegrationStatus) => void
   onDirty: (id: string, dirty: boolean) => void
 }) {
-  const [entry, setEntry] = useState('')
+  const [entries, setEntries] = useState<Record<string, string>>({})
   const [holdingsDraft, setHoldingsDraft] = useState<boolean | null>(null)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
   const [saved, setSaved] = useState('')
   const holdings = holdingsDraft ?? connection?.sync_holdings ?? false
-  const field = fields[provider]
-  const dirty = holdings !== (connection?.sync_holdings ?? false) || Boolean(entry.trim())
-  const canSave = dirty || (provider === 'kb' && holdings)
-  const savedSecret = connection?.saved_secrets?.includes(field.id)
+  const changed = Object.entries(entries).filter(([, value]) => value.trim())
+  const broker = provider === 'kb' || provider === 'kis'
+  const dirty = holdings !== (connection?.sync_holdings ?? false) || changed.length > 0
+  const canSave = dirty || (broker && holdings)
+  const savedSecrets = connection?.saved_secrets ?? []
 
   useEffect(() => {
     onDirty(provider, dirty)
@@ -95,9 +105,9 @@ function ConnectionForm({ provider, connection, disabled, onStatus, onDirty }: {
         ? await request<IntegrationStatus>(path, 'DELETE')
         : await request<IntegrationStatus>(path, 'POST', {
           sync_holdings: holdings,
-          fields: entry.trim() ? { [field.id]: entry } : {},
+          fields: Object.fromEntries(changed),
         })
-      setEntry('')
+      setEntries({})
       setHoldingsDraft(null)
       onStatus(value)
       setSaved(erase ? '연결을 해제했습니다.' : '저장했습니다.')
@@ -111,17 +121,24 @@ function ConnectionForm({ provider, connection, disabled, onStatus, onDirty }: {
   return (
     <form className="integration-form" onSubmit={e => { e.preventDefault(); void submit(false) }}>
       {provider === 'kb' && <p className="muted">KB 잔고 응답에는 계좌번호가 없습니다. 보유종목을 반영하려면 키에 연결된 계좌를 원장에 등록하고 같은 계좌번호를 입력하세요. 키를 교체한 뒤에는 계좌번호를 다시 저장하세요.</p>}
-      {savedSecret && <p className="muted">가려진 값은 새 값을 입력하면 교체됩니다.</p>}
+      {provider === 'kis' && <p className="muted">실전계좌용 Open API 키를 사용합니다. 보유종목을 가져오려면 계좌번호 앞 8자리와 상품코드 2자리를 입력하고, 같은 10자리 계좌를 원장에 등록하세요.</p>}
+      {savedSecrets.length > 0 && <p className="muted">가려진 값은 새 값을 입력하면 교체됩니다.</p>}
       <div className="integration-fields">
-        <label>
-          {field.label}
-          <input type="password" maxLength={512} autoComplete="new-password"
-            value={entry} placeholder={savedSecret ? '***********' : undefined}
-            disabled={disabled || busy} spellCheck={false}
-            onChange={e => { setSaved(''); setEntry(e.target.value) }} />
-        </label>
+        {fields[provider].map(field => (
+          <label key={field.id}>
+            {field.label}
+            <input type="password" maxLength={512} autoComplete="new-password" inputMode={field.numeric ? 'numeric' : undefined}
+              value={entries[field.id] ?? ''} placeholder={savedSecrets.includes(field.id) ? '***********' : undefined}
+              disabled={disabled || busy} spellCheck={false}
+              onChange={e => {
+                const value = e.target.value
+                setSaved('')
+                setEntries(current => ({ ...current, [field.id]: value }))
+              }} />
+          </label>
+        ))}
       </div>
-      {provider === 'kb' && (
+      {broker && (
         <label className="integration-check">
           <input type="checkbox" checked={holdings} disabled={disabled || busy}
             onChange={e => { setSaved(''); setHoldingsDraft(e.target.checked) }} />
@@ -233,9 +250,10 @@ export function Integrations({ onSaved, onDirtyChange }: {
             </label>
             <label>종목 현재가
               <select disabled={disabled} value={schedule.quote_provider ?? ''}
-                onChange={e => { setSaved(''); setDraft({ ...schedule, quote_provider: e.target.value === 'kb' ? 'kb' : null }) }}>
+                onChange={e => { setSaved(''); setDraft({ ...schedule, quote_provider: e.target.value === 'kis' || e.target.value === 'kb' ? e.target.value : null }) }}>
                 <option value="">조회 안 함</option>
                 <option value="kb">{labels.kb}</option>
+                <option value="kis">{labels.kis}</option>
               </select>
             </label>
           </div>

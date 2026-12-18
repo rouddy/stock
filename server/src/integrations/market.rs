@@ -16,7 +16,7 @@ use serde_json::Value;
 #[cfg(test)]
 use serde_json::json;
 
-use super::{ApiErrorKind, Fields, credentials, kst, worker};
+use super::{ApiErrorKind, Fields, credentials, kis, kst, worker};
 use crate::{
     entity::{holding, settings},
     family::Store,
@@ -397,33 +397,66 @@ pub(super) async fn kb_domestic_price(store: &Store, symbol: &str) -> Result<f64
         .await
 }
 
-pub(super) struct QuoteClient<'a>(&'a Store);
+pub(super) struct QuoteClient<'a> {
+    store: &'a Store,
+    kis_keys: Option<Fields>,
+}
 
 impl<'a> QuoteClient<'a> {
-    pub(super) async fn new(store: &'a Store) -> Result<Self> {
-        ensure!(
-            crate::kb::Kb::status(&store.db).await?["configured"] == true,
-            "KB증권 Open API 키를 등록하세요"
-        );
-        Ok(Self(store))
+    pub(super) async fn new(store: &'a Store, provider: &str) -> Result<Self> {
+        let kis_keys = if provider == kis::PROVIDER {
+            let keys = credentials(store, provider).await?;
+            ensure!(keys.contains_key("app_key") && keys.contains_key("app_secret"),
+                "한국투자증권 App Key와 App Secret을 등록하세요");
+            Some(keys)
+        } else {
+            ensure!(crate::kb::Kb::status(&store.db).await?["configured"] == true,
+                "KB증권 Open API 키를 등록하세요");
+            None
+        };
+        Ok(Self { store, kis_keys })
     }
 
-    pub(super) async fn fetch(&self, target: &QuoteTarget) -> Result<f64> {
-        let result = target.quote(self.0).await;
+    pub(super) async fn fetch(&self, target: &QuoteTarget) -> Result<Price> {
+        if let Some(keys) = &self.kis_keys {
+            let mut last = None;
+            for exchange in target.exchanges {
+                let result = kis::query(self.store, keys, kis::Inquiry::Quote {
+                    exchange: (*exchange).into(), symbol: target.symbol.clone(),
+                }).await;
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                match result {
+                    Ok(value) => {
+                        let value = number(&value).filter(|price| *price > 0.0).context("한국투자증권 시세 응답 오류")?;
+                        return Ok(Price { value, source: kis::PROVIDER });
+                    }
+                    Err(error) => last = Some(error),
+                }
+            }
+            return Err(last.unwrap_or_else(|| anyhow!("한국투자증권 시세를 확인할 수 없습니다")));
+        }
+        let result = target.quote(self.store).await;
         tokio::time::sleep(Duration::from_millis(100)).await;
-        result
+        Ok(Price { value: result?, source: "kb" })
     }
 }
 
-pub(super) type Prices = BTreeMap<QuoteTarget, f64>;
+#[derive(Clone, Copy)]
+pub(super) struct Price {
+    value: f64,
+    source: &'static str,
+}
+
+pub(super) type Prices = BTreeMap<QuoteTarget, Price>;
 
 pub(super) fn holding_price(prices: &Prices, symbol: &str, currency: &str) -> Option<f64> {
     let target = target(symbol).filter(|target| target.currency == currency)?;
-    prices.get(&target).copied()
+    prices.get(&target).map(|price| price.value)
 }
 
 pub(super) fn remember_holding_prices(
     prices: &mut Prices,
+    source: &'static str,
     holdings: &[crate::xlsx_import::ParsedHolding],
 ) {
     for holding in holdings {
@@ -436,7 +469,7 @@ pub(super) fn remember_holding_prices(
                 .price
                 .filter(|price| price.is_finite() && *price > 0.0)
         {
-            prices.entry(target).or_insert(value);
+            prices.entry(target).or_insert(Price { value, source });
         }
     }
 }
@@ -486,9 +519,9 @@ pub(super) async fn pending_quotes(
     Ok((stocks, invalid))
 }
 
-pub(super) async fn sync_quotes(store: &Store) -> Result<(usize, usize)> {
+pub(super) async fn sync_quotes(store: &Store, provider: &str) -> Result<(usize, usize)> {
     let stocks = model::load_stocks(&store.db).await?;
-    let client = QuoteClient::new(store).await?;
+    let client = QuoteClient::new(store, provider).await?;
     let mut prices = Vec::new();
     let mut failed = 0;
     for stock in stocks {
@@ -526,7 +559,7 @@ pub(super) async fn save_shared_quotes(
 
 async fn save_quotes(
     store: &Store,
-    prices: &[(QuotedStock, f64)],
+    prices: &[(QuotedStock, Price)],
     priced_holding_ids: &HashSet<i64>,
 ) -> Result<usize> {
     if prices.is_empty() {
@@ -550,7 +583,7 @@ async fn save_quotes(
     for (stock, quote) in prices {
         let stock_id = stock.stock_id;
         let currency = stock.target.currency;
-        let price = *quote;
+        let price = quote.value;
         if !stocks.iter().any(|s| {
             s.id == stock_id
                 && s.symbol.as_deref() == Some(&stock.symbol)
@@ -567,7 +600,7 @@ async fn save_quotes(
                     stock_id.into(),
                     currency.into(),
                     price.into(),
-                    "kb".into(),
+                    quote.source.into(),
                     stamp.clone().into(),
                 ],
             ))
