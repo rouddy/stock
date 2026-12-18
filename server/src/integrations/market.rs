@@ -194,26 +194,49 @@ async fn hana(key: &str) -> Result<BTreeMap<String, f64>> {
 
 fn parse_kb_fx(data: &Value) -> Result<BTreeMap<String, f64>> {
     let mut rates = BTreeMap::new();
+    let mut usd_rates = BTreeMap::new();
     for row in data["out2"]
         .as_array()
         .context("KB증권 환율 목록이 없습니다")?
     {
-        let currency = row["crncy_cd"]
-            .as_str()
-            .context("KB증권 통화 코드가 없습니다")?
-            .trim();
-        // 환율 종합은 엔화 등 일부 통화를 100단위로 표시한다.
-        let unit = match currency {
-            "JPY" => "JPY(100)",
-            "IDR" => "IDR(100)",
-            "VND" => "VND(100)",
-            _ => currency,
+        let Some(code) = row["crncy_cd"].as_str().map(str::trim) else {
+            continue;
         };
+        // IVA60190은 USDKRWSMBS, JPYKRWCOMP처럼 통화쌍 뒤에 시세 출처를 붙인다.
+        let Some(pair) = code.strip_suffix("SMBS").or_else(|| code.strip_suffix("COMP")) else {
+            continue;
+        };
+        if pair.len() != 6 || !pair.bytes().all(|c| c.is_ascii_uppercase()) {
+            continue;
+        }
+        let (base, quote) = pair.split_at(3);
+        if base == quote {
+            continue;
+        }
         let Some(rate) = number(&row["cls_prc_p4"]).filter(|n| *n > 0.0) else {
             continue;
         };
-        if let Some((c, r)) = rate_pair(unit, rate)? {
-            rates.insert(c, r);
+        // 종가는 기준 통화 1단위당 상대 통화 값이다. 원화 직접 환율을 우선한다.
+        match (base, quote) {
+            ("KRW", _) => {}
+            (currency, "KRW") => {
+                rates.insert(currency.to_owned(), rate);
+            }
+            ("USD", currency) => {
+                usd_rates.insert(currency, 1.0 / rate);
+            }
+            (currency, "USD") => {
+                usd_rates.insert(currency, rate);
+            }
+            _ => {}
+        }
+    }
+    if let Some(&usd_krw) = rates.get("USD") {
+        for (currency, usd_per_unit) in usd_rates {
+            let rate = usd_per_unit * usd_krw;
+            if rate.is_finite() && rate > 0.0 {
+                rates.entry(currency.to_owned()).or_insert(rate);
+            }
         }
     }
     Ok(rates)
@@ -795,6 +818,30 @@ async fn save_quotes(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn kb_fx_prioritizes_krw_pairs_and_converts_usd_cross_rates() {
+        let data = json!({"out2": [
+            {"crncy_cd":"USDKRWSMBS", "cls_prc_p4":" 1521.4000"},
+            {"crncy_cd":"USDJPYCOMP", "cls_prc_p4":"161.5000"},
+            {"crncy_cd":"JPYKRWCOMP", "cls_prc_p4":"9.5140"},
+            {"crncy_cd":"EURUSDCOMP", "cls_prc_p4":"1.1467"},
+            {"crncy_cd":"USDSGDCOMP", "cls_prc_p4":"1.2917"},
+            {"crncy_cd":"USDIDRCOMP", "cls_prc_p4":"17824.5000"},
+            {"crncy_cd":"UNRECOGNIZED", "cls_prc_p4":100},
+            {"crncy_cd":"USDTHBCOMP", "cls_prc_p4":"0.0000"}
+        ]});
+        let rates = parse_kb_fx(&data).unwrap();
+        assert_eq!(rates.len(), 5);
+        assert_eq!(rates["USD"], 1521.4);
+        assert_eq!(rates["JPY"], 9.514);
+        assert!((rates["EUR"] - 1521.4 * 1.1467).abs() < 1e-9);
+        assert!((rates["SGD"] - 1521.4 / 1.2917).abs() < 1e-9);
+        assert!((rates["IDR"] - 1521.4 / 17824.5).abs() < 1e-9);
+
+        let without_usd_krw = json!({"out2": &data["out2"].as_array().unwrap()[1..]});
+        assert_eq!(parse_kb_fx(&without_usd_krw).unwrap(), BTreeMap::from([("JPY".into(), 9.514)]));
+    }
 
     #[test]
     fn fx_rates_use_one_currency_unit() {
