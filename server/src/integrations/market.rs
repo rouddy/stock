@@ -1,7 +1,7 @@
 //! 각 공급자의 환율과 시세를 원장 기준 통화 단위로 변환한다.
 use std::{
     collections::{BTreeMap, HashSet},
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
@@ -12,7 +12,9 @@ use sea_orm::{
     Statement,
 };
 use serde::Deserialize;
-use serde_json::{Value, json};
+use serde_json::Value;
+#[cfg(test)]
+use serde_json::json;
 
 use super::{ApiErrorKind, Fields, credentials, kst, worker};
 use crate::{
@@ -23,8 +25,6 @@ use crate::{
 };
 
 const EXIM: &str = "https://oapi.koreaexim.go.kr/site/program/financial/exchangeJSON";
-const KIS: &str = "https://openapi.koreainvestment.com:9443";
-const KIWOOM: &str = "https://api.kiwoom.com";
 
 pub(super) fn number(value: &Value) -> Option<f64> {
     value
@@ -308,63 +308,6 @@ pub(super) async fn save_fx(store: &Store, rates: FxRates) -> Result<usize> {
     Ok(count)
 }
 
-#[derive(Clone)]
-pub struct Session {
-    provider: String,
-    token: String,
-    pub(super) expires: Instant,
-}
-
-pub(super) async fn issue_quote_session(provider: &str, keys: &Fields) -> Result<Session> {
-    let key = keys
-        .get("app_key")
-        .context("설정에서 App Key를 등록하세요")?;
-    let secret = keys
-        .get("app_secret")
-        .context("설정에서 App Secret을 등록하세요")?;
-    let client = http_client();
-    let (request, field) = if provider == "korsec" {
-        (
-            client.post(format!("{KIS}/oauth2/tokenP")).json(&json!({
-                "grant_type": "client_credentials", "appkey": key, "appsecret": secret,
-            })),
-            "access_token",
-        )
-    } else {
-        (
-            client.post(format!("{KIWOOM}/oauth2/token")).json(&json!({
-                "grant_type": "client_credentials", "appkey": key, "secretkey": secret,
-            })),
-            "token",
-        )
-    };
-    let data = response(request).await?;
-    let token = data[field]
-        .as_str()
-        .filter(|s| !s.is_empty())
-        .ok_or(ApiErrorKind::MissingToken)
-        .context("토큰 발급에 실패했습니다. API 키와 사용 권한을 확인하세요")?;
-    let ttl = data["expires_in"].as_u64().unwrap_or(1800).clamp(60, 86400);
-    Ok(Session {
-        provider: provider.into(),
-        token: token.into(),
-        expires: Instant::now() + Duration::from_secs(ttl - 30),
-    })
-}
-
-async fn quote_session(store: &Store, provider: &str, keys: &Fields) -> Result<Session> {
-    let mut cached = store.quote_session.lock().await;
-    if let Some(session) = &*cached
-        && session.provider == provider
-        && session.expires > Instant::now()
-    {
-        return Ok(session.clone());
-    }
-    let session = issue_quote_session(provider, keys).await?;
-    *cached = Some(session.clone());
-    Ok(session)
-}
-
 #[derive(Clone, Eq, Ord, PartialEq, PartialOrd)]
 pub(super) struct QuoteTarget {
     symbol: String,
@@ -412,100 +355,31 @@ pub(super) fn is_quote_symbol(symbol: &str) -> bool {
 }
 
 impl QuoteTarget {
-    pub(super) fn supported_by(&self, provider: &str) -> bool {
-        provider != "kiwoom" || self.currency == "KRW"
-    }
-
-    async fn quote(
-        &self,
-        client: &reqwest::Client,
-        store: Option<&Store>,
-        provider: &str,
-        keys: &Fields,
-        session: Option<&Session>,
-    ) -> Result<f64> {
+    async fn quote(&self, store: &Store) -> Result<f64> {
         let mut last_error = None;
         for &exchange in self.exchanges {
-            let domestic = exchange == "KRX";
-            let result = match provider {
-                "kb" => {
-                    let store = store.context("KB 원장이 없습니다")?;
-                    store
-                        .kb
-                        .query(
-                            &store.db,
-                            Inquiry {
-                                kind: "quote".into(),
-                                symbol: Some(self.symbol.clone()),
-                                exchange: Some(exchange.into()),
-                                next_key: None,
-                            },
-                        )
-                        .await
-                        .map(|body| {
-                            if domestic {
-                                number(&body["data"]["now_prc"]).map(f64::abs)
-                            } else {
-                                let data = &body["data"];
-                                let currency = data["dl_crncy"].as_str().unwrap_or("").trim();
-                                (currency.is_empty() || currency == self.currency)
-                                    .then(|| number(&data["now_prc_p4"]))
-                                    .flatten()
-                            }
-                        })
-                }
-                "korsec" => {
-                    let (url, tr) = if domestic {
-                        (
-                            "/uapi/domestic-stock/v1/quotations/inquire-price",
-                            "FHKST01010100",
-                        )
-                    } else {
-                        ("/uapi/overseas-price/v1/quotations/price", "HHDFS00000300")
-                    };
-                    let req = client
-                        .get(format!("{KIS}{url}"))
-                        .header("tr_id", tr)
-                        .header("custtype", "P")
-                        .header("appkey", &keys["app_key"])
-                        .header("appsecret", &keys["app_secret"])
-                        .bearer_auth(&session.context("한국투자증권 토큰이 없습니다")?.token);
-                    let req = if domestic {
-                        req.query(&[
-                            ("FID_COND_MRKT_DIV_CODE", "J"),
-                            ("FID_INPUT_ISCD", self.symbol.as_str()),
-                        ])
-                    } else {
-                        req.query(&[
-                            ("AUTH", ""),
-                            ("EXCD", if exchange == "AMX" { "AMS" } else { exchange }),
-                            ("SYMB", self.symbol.as_str()),
-                        ])
-                    };
-                    response(req).await.and_then(|data| {
-                        ensure!(number(&data["rt_cd"]) == Some(0.0), ApiErrorKind::UpstreamRejected);
-                        let field = if domestic { "stck_prpr" } else { "last" };
-                        Ok(number(&data["output"][field]))
-                    })
-                }
-                "kiwoom" if domestic => response(
-                    client
-                        .post(format!("{KIWOOM}/api/dostk/stkinfo"))
-                        .header("api-id", "ka10001")
-                        .bearer_auth(&session.context("키움증권 토큰이 없습니다")?.token)
-                        .json(&json!({"stk_cd": self.symbol})),
-                )
-                .await
-                .and_then(|data| {
-                    ensure!(number(&data["return_code"]) == Some(0.0), ApiErrorKind::UpstreamRejected);
-                    Ok(number(&data["cur_prc"]).map(f64::abs))
-                }),
-                _ => break,
-            };
+            let result = store.kb.query(&store.db, Inquiry {
+                kind: "quote".into(),
+                symbol: Some(self.symbol.clone()),
+                exchange: Some(exchange.into()),
+                next_key: None,
+            }).await;
             match result {
-                Ok(Some(price)) if price > 0.0 => return Ok(price),
+                Ok(body) => {
+                    let data = &body["data"];
+                    let currency = data["dl_crncy"].as_str().unwrap_or("").trim();
+                    let value = if exchange == "KRX" {
+                        number(&data["now_prc"]).map(f64::abs)
+                    } else if currency.is_empty() || currency == self.currency {
+                        number(&data["now_prc_p4"])
+                    } else {
+                        None
+                    };
+                    if let Some(price) = value.filter(|price| *price > 0.0) {
+                        return Ok(price);
+                    }
+                }
                 Err(error) => last_error = Some(error),
-                _ => {}
             }
         }
         if let Some(error) = last_error {
@@ -515,112 +389,41 @@ impl QuoteTarget {
     }
 }
 
-pub(super) async fn worker_price(
-    provider: &str,
-    keys: &Fields,
-    session: &Session,
-    symbol: &str,
-) -> Result<f64> {
-    target(symbol)
-        .context("종목코드 오류")?
-        .quote(&http_client(), None, provider, keys, Some(session))
-        .await
-}
-
 pub(super) async fn kb_domestic_price(store: &Store, symbol: &str) -> Result<f64> {
     target(symbol)
-        .filter(|t| t.currency == "KRW")
+        .filter(|target| target.currency == "KRW")
         .context("KB 국내 종목코드가 올바르지 않습니다")?
-        .quote(&http_client(), Some(store), "kb", &Fields::new(), None)
+        .quote(store)
         .await
 }
 
-pub(super) struct QuoteClient<'a> {
-    store: &'a Store,
-    provider: &'a str,
-    keys: Fields,
-    session: Option<Session>,
-    remote: bool,
-    client: reqwest::Client,
-}
+pub(super) struct QuoteClient<'a>(&'a Store);
 
 impl<'a> QuoteClient<'a> {
-    pub(super) async fn new(store: &'a Store, provider: &'a str) -> Result<Self> {
-        let keys = credentials(store, provider).await?;
-        let remote = crate::envelope::enabled() && provider != "kb";
-        let session = if provider == "kb" {
-            ensure!(
-                crate::kb::Kb::status(&store.db).await?["configured"] == true,
-                "KB증권 Open API 키를 등록하세요"
-            );
-            None
-        } else {
-            ensure!(
-                keys.contains_key("app_key") && keys.contains_key("app_secret"),
-                "설정에서 App Key와 App Secret을 등록하세요"
-            );
-            if remote {
-                None
-            } else {
-                Some(quote_session(store, provider, &keys).await?)
-            }
-        };
-        Ok(Self {
-            store,
-            provider,
-            keys,
-            session,
-            remote,
-            client: http_client(),
-        })
+    pub(super) async fn new(store: &'a Store) -> Result<Self> {
+        ensure!(
+            crate::kb::Kb::status(&store.db).await?["configured"] == true,
+            "KB증권 Open API 키를 등록하세요"
+        );
+        Ok(Self(store))
     }
 
-    pub(super) async fn fetch(&self, target: &QuoteTarget, symbol: &str) -> Result<Price> {
-        let result = if self.remote {
-            worker::api(
-                self.store.db.id,
-                self.provider,
-                &self.keys,
-                "quote",
-                json!(symbol),
-            )
-            .await
-            .and_then(|v| number(&v).filter(|n| *n > 0.).context("시세 응답 오류"))
-        } else {
-            target
-                .quote(
-                    &self.client,
-                    Some(self.store),
-                    self.provider,
-                    &self.keys,
-                    self.session.as_ref(),
-                )
-                .await
-        };
+    pub(super) async fn fetch(&self, target: &QuoteTarget) -> Result<f64> {
+        let result = target.quote(self.0).await;
         tokio::time::sleep(Duration::from_millis(100)).await;
-        Ok(Price {
-            value: result?,
-            source: self.provider.to_owned(),
-        })
+        result
     }
 }
 
-#[derive(Clone)]
-pub(super) struct Price {
-    value: f64,
-    source: String,
-}
-
-pub(super) type Prices = BTreeMap<QuoteTarget, Price>;
+pub(super) type Prices = BTreeMap<QuoteTarget, f64>;
 
 pub(super) fn holding_price(prices: &Prices, symbol: &str, currency: &str) -> Option<f64> {
     let target = target(symbol).filter(|target| target.currency == currency)?;
-    prices.get(&target).map(|price| price.value)
+    prices.get(&target).copied()
 }
 
 pub(super) fn remember_holding_prices(
     prices: &mut Prices,
-    provider: &str,
     holdings: &[crate::xlsx_import::ParsedHolding],
 ) {
     for holding in holdings {
@@ -633,10 +436,7 @@ pub(super) fn remember_holding_prices(
                 .price
                 .filter(|price| price.is_finite() && *price > 0.0)
         {
-            prices.entry(target).or_insert_with(|| Price {
-                value,
-                source: provider.to_owned(),
-            });
+            prices.entry(target).or_insert(value);
         }
     }
 }
@@ -686,9 +486,9 @@ pub(super) async fn pending_quotes(
     Ok((stocks, invalid))
 }
 
-pub(super) async fn sync_quotes(store: &Store, provider: &str) -> Result<(usize, usize)> {
+pub(super) async fn sync_quotes(store: &Store) -> Result<(usize, usize)> {
     let stocks = model::load_stocks(&store.db).await?;
-    let client = QuoteClient::new(store, provider).await?;
+    let client = QuoteClient::new(store).await?;
     let mut prices = Vec::new();
     let mut failed = 0;
     for stock in stocks {
@@ -700,11 +500,9 @@ pub(super) async fn sync_quotes(store: &Store, provider: &str) -> Result<(usize,
             failed += 1;
             continue;
         };
-        if stock.target.supported_by(provider) {
-            match client.fetch(&stock.target, &stock.symbol).await {
-                Ok(price) => prices.push((stock, price)),
-                Err(_) => failed += 1,
-            }
+        match client.fetch(&stock.target).await {
+            Ok(price) => prices.push((stock, price)),
+            Err(_) => failed += 1,
         }
     }
     Ok((save_quotes(store, &prices, &HashSet::new()).await?, failed))
@@ -719,7 +517,7 @@ pub(super) async fn save_shared_quotes(
     let updates: Vec<_> = stocks
         .into_iter()
         .filter_map(|stock| {
-            let price = prices.get(&stock.target)?.clone();
+            let price = *prices.get(&stock.target)?;
             Some((stock, price))
         })
         .collect();
@@ -728,7 +526,7 @@ pub(super) async fn save_shared_quotes(
 
 async fn save_quotes(
     store: &Store,
-    prices: &[(QuotedStock, Price)],
+    prices: &[(QuotedStock, f64)],
     priced_holding_ids: &HashSet<i64>,
 ) -> Result<usize> {
     if prices.is_empty() {
@@ -752,7 +550,7 @@ async fn save_quotes(
     for (stock, quote) in prices {
         let stock_id = stock.stock_id;
         let currency = stock.target.currency;
-        let price = quote.value;
+        let price = *quote;
         if !stocks.iter().any(|s| {
             s.id == stock_id
                 && s.symbol.as_deref() == Some(&stock.symbol)
@@ -769,7 +567,7 @@ async fn save_quotes(
                     stock_id.into(),
                     currency.into(),
                     price.into(),
-                    quote.source.clone().into(),
+                    "kb".into(),
                     stamp.clone().into(),
                 ],
             ))

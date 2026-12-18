@@ -1,6 +1,6 @@
 //! 같은 확인 시점에 예약이 도래한 원장끼리 환율과 현재가 응답을 재사용한다.
 use std::{
-    collections::{BTreeMap, BTreeSet, HashSet},
+    collections::{BTreeSet, HashSet},
     sync::Arc,
     time::Duration,
 };
@@ -12,7 +12,7 @@ use sea_orm::{ConnectionTrait, DatabaseConnection};
 use tokio::{sync::OwnedMutexGuard, time::Instant};
 
 use super::{
-    Report, SavedSchedule, brokers, current_slot, enabled_brokers, has_work, load_schedule, market,
+    Report, SavedSchedule, brokers, current_slot, kb_holdings_enabled, has_work, load_schedule, market,
     record_holdings, sql,
 };
 use crate::family::{Portfolios, Store};
@@ -24,7 +24,7 @@ struct Job {
     store: Arc<Store>,
     saved: SavedSchedule,
     slot: i64,
-    enabled: Vec<String>,
+    sync_kb_holdings: bool,
     report: Report,
     priced_holding_ids: HashSet<i64>,
     required_fx: BTreeSet<String>,
@@ -41,12 +41,12 @@ impl Job {
         if slot <= saved.last_slot || slot <= saved.active_since {
             return Ok(None);
         }
-        let enabled = enabled_brokers(&store).await?;
-        Ok(has_work(&saved.schedule, &enabled).then_some(Self {
+        let sync_kb_holdings = kb_holdings_enabled(&store).await?;
+        Ok(has_work(&saved.schedule, sync_kb_holdings).then_some(Self {
             store,
             saved,
             slot,
-            enabled,
+            sync_kb_holdings,
             report: Report::default(),
             priced_holding_ids: HashSet::new(),
             required_fx: BTreeSet::new(),
@@ -175,29 +175,29 @@ async fn run_jobs(due: Vec<Job>, lease: &RunLease) -> Result<()> {
     let mut prices = market::Prices::new();
     let mut first_pass = Vec::new();
     for (index, job) in jobs.iter_mut().enumerate() {
-        for provider in &job.enabled {
+        if job.sync_kb_holdings {
             let defer_fx = job.saved.schedule.fx_provider.is_some();
-            match brokers::sync(&job.store, provider, Some(&mut prices), defer_fx).await {
+            match brokers::sync(&job.store, Some(&mut prices), defer_fx).await {
                 Ok(result) => {
                     job.required_fx
                         .extend(result.pending_currencies().map(str::to_owned));
-                    first_pass.push((index, provider.clone(), result));
+                    first_pass.push((index, result));
                 }
                 Err(e) => job
                     .report
                     .errors
-                    .push(format!("보유종목 ({provider}) · {e}")),
+                    .push(format!("보유종목 (kb) · {e}")),
             }
         }
     }
 
     refresh_fx(&mut jobs).await;
-    for (index, provider, mut result) in first_pass {
+    for (index, mut result) in first_pass {
         let job = &mut jobs[index];
-        result.apply_pending(&job.store, &provider).await;
+        result.apply_pending(&job.store).await;
         job.priced_holding_ids
             .extend(result.priced_holding_ids.drain(..));
-        record_holdings(&mut job.report, &provider, result);
+        record_holdings(&mut job.report, result);
     }
 
     refresh_quotes(&mut jobs, &mut prices).await;
@@ -321,7 +321,7 @@ async fn refresh_fx(jobs: &mut [Job]) {
 
 async fn refresh_quotes(jobs: &mut [Job], prices: &mut market::Prices) {
     let mut targets = Vec::new();
-    let mut remaining = BTreeMap::new();
+    let mut remaining = BTreeSet::new();
     let mut sources = Vec::new();
     for (index, job) in jobs.iter_mut().enumerate() {
         if job.saved.schedule.quote_provider.is_none() {
@@ -332,9 +332,7 @@ async fn refresh_quotes(jobs: &mut [Job], prices: &mut market::Prices) {
             Ok((stocks, invalid)) => {
                 for stock in &stocks {
                     if !prices.contains_key(&stock.target) {
-                        remaining
-                            .entry(stock.target.clone())
-                            .or_insert_with(|| stock.symbol.clone());
+                        remaining.insert(stock.target.clone());
                     }
                 }
                 targets.push((index, stocks, invalid));
@@ -346,25 +344,22 @@ async fn refresh_quotes(jobs: &mut [Job], prices: &mut market::Prices) {
     sources.shuffle(&mut rand::rng());
     for index in sources {
         let job = &mut jobs[index];
-        let provider = job.saved.schedule.quote_provider.as_deref().unwrap();
-        if !remaining.keys().any(|target| target.supported_by(provider)) {
-            continue;
+        if remaining.is_empty() {
+            break;
         }
-        let client = match market::QuoteClient::new(&job.store, provider).await {
+        let client = match market::QuoteClient::new(&job.store).await {
             Ok(client) => client,
             Err(e) => {
-                job.report.errors.push(format!("현재가 ({provider}) · {e}"));
+                job.report.errors.push(format!("현재가 (kb) · {e}"));
                 continue;
             }
         };
-        for (target, symbol) in &remaining {
-            if target.supported_by(provider)
-                && let Ok(price) = client.fetch(target, symbol).await
-            {
+        for target in &remaining {
+            if let Ok(price) = client.fetch(target).await {
                 prices.insert(target.clone(), price);
             }
         }
-        remaining.retain(|target, _| !prices.contains_key(target));
+        remaining.retain(|target| !prices.contains_key(target));
     }
 
     for (index, stocks, invalid) in targets {
@@ -391,7 +386,7 @@ async fn refresh_quotes(jobs: &mut [Job], prices: &mut market::Prices) {
 mod tests {
     use super::*;
     use crate::{db, model, portfolio_db, xlsx_import::ParsedHolding};
-    use std::cell::Cell;
+    use std::{cell::Cell, collections::BTreeMap};
 
     #[tokio::test]
     async fn round_reuses_prices_for_watchlists_and_only_unpriced_holdings() {
@@ -405,9 +400,9 @@ mod tests {
             .to_utc();
         for (id, symbol, provider) in [
             (0_i64, "005930", Some("kb")),
-            (1, "005930.KS", Some("kiwoom")),
+            (1, "005930.KS", Some("kb")),
             (2, "005930", None),
-            (3, "005930", Some("korsec")),
+            (3, "005930", Some("kb")),
         ] {
             let ledger = portfolio_db::PortfolioDb::new(conn.clone(), id);
             if id != 0 {
@@ -452,7 +447,6 @@ mod tests {
         let mut prices = market::Prices::new();
         market::remember_holding_prices(
             &mut prices,
-            "samsungpop",
             &[ParsedHolding {
                 name: "삼성전자".into(),
                 symbol: Some("005930".into()),
@@ -490,7 +484,7 @@ mod tests {
             if matches!(job.store.db.id, 0 | 1) {
                 let row = row.unwrap();
                 assert_eq!(row.try_get_by_index::<f64>(0).unwrap(), 100.0);
-                assert_eq!(row.try_get_by_index::<String>(1).unwrap(), "samsungpop");
+                assert_eq!(row.try_get_by_index::<String>(1).unwrap(), "kb");
             } else {
                 assert!(row.is_none());
             }

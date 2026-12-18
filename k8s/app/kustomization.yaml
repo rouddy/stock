@@ -7,7 +7,7 @@ resources:
   - service.yaml
   - ingress.yaml
   - middleware.yaml
-  - broker-worker.yaml
+  - integration-worker.yaml
 
 configMapGenerator:
   - name: stock-config
@@ -18,10 +18,6 @@ configMapGenerator:
       - STOCK_BROKER_WORKER_URL=https://stock-broker-worker.stock.svc:8443
       - STOCK_BROKER_WORKER_CA_FILE=/run/stock-broker-ca/ca.crt
       - STOCK_BROKER_WORKER_TOKEN_FILE=/run/stock-broker-auth/token
-  - name: stock-broker-runner
-    files:
-      - broker-worker.mjs
-      - envelope.mjs
 
 images:
   - name: stock-server

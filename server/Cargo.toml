@@ -12,7 +12,7 @@ calamine = "0.39.0"
 # updated_at 등 타임스탬프 생성용 (SQLite datetime('now')와 같은 UTC 형식)
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 base64 = "0.22"
-rocket = { version = "0.5.2", features = ["json"] }
+rocket = { version = "0.5.2", features = ["json", "tls"] }
 sea-orm = { version = "2.0.4", default-features = false, features = ["macros", "runtime-tokio-rustls", "sqlx-sqlite", "sqlx-mysql"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
@@ -25,4 +25,5 @@ csv = "1.4"
 ring = "0.17"
 tempfile = "3"
 aws-lc-rs = "1.20"
+zeroize = "1"
 getifs = "0.8"

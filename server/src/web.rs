@@ -420,11 +420,11 @@ fn origin_allowed(origin: &str, extra: &[String]) -> bool {
     matches!(host.as_str(), "localhost" | "127.0.0.1" | "[::1]")
 }
 
-fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+pub(crate) fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
-fn bearer<'r>(req: &'r Request<'_>) -> Option<&'r str> {
+pub(crate) fn bearer<'r>(req: &'r Request<'_>) -> Option<&'r str> {
     let (scheme, token) = req.headers().get_one("Authorization")?.split_once(' ')?;
     let token = token.trim_start_matches(' ');
     (scheme.eq_ignore_ascii_case("Bearer") && !token.is_empty()).then_some(token)
@@ -977,7 +977,7 @@ mod tests {
         assert_eq!(response.status(), Status::BadRequest);
         assert_eq!(
             response.into_string().await.unwrap(),
-            "삼성증권 자동 로그인에 사용할 4자리 계좌 비밀번호를 입력하세요."
+            "지원하지 않는 연동입니다"
         );
 
         let response = post("connections/koreaexim", json!({"sync_holdings":false,"fields":{"api_key":"private-key-value"}}))
