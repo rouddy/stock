@@ -26,6 +26,8 @@ test('worker authenticates one isolated broker process at a time', { timeout: 10
   const privateFile = join(root, 'private.pem');
   const publicFile = join(root, 'public.der');
   const versions = new Map();
+  const accountNumber = 'secret-account-number';
+  let diagnostics = '';
   let worker;
   try {
     execFileSync('openssl', ['req', '-x509', '-newkey', 'ec', '-pkeyopt',
@@ -44,8 +46,19 @@ test('worker authenticates one isolated broker process at a time', { timeout: 10
         let result = {};
         if (message.method === 'tools/call') {
           const { brokerId, forceRefresh } = message.params.arguments;
-          const user = process.env.SAMSUNGPOP_USER_ID ?? null;
-          if (user && process.env.SAMSUNGPOP_USER_PASSWORD !== 'pw-' + user) process.exit(1);
+          const prefix = brokerId.toUpperCase();
+          const user = process.env[prefix + '_USER_ID'] ?? null;
+          if (user && process.env[prefix + '_USER_PASSWORD'] !== 'pw-' + user) process.exit(1);
+          if (user === 'account-rejected' || user === 'login-rejected' || user === 'unknown-error') {
+            const reason = user === 'account-rejected' ? '삼성증권 계좌인증 실패'
+              : user === 'login-rejected' ? '미래에셋증권 자동 로그인에 실패했습니다' : 'unexpected error';
+            const text = reason + ': ' + process.env[prefix + '_USER_PASSWORD'] + ' ${accountNumber}';
+            console.error(text);
+            console.log(JSON.stringify({ jsonrpc: '2.0', id: message.id, result: {
+              isError: true, content: [{ type: 'text', text }],
+            } }));
+            continue;
+          }
           if (user === 'cancelled') process.once('SIGTERM', () => {});
           await writeFile('started', '');
           if (user === 'first') {
@@ -68,8 +81,9 @@ test('worker authenticates one isolated broker process at a time', { timeout: 10
         WORKER_PRIVATE_KEY_FILE: privateFile, STOCK_PUBLIC_KEY_FILE: publicFile,
         OUTSIDE_SECRET: 'only-on-worker',
       },
-      stdio: ['ignore', 'pipe', 'inherit'],
+      stdio: ['ignore', 'pipe', 'pipe'],
     });
+    worker.stderr.setEncoding('utf8').on('data', chunk => { diagnostics += chunk; });
     const lines = createInterface({ input: worker.stdout });
     const [startup] = await Promise.race([
       once(lines, 'line'),
@@ -94,16 +108,15 @@ test('worker authenticates one isolated broker process at a time', { timeout: 10
       client.on('error', reject);
       client.end(JSON.stringify(body));
     });
-    const credentials = (portfolioId, user) => {
+    const credentials = (portfolioId, user, provider = 'samsungpop') => {
       const dek = randomBytes(32);
       const nonce = randomBytes(12);
       const cipher = createCipheriv('aes-256-gcm', dek, nonce);
-      cipher.setAAD(Buffer.from(`stock:v1:${id}:${portfolioId}:samsungpop:user_password`));
+      cipher.setAAD(Buffer.from(`stock:v1:${id}:${portfolioId}:${provider}:user_password`));
       const data = Buffer.concat([cipher.update('pw-' + user), cipher.final(), cipher.getAuthTag()]);
       const wrapped = publicEncrypt({ key: publicKey, oaepHash: 'sha256' }, dek);
       const password = ['v1', id, ...[wrapped, nonce, data].map(v => v.toString('base64'))].join('.');
       const fields = { user_id: user, user_password: password };
-      const provider = 'samsungpop';
       versions.set(portfolioId, createHash('sha256').update(JSON.stringify([portfolioId, provider, fields])).digest('base64url'));
       return { portfolioId, provider, operation: 'holdings', fields };
     };
@@ -143,6 +156,25 @@ test('worker authenticates one isolated broker process at a time', { timeout: 10
       brokerId: 'samsungpop', user: null, forceRefresh: false,
       directory: join(data, '1', 'samsungpop', 'manual'), inheritedSecret: null,
     } });
+
+    for (const [provider, user, stage, errorType] of [
+      ['samsungpop', 'account-rejected', 'account_verification', 'account_verification_failed'],
+      ['miraeasset', 'login-rejected', 'login', 'login_failed'],
+      ['samsungpop', 'unknown-error', 'broker_lookup', 'unclassified_tool_error'],
+    ]) {
+      assert.deepEqual(await lookup(credentials('4', user, provider)), {
+        status: 502, body: { error: 'broker lookup failed' },
+      });
+      const expected = '[broker-worker] ' + JSON.stringify({
+        operation: 'holdings', provider, mode: 'credentials', stage, error_type: errorType,
+      });
+      for (let attempt = 0; !diagnostics.includes(expected); attempt += 1) {
+        assert.ok(attempt < 100, 'missing failure diagnostic');
+        await delay(10);
+      }
+      assert.ok(!diagnostics.includes('pw-' + user));
+    }
+    assert.ok(!diagnostics.includes(accountNumber));
 
     const cancellation = new AbortController();
     const cancelled = assert.rejects(lookup(credentials('3', 'cancelled'), token, cancellation.signal), { name: 'AbortError' });

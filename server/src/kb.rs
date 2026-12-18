@@ -7,11 +7,16 @@ use ring::{
 };
 use sea_orm::{ConnectionTrait, DbBackend, Statement};
 
-use crate::{portfolio_db::PortfolioDb, envelope, integrations::{Fields, worker}};
+use crate::{
+    envelope,
+    integrations::{ApiErrorKind, ApiLookupResult, Fields, worker},
+    portfolio_db::PortfolioDb,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     io::Write,
+    net::Ipv4Addr,
     path::{Path, PathBuf},
     time::{Duration, Instant},
 };
@@ -67,6 +72,21 @@ fn random<const N: usize>() -> Result<[u8; N]> {
     let mut bytes = [0; N];
     SystemRandom::new().fill(&mut bytes).map_err(|_| anyhow!("난수 생성 실패"))?;
     Ok(bytes)
+}
+
+fn request_header() -> Value {
+    if let Ok(interfaces) = getifs::default_interfaces() {
+        for interface in interfaces.ipv4() {
+            if let Some(mac) = interface.mac_addr()
+                && let Ok(addresses) = interface.ipv4_addrs_by_filter(|ip| !ip.is_link_local())
+                && let Some(address) = addresses.first()
+            {
+                return json!({"ipAddr": address.addr().to_string(), "macAddr": mac.to_string()});
+            }
+        }
+    }
+    // 기본 경로에서 주소를 가져올 수 없는 환경은 KB 샘플 전문의 값을 사용한다.
+    json!({"ipAddr": Ipv4Addr::LOCALHOST.to_string(), "macAddr": "00:00:00:00:00:00"})
 }
 
 impl Kb {
@@ -195,24 +215,32 @@ impl Kb {
         if let Some(code) = header.get("resultCode") {
             ensure!(
                 code == "200" || code.as_u64() == Some(200),
-                "KB 요청이 거절되었습니다. 키·서비스 권한을 확인하세요"
+                anyhow!(ApiErrorKind::UpstreamRejected)
+                    .context("KB 요청이 거절되었습니다. 키·서비스 권한을 확인하세요")
             );
         }
-        if let Some(code) = header["processCode"].as_str() {
-            ensure!(
-                code.chars().all(|c| c == '0'),
-                "KB 업무 처리 실패. 권한과 조회 조건을 확인하세요"
-            );
-        }
+        // 조회 완료 응답은 processFlag가 A여도 업무 메시지 코드(예: 0024)를 포함한다.
+        let processed = match header["processFlag"].as_str() {
+            Some(flag) => flag == "A",
+            None => header["processCode"]
+                .as_str()
+                .is_none_or(|code| code.chars().all(|c| c == '0')),
+        };
+        ensure!(
+            processed,
+            anyhow!(ApiErrorKind::UpstreamRejected)
+                .context("KB 업무 처리 실패. 권한과 조회 조건을 확인하세요")
+        );
         data.get("dataBody")
             .filter(|v| !v.is_null())
             .cloned()
+            .ok_or(ApiErrorKind::MissingResponseBody)
             .context("KB 응답에 dataBody가 없습니다")
     }
 
     fn post(&self, path: &str, body: Value) -> RequestBuilder {
         self.client.post(format!("{}{path}", self.base)).json(&json!({
-            "dataHeader":{"ipAddr":"","macAddr":""}, "dataBody":body
+            "dataHeader":request_header(), "dataBody":body
         }))
     }
 
@@ -227,6 +255,7 @@ impl Kb {
         let token = body["access_token"]
             .as_str()
             .filter(|s| !s.is_empty())
+            .ok_or(ApiErrorKind::MissingToken)
             .context("KB 토큰 발급 실패")?;
         let ttl = body["expires_in"]
             .as_u64()
@@ -296,17 +325,22 @@ impl Kb {
         if envelope::enabled() {
             return worker::api(db.id,"",&fields,"kb",json!(query)).await;
         }
-        self.lookup(&fields, &sealed, Some(query)).await
+        self.lookup(&fields, &sealed, Some(query))
+            .await
+            .map_err(|(_, error)| error)
     }
 
-    pub async fn lookup(&self, fields:&Fields, sealed: &[u8], query:Option<Inquiry>) -> Result<Value> {
-        let keys:Credentials=serde_json::from_value(json!(fields))?;
-        let Some(query)=query else {
-            *self.session.lock().await=Some(self.issue(&keys,sealed.to_vec()).await?);
+    pub(crate) async fn lookup(&self, fields: &Fields, sealed: &[u8], query: Option<Inquiry>) -> ApiLookupResult {
+        let keys: Credentials = serde_json::from_value(json!(fields))
+            .map_err(|e| ("credential_validation", e.into()))?;
+        let Some(query) = query else {
+            *self.session.lock().await = Some(
+                self.issue(&keys, sealed.to_vec()).await.map_err(|e| ("token_issue", e))?,
+            );
             return Ok(Value::Null);
         };
-        let (tr, body) = query.request()?;
-        let (mut key, mut token) = self.auth(&keys, sealed, None).await?;
+        let (tr, body) = query.request().map_err(|e| ("request_validation", e))?;
+        let (mut key, mut token) = self.auth(&keys, sealed, None).await.map_err(|e| ("token_issue", e))?;
         let request = |key: &str, token: &str| {
             self.post(&format!("/api/v1/{tr}"), body.clone())
                 .header("appKey", key)
@@ -320,10 +354,11 @@ impl Kb {
             .and_then(|e| e.status())
             == Some(StatusCode::UNAUTHORIZED)
         {
-            (key, token) = self.auth(&keys, sealed, Some(&token)).await?;
+            (key, token) = self.auth(&keys, sealed, Some(&token)).await.map_err(|e| ("token_issue", e))?;
             result = Self::response(request(&key, &token)).await;
         }
-        Ok(json!({"source":"KB증권","tr":tr,"retrieved_at":chrono::Utc::now().to_rfc3339(),"data":result?}))
+        let data = result.map_err(|e| ("kb_lookup", e))?;
+        Ok(json!({"source":"KB증권","tr":tr,"retrieved_at":chrono::Utc::now().to_rfc3339(),"data":data}))
     }
 }
 
@@ -406,6 +441,7 @@ mod tests {
                 "/api/v1/iva60190",
                 "/oauth2/token",
                 "/api/v1/ivm10050",
+                "/api/v1/gss10030",
                 "/oauth2/token",
             ];
             for (i, path) in expected.into_iter().enumerate() {
@@ -431,6 +467,8 @@ mod tests {
                 let mut bytes = vec![0; length.unwrap()];
                 reader.read_exact(&mut bytes).await.unwrap();
                 let req: Value = serde_json::from_slice(&bytes).unwrap();
+                assert!(req["dataHeader"]["ipAddr"].as_str().unwrap().parse::<Ipv4Addr>().is_ok());
+                assert!(req["dataHeader"]["macAddr"].as_str().unwrap().parse::<getifs::MacAddr>().is_ok());
                 let body = &req["dataBody"];
                 let reply=if i==2{
                     assert_eq!(body["appKey"],"fixture-app");
@@ -439,12 +477,17 @@ mod tests {
                 }else if path=="/oauth2/token"{
                     assert_eq!(body["appSecret"],"fixture-secreT");
                     assert_eq!(body["grantType"],"client_credentials");
-                    json!({"dataHeader":{"resultCode":"200","processCode":"0000"},"dataBody":{"access_token":"fixture-token","expires_in":3600}})
+                    json!({"dataHeader":{"resultCode":"200","processFlag":"A","processCode":"0000"},"dataBody":{"access_token":"fixture-token","expires_in":3600}})
                 }else{
                     assert!(headers.contains("authorization: bearer fixture-token") && headers.contains("appkey: fixture-app"));
                     assert!(body.get("appSecret").is_none());
                     if i==1{assert_eq!(body["shrt_cd"],"005930")}
-                    json!({"dataHeader":{"resultCode":"200","processCode":"0000"},"dataBody":{"sample":true}})
+                    let header = match path {
+                        "/api/v1/ivm10050" => json!({"resultCode":"200","processCode":"0000"}),
+                        "/api/v1/gss10030" => json!({"resultCode":"200","processFlag":"B","processCode":"0000"}),
+                        _ => json!({"resultCode":"200","processFlag":"A","processCode":"0024"}),
+                    };
+                    json!({"dataHeader":header,"dataBody":{"sample":true}})
                 }.to_string();
                 stream.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",reply.len(),reply).as_bytes()).await.unwrap();
             }
@@ -479,6 +522,10 @@ mod tests {
         stdio.base = base;
         let company = serde_json::from_value(json!({"kind":"company","symbol":"005930"})).unwrap();
         assert!(stdio.query(&db, company).await.is_ok());
+        let overseas = serde_json::from_value(json!({"kind":"quote","symbol":"AAPL","exchange":"NAS"})).unwrap();
+        let error = stdio.query(&db, overseas).await.unwrap_err();
+        assert!(error.to_string().contains("KB 업무 처리 실패"));
+        assert!(matches!(error.downcast_ref(), Some(ApiErrorKind::UpstreamRejected)));
         assert_eq!(kb.connect(&db, secret_only("fixture-secreT")).await.unwrap()["configured"], true);
         kb.disconnect(&db).await.unwrap();
         assert!(stdio.query(&db, quote()).await.is_err());

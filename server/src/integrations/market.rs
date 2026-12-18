@@ -1,10 +1,10 @@
 //! 각 공급자의 환율과 시세를 원장 기준 통화 단위로 변환한다.
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashSet},
     time::{Duration, Instant},
 };
 
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use chrono::Utc;
 use reqwest::{Method, RequestBuilder, Url};
 use sea_orm::{
@@ -14,7 +14,7 @@ use sea_orm::{
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use super::{Fields, credentials, kst, worker};
+use super::{ApiErrorKind, Fields, credentials, kst, worker};
 use crate::{
     entity::{holding, settings},
     family::Store,
@@ -37,12 +37,11 @@ pub(super) async fn response(request: RequestBuilder) -> Result<Value> {
     let res = request
         .send()
         .await
-        .map_err(|_| anyhow::anyhow!("외부 API에 연결할 수 없습니다"))?;
+        .context("외부 API에 연결할 수 없습니다")?;
     let body = limited_body(res, 4 * 1024 * 1024)
         .await
-        .map_err(|_| anyhow::anyhow!("외부 API 응답을 읽을 수 없습니다"))?;
-    serde_json::from_slice(&body)
-        .map_err(|_| anyhow::anyhow!("외부 API 응답 형식이 올바르지 않습니다"))
+        .context("외부 API 응답을 읽을 수 없습니다")?;
+    serde_json::from_slice(&body).context("외부 API 응답 형식이 올바르지 않습니다")
 }
 
 fn rate_pair(unit: &str, rate: f64) -> Result<Option<(String, f64)>> {
@@ -70,7 +69,7 @@ fn parse_exim(body: &Value) -> Result<BTreeMap<String, f64>> {
     for row in body.as_array().context("수출입은행 환율 목록이 없습니다")? {
         ensure!(
             number(&row["result"]) == Some(1.0),
-            "수출입은행 API Key와 호출 한도를 확인하세요"
+            anyhow!(ApiErrorKind::UpstreamRejected).context("수출입은행 API Key와 호출 한도를 확인하세요")
         );
         let unit = row["cur_unit"]
             .as_str()
@@ -137,7 +136,7 @@ fn parse_hana(spec: &HanaSpec, data: &Value) -> Result<BTreeMap<String, f64>> {
     if let Some(check) = &spec.success {
         ensure!(
             data.pointer(&check.pointer) == Some(&check.equals),
-            "하나은행 API가 요청을 거절했습니다"
+            anyhow!(ApiErrorKind::UpstreamRejected).context("하나은행 API가 요청을 거절했습니다")
         );
     }
     let rows = data
@@ -231,7 +230,17 @@ pub(super) async fn rates(provider: &str, keys: &Fields) -> Result<BTreeMap<Stri
     }
 }
 
-pub(super) async fn sync_fx(store: &Store, provider: &str) -> Result<usize> {
+pub(super) type FxRates = BTreeMap<String, f64>;
+
+pub(super) async fn fx_configured(store: &Store, provider: &str) -> Result<bool> {
+    if provider == "kb" {
+        Ok(crate::kb::Kb::status(&store.db).await?["configured"] == true)
+    } else {
+        Ok(credentials(store, provider).await?.contains_key("api_key"))
+    }
+}
+
+pub(super) async fn fetch_fx(store: &Store, provider: &str) -> Result<FxRates> {
     let rate_map = match provider {
         "kb" => {
             let result = store
@@ -260,11 +269,15 @@ pub(super) async fn sync_fx(store: &Store, provider: &str) -> Result<usize> {
         }
     };
     ensure!(!rate_map.is_empty(), "갱신할 환율이 없습니다");
-    let count = rate_map.len();
+    Ok(rate_map)
+}
+
+pub(super) async fn save_fx(store: &Store, rates: FxRates) -> Result<usize> {
+    let count = rates.len();
     ops::update_market_data(
         &store.db,
         ops::MarketDataInput {
-            fx_rates: Some(rate_map),
+            fx_rates: Some(rates),
             ..Default::default()
         },
     )
@@ -306,6 +319,7 @@ pub(super) async fn issue_quote_session(provider: &str, keys: &Fields) -> Result
     let token = data[field]
         .as_str()
         .filter(|s| !s.is_empty())
+        .ok_or(ApiErrorKind::MissingToken)
         .context("토큰 발급에 실패했습니다. API 키와 사용 권한을 확인하세요")?;
     let ttl = data["expires_in"].as_u64().unwrap_or(1800).clamp(60, 86400);
     Ok(Session {
@@ -328,13 +342,14 @@ async fn quote_session(store: &Store, provider: &str, keys: &Fields) -> Result<S
     Ok(session)
 }
 
-struct QuoteTarget<'a> {
-    symbol: &'a str,
+#[derive(Clone, Eq, Ord, PartialEq, PartialOrd)]
+pub(super) struct QuoteTarget {
+    symbol: String,
     exchanges: &'static [&'static str],
     currency: &'static str,
 }
 
-fn target(symbol: &str) -> Option<QuoteTarget<'_>> {
+fn target(symbol: &str) -> Option<QuoteTarget> {
     let (ticker, exchanges, currency): (_, &[_], _) = match symbol.rsplit_once('.') {
         Some((s, "KS" | "KQ")) => (s, &["KRX"], "KRW"),
         Some((s, "T" | "TSE")) => (s, &["TSE"], "JPY"),
@@ -363,7 +378,7 @@ fn target(symbol: &str) -> Option<QuoteTarget<'_>> {
         return None;
     }
     Some(QuoteTarget {
-        symbol: ticker,
+        symbol: ticker.to_owned(),
         exchanges,
         currency,
     })
@@ -373,7 +388,11 @@ pub(super) fn is_quote_symbol(symbol: &str) -> bool {
     target(symbol).is_some()
 }
 
-impl QuoteTarget<'_> {
+impl QuoteTarget {
+    pub(super) fn supported_by(&self, provider: &str) -> bool {
+        provider != "kiwoom" || self.currency == "KRW"
+    }
+
     async fn quote(
         &self,
         client: &reqwest::Client,
@@ -382,6 +401,7 @@ impl QuoteTarget<'_> {
         keys: &Fields,
         session: Option<&Session>,
     ) -> Result<f64> {
+        let mut last_error = None;
         for &exchange in self.exchanges {
             let domestic = exchange == "KRX";
             let result = match provider {
@@ -393,7 +413,7 @@ impl QuoteTarget<'_> {
                             &store.db,
                             Inquiry {
                                 kind: "quote".into(),
-                                symbol: Some(self.symbol.to_owned()),
+                                symbol: Some(self.symbol.clone()),
                                 exchange: Some(exchange.into()),
                                 next_key: None,
                             },
@@ -430,21 +450,19 @@ impl QuoteTarget<'_> {
                     let req = if domestic {
                         req.query(&[
                             ("FID_COND_MRKT_DIV_CODE", "J"),
-                            ("FID_INPUT_ISCD", self.symbol),
+                            ("FID_INPUT_ISCD", self.symbol.as_str()),
                         ])
                     } else {
                         req.query(&[
                             ("AUTH", ""),
                             ("EXCD", if exchange == "AMX" { "AMS" } else { exchange }),
-                            ("SYMB", self.symbol),
+                            ("SYMB", self.symbol.as_str()),
                         ])
                     };
-                    response(req).await.map(|data| {
-                        (number(&data["rt_cd"]) == Some(0.0))
-                            .then(|| {
-                                number(&data["output"][if domestic { "stck_prpr" } else { "last" }])
-                            })
-                            .flatten()
+                    response(req).await.and_then(|data| {
+                        ensure!(number(&data["rt_cd"]) == Some(0.0), ApiErrorKind::UpstreamRejected);
+                        let field = if domestic { "stck_prpr" } else { "last" };
+                        Ok(number(&data["output"][field]))
                     })
                 }
                 "kiwoom" if domestic => response(
@@ -455,18 +473,20 @@ impl QuoteTarget<'_> {
                         .json(&json!({"stk_cd": self.symbol})),
                 )
                 .await
-                .map(|data| {
-                    (number(&data["return_code"]) == Some(0.0))
-                        .then(|| number(&data["cur_prc"]).map(f64::abs))
-                        .flatten()
+                .and_then(|data| {
+                    ensure!(number(&data["return_code"]) == Some(0.0), ApiErrorKind::UpstreamRejected);
+                    Ok(number(&data["cur_prc"]).map(f64::abs))
                 }),
                 _ => break,
             };
-            if let Ok(Some(price)) = result
-                && price > 0.0
-            {
-                return Ok(price);
+            match result {
+                Ok(Some(price)) if price > 0.0 => return Ok(price),
+                Err(error) => last_error = Some(error),
+                _ => {}
             }
+        }
+        if let Some(error) = last_error {
+            return Err(error.context("시세를 확인할 수 없습니다"));
         }
         bail!("시세를 확인할 수 없습니다")
     }
@@ -492,55 +512,204 @@ pub(super) async fn kb_domestic_price(store: &Store, symbol: &str) -> Result<f64
         .await
 }
 
+pub(super) struct QuoteClient<'a> {
+    store: &'a Store,
+    provider: &'a str,
+    keys: Fields,
+    session: Option<Session>,
+    remote: bool,
+    client: reqwest::Client,
+}
+
+impl<'a> QuoteClient<'a> {
+    pub(super) async fn new(store: &'a Store, provider: &'a str) -> Result<Self> {
+        let keys = credentials(store, provider).await?;
+        let remote = crate::envelope::enabled() && provider != "kb";
+        let session = if provider == "kb" {
+            ensure!(
+                crate::kb::Kb::status(&store.db).await?["configured"] == true,
+                "KB증권 Open API 키를 등록하세요"
+            );
+            None
+        } else {
+            ensure!(
+                keys.contains_key("app_key") && keys.contains_key("app_secret"),
+                "설정에서 App Key와 App Secret을 등록하세요"
+            );
+            if remote {
+                None
+            } else {
+                Some(quote_session(store, provider, &keys).await?)
+            }
+        };
+        Ok(Self {
+            store,
+            provider,
+            keys,
+            session,
+            remote,
+            client: http_client(),
+        })
+    }
+
+    pub(super) async fn fetch(&self, target: &QuoteTarget, symbol: &str) -> Result<Price> {
+        let result = if self.remote {
+            worker::api(
+                self.store.db.id,
+                self.provider,
+                &self.keys,
+                "quote",
+                json!(symbol),
+            )
+            .await
+            .and_then(|v| number(&v).filter(|n| *n > 0.).context("시세 응답 오류"))
+        } else {
+            target
+                .quote(
+                    &self.client,
+                    Some(self.store),
+                    self.provider,
+                    &self.keys,
+                    self.session.as_ref(),
+                )
+                .await
+        };
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        Ok(Price {
+            value: result?,
+            source: self.provider.to_owned(),
+        })
+    }
+}
+
+#[derive(Clone)]
+pub(super) struct Price {
+    value: f64,
+    source: String,
+}
+
+pub(super) type Prices = BTreeMap<QuoteTarget, Price>;
+
+pub(super) fn holding_price(prices: &Prices, symbol: &str, currency: &str) -> Option<f64> {
+    let target = target(symbol).filter(|target| target.currency == currency)?;
+    prices.get(&target).map(|price| price.value)
+}
+
+pub(super) fn remember_holding_prices(
+    prices: &mut Prices,
+    provider: &str,
+    holdings: &[crate::xlsx_import::ParsedHolding],
+) {
+    for holding in holdings {
+        if holding.asset_class.as_deref() == Some("cash") || holding.quantity == Some(0.0) {
+            continue;
+        }
+        if let Some(target) = holding.symbol.as_deref().and_then(target)
+            && target.currency == holding.currency
+            && let Some(value) = holding
+                .price
+                .filter(|price| price.is_finite() && *price > 0.0)
+        {
+            prices.entry(target).or_insert_with(|| Price {
+                value,
+                source: provider.to_owned(),
+            });
+        }
+    }
+}
+
+pub(super) struct QuotedStock {
+    stock_id: i64,
+    pub(super) symbol: String,
+    pub(super) target: QuoteTarget,
+}
+
+impl QuotedStock {
+    fn new(stock_id: i64, symbol: String) -> Option<Self> {
+        Some(Self {
+            stock_id,
+            target: target(&symbol)?,
+            symbol,
+        })
+    }
+}
+
+pub(super) async fn pending_quotes(
+    store: &Store,
+    priced_holding_ids: &HashSet<i64>,
+) -> Result<(Vec<QuotedStock>, usize)> {
+    let rows = store
+        .db
+        .conn
+        .query_all_raw(store.db.statement(
+            "SELECT s.id,s.symbol,h.id FROM portfolio_stocks s
+             LEFT JOIN portfolio_holdings h ON h.portfolio_id=s.portfolio_id AND h.stock_id=s.id
+             WHERE s.portfolio_id=? AND s.symbol IS NOT NULL AND s.asset_class<>'cash'",
+        ))
+        .await?;
+    let mut targets = BTreeMap::new();
+    for row in rows {
+        let holding_id: Option<i64> = row.try_get_by_index(2)?;
+        if !holding_id.is_some_and(|id| priced_holding_ids.contains(&id)) {
+            targets.insert(row.try_get_by_index(0)?, row.try_get_by_index(1)?);
+        }
+    }
+    let count = targets.len();
+    let stocks: Vec<_> = targets
+        .into_iter()
+        .filter_map(|(id, symbol)| QuotedStock::new(id, symbol))
+        .collect();
+    let invalid = count - stocks.len();
+    Ok((stocks, invalid))
+}
+
 pub(super) async fn sync_quotes(store: &Store, provider: &str) -> Result<(usize, usize)> {
     let stocks = model::load_stocks(&store.db).await?;
-    let keys = credentials(store, provider).await?;
-    let remote = crate::envelope::enabled() && provider != "kb";
-    let session = if provider == "kb" {
-        ensure!(
-            crate::kb::Kb::status(&store.db).await?["configured"] == true,
-            "KB증권 Open API 키를 등록하세요"
-        );
-        None
-    } else if remote {
-        None
-    } else {
-        Some(quote_session(store, provider, &keys).await?)
-    };
-    let client = http_client();
+    let client = QuoteClient::new(store, provider).await?;
     let mut prices = Vec::new();
     let mut failed = 0;
     for stock in stocks {
         if stock.asset_class == "cash" {
             continue;
         }
-        let Some(symbol) = stock.symbol.as_deref() else {
-            continue;
-        };
-        let Some(target) = target(symbol) else {
+        let Some(symbol) = stock.symbol else { continue };
+        let Some(stock) = QuotedStock::new(stock.id, symbol) else {
             failed += 1;
             continue;
         };
-        if provider == "kiwoom" && target.currency != "KRW" {
-            continue;
+        if stock.target.supported_by(provider) {
+            match client.fetch(&stock.target, &stock.symbol).await {
+                Ok(price) => prices.push((stock, price)),
+                Err(_) => failed += 1,
+            }
         }
-        let result = if remote {
-            worker::api(store.db.id, provider, &keys, "quote", json!(symbol))
-                .await
-                .and_then(|v| number(&v).filter(|n| *n > 0.).context("시세 응답 오류"))
-        } else {
-            target
-                .quote(&client, Some(store), provider, &keys, session.as_ref())
-                .await
-        };
-        match result {
-            Ok(price) => prices.push((stock.id, symbol.to_owned(), target.currency, price)),
-            Err(_) => failed += 1,
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
     }
+    Ok((save_quotes(store, &prices, &HashSet::new()).await?, failed))
+}
+
+pub(super) async fn save_shared_quotes(
+    store: &Store,
+    stocks: Vec<QuotedStock>,
+    prices: &Prices,
+    priced_holding_ids: &HashSet<i64>,
+) -> Result<usize> {
+    let updates: Vec<_> = stocks
+        .into_iter()
+        .filter_map(|stock| {
+            let price = prices.get(&stock.target)?.clone();
+            Some((stock, price))
+        })
+        .collect();
+    save_quotes(store, &updates, priced_holding_ids).await
+}
+
+async fn save_quotes(
+    store: &Store,
+    prices: &[(QuotedStock, Price)],
+    priced_holding_ids: &HashSet<i64>,
+) -> Result<usize> {
     if prices.is_empty() {
-        return Ok((0, failed));
+        return Ok(0);
     }
     let txn = store.db.begin_write().await?;
     let held = holding::Entity::find()
@@ -557,11 +726,15 @@ pub(super) async fn sync_quotes(store: &Store, provider: &str) -> Result<(usize,
          ON CONFLICT(portfolio_id,stock_id,currency) DO UPDATE SET price=excluded.price,source=excluded.source,updated_at=excluded.updated_at"
     };
     let mut count = 0;
-    for (stock_id, symbol, currency, price) in prices {
-        if !stocks
-            .iter()
-            .any(|s| s.id == stock_id && s.symbol.as_deref() == Some(&symbol))
-        {
+    for (stock, quote) in prices {
+        let stock_id = stock.stock_id;
+        let currency = stock.target.currency;
+        let price = quote.value;
+        if !stocks.iter().any(|s| {
+            s.id == stock_id
+                && s.symbol.as_deref() == Some(&stock.symbol)
+                && s.asset_class != "cash"
+        }) {
             continue;
         }
         txn.conn
@@ -573,16 +746,15 @@ pub(super) async fn sync_quotes(store: &Store, provider: &str) -> Result<(usize,
                     stock_id.into(),
                     currency.into(),
                     price.into(),
-                    provider.into(),
+                    quote.source.clone().into(),
                     stamp.clone().into(),
                 ],
             ))
             .await?;
         count += 1;
-        for h in held
-            .iter()
-            .filter(|h| h.stock_id == stock_id && h.currency == currency)
-        {
+        for h in held.iter().filter(|h| {
+            h.stock_id == stock_id && h.currency == currency && !priced_holding_ids.contains(&h.id)
+        }) {
             let Some(quantity) = h.quantity else { continue };
             let value = quantity * price;
             let basis = h
@@ -606,16 +778,18 @@ pub(super) async fn sync_quotes(store: &Store, provider: &str) -> Result<(usize,
             .await?;
         }
     }
-    settings::ActiveModel {
-        portfolio_id: Set(txn.id),
-        valuation_date: Set(Some(kst(Utc::now()).format("%Y-%m-%d").to_string())),
-        updated_at: Set(stamp),
-        ..Default::default()
+    if count > 0 {
+        settings::ActiveModel {
+            portfolio_id: Set(txn.id),
+            valuation_date: Set(Some(kst(Utc::now()).format("%Y-%m-%d").to_string())),
+            updated_at: Set(stamp),
+            ..Default::default()
+        }
+        .update(&txn.conn)
+        .await?;
     }
-    .update(&txn.conn)
-    .await?;
     txn.commit().await?;
-    Ok((count, failed))
+    Ok(count)
 }
 
 #[cfg(test)]

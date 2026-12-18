@@ -134,6 +134,12 @@ MySQL은 8.0.16 이상을 지원합니다. DB 준비, 이관에 필요한 권한
 
 서버에서 실행하며, 시작 시점에 이번 주기의 예약 조회가 밀려 있으면 한 번 실행합니다. **Sync**는 현재 예약과 별도로 조회를 시작합니다. 연동 탭에서 마지막 실행 결과와 공급자별 오류를 확인할 수 있습니다.
 
+자동 조회는 같은 시점에 예약이 도래한 원장을 한 회차로 묶습니다. 먼저 원장별로 계좌 보유종목과 현재가를 반영합니다. 이어서 환율 조회를 켜고 인증 정보를 등록한 원장 중 하나를 무작위로 선택합니다. 조회가 실패하거나 원장에 필요한 통화가 응답에 빠진 경우 다음 공급자에서 보완합니다. 받은 환율은 그 회차에 환율 조회를 켠 원장에 적용하고, 환율을 기다리는 계좌는 받은 잔고 응답으로 다시 반영합니다.
+
+현재가 조회를 켠 원장의 관심종목과 이번 회차에서 가격 갱신이 빠진 보유분에는 확보한 시세를 먼저 재사용합니다. 남은 종목은 현재가 조회를 켠 원장의 공급자를 무작위 순서로 돌며 조회합니다. 앞선 공급자가 성공한 종목은 해당 종목을 등록한 원장에 같은 시세를 적용합니다. 수동 **Sync**는 해당 원장의 설정으로 환율, 보유종목, 티커가 등록된 종목 시세를 조회합니다.
+
+서버는 자동 조회 결과를 저장할 때 해당 원장의 회차를 완료로 기록합니다. 서버가 도중에 중단되면 실행권이 해제되거나 만료된 뒤 완료 기록이 없는 원장을 다시 처리합니다.
+
 - **한국수출입은행**은 화면에 등록한 인증키로 매매기준율을 조회합니다. 당일 고시 전이나 휴일에는 이전 고시일을 조회합니다. `JPY(100)`처럼 묶음 단위로 표시되는 환율은 1단위당 원화로 변환합니다. [한국수출입은행 환율 정보](https://www.data.go.kr/data/3068846/openapi.do)
 - **하나은행**은 승인받은 호출 명세를 서버에 지정하고 화면에 발급받은 API Key를 저장합니다. 아래 서버 설정 예를 참조하세요. [하나은행 환율정보조회](https://apiportal.hanabank.com/dev/api/api/a204c224-3240-45ed-8ae2-9c844ec15a12)
 - **KB증권**은 설정 → 연동 → API 연결 → KB증권에서 Open API 키를 등록합니다. 국내·해외 보유종목은 인증된 계좌를 조회합니다. 잔고 API는 요청과 응답에 계좌번호가 없으며, 공개 명세에는 연결 가능한 계좌를 열거하는 API가 없습니다. 보유종목을 원장에 반영하려면 키에 연결된 계좌를 원장에 등록하고 같은 계좌번호를 연동 설정에 저장하세요. 키를 교체한 뒤에는 계좌번호를 다시 저장하세요. [KB Open API 문서](https://openapi.kbsec.com/apidoc_b2c)
@@ -269,6 +275,8 @@ flowchart LR
 | `GET` | `/<path..>` | `FileServer` (rank 10) | `static_dir`의 정적 파일. 빌드 결과가 없으면 `/`에 안내 페이지(`web_missing`) |
 
 정적 파일 서버는 rank 10이라 `/api/*`, `/mcp` 라우트가 먼저 매칭됩니다.
+
+`POST /api/import-xlsx`의 계좌 동기화 시각은 파일명에 있는 `YYYY-MM-DD` 날짜의 한국 시간 자정과 엑셀 문서의 생성 시각 순으로 확인합니다. 둘 다 확인할 수 없으면 서버가 업로드를 받은 시각을 사용합니다. 파일에 포함된 계좌 중 하나라도 마지막 동기화 시각이 업로드 기준 시각보다 최신이면 파일 전체를 거절합니다. `POST /api/import-xlsx-path`와 CLI의 `import` 명령은 서버가 잔고를 반영한 시각을 기록합니다.
 
 `POST /api/allocation/stocks`는 `stocks[]`의 각 항목에 `id`와 `asset_class`를 받습니다. `sector_allocations`를 보내면 해당 종목의 섹터 비중 전체를 교체합니다. 빈 배열이나 `null`은 모두 비우며, 생략하면 기존 배정을 유지합니다. 기존 배정이 바뀔 때는 `sector_change_reason`이 필요합니다. `POST /api/stocks`는 같은 비중 필드로 신규 종목도 등록할 수 있습니다. 두 경로의 `sector` 호환 입력은 단일 섹터를 100%로 배정합니다. 예시는 [MCP 종목 저장 명세](../docs/mcp.md#upsert_stocks)를 참고하세요.
 
@@ -443,9 +451,9 @@ erDiagram
 
 원장별 `sealed` 열에 App Key와 App Secret을 봉인해 저장합니다. 워커 모드의 이관 및 백업은 [키 등록 절차](../k8s/README.md#최초-키-등록과-이관)를 따릅니다. `verified_at`은 마지막 연결 확인 시각(UTC)입니다. 상태 조회 응답에는 `configured`와 `verified_at`만 포함됩니다. 로컬 모드에서는 최초 저장 때 생성되는 `<DB 파일>.kb-key`를 DB와 함께 복구할 수 있도록 접근 권한을 제한해 따로 백업하세요. 파일을 잃어버리면 설정에서 새 키 쌍을 등록할 수 있습니다. 액세스 토큰은 프로세스 메모리에만 캐시하며, HTTP와 stdio는 요청 시 DB의 현재 연결을 확인합니다.
 
-#### integration_schedule, integration_connections, stock_quotes
+#### integration_schedule, integration_run_lease, integration_connections, stock_quotes
 
-`integration_schedule`은 원장별 주기, 환율·현재가 공급자, 최근 예약 회차와 실행 결과를 보관합니다. `integration_connections`는 공급자별 보유종목 조회 여부와 AES-256-GCM으로 봉인한 연결 정보입니다. 워커 모드에서는 비밀번호와 API 키에 필드별 공개키 암호화를 추가하고 서버는 `.metadata-key`로 메타데이터만 읽습니다. 로컬 모드는 `.kb-key`를 사용합니다. `stock_quotes`에는 관심종목을 포함한 최신 시세를 종목·통화별로 저장합니다.
+`integration_schedule`은 원장별 주기, 환율·현재가 공급자, 최근 완료한 예약 회차와 실행 결과를 보관합니다. `integration_run_lease`는 서버 간 자동 조회 중복 실행을 막는 실행권과 만료 시각을 보관합니다. `integration_connections`는 공급자별 보유종목 조회 여부와 AES-256-GCM으로 봉인한 연결 정보입니다. 워커 모드에서는 비밀번호와 API 키에 필드별 공개키 암호화를 추가하고 서버는 `.metadata-key`로 메타데이터만 읽습니다. 로컬 모드는 `.kb-key`를 사용합니다. `stock_quotes`에는 관심종목을 포함한 최신 시세를 종목·통화별로 저장합니다.
 
 #### fx_rates — 환율
 
@@ -500,7 +508,7 @@ erDiagram
 | `account_number` | TEXT | | — | 계좌번호. 입력한 형식 그대로 저장 |
 | `account_type` | TEXT | | — | 계좌 종류. `CHECK`로 아래 5개만 허용 |
 | `created_at`, `updated_at` | TEXT | | `datetime('now')` | 앱이 쓰기마다 `updated_at`을 갱신 |
-| `last_synced_at` | TEXT | ✓ | `NULL` | 보유종목 조회 또는 엑셀 가져오기가 마지막으로 반영된 시각 (RFC 3339, UTC) |
+| `last_synced_at` | TEXT | ✓ | `NULL` | 마지막 보유종목 반영 시각 또는 웹에서 가져온 엑셀의 기준 시각 (RFC 3339, UTC) |
 
 제약: `UNIQUE (portfolio_id, company, account_number)`.
 
@@ -649,6 +657,7 @@ MySQL은 `schema_migrations`, SQLite는 `PRAGMA user_version`에 스키마 버�
 | 10 | [010_integrations.sql](migrations/010_integrations.sql) | 원장별 연동과 최신 시세 (MySQL 버전 4) |
 | 11 | [011_account_sync.sql](migrations/011_account_sync.sql) | 계좌별 마지막 동기화 시각 (MySQL 버전 5) |
 | 12 | [012_stock_sector_allocations.sql](migrations/012_stock_sector_allocations.sql) | 종목별 섹터 비중과 변경 이력. 기존 단일 섹터를 100%로 이관 (MySQL [버전 6](migrations/mysql/006_stock_sector_allocations.sql)) |
+| 13 | [013_integration_lease.sql](migrations/013_integration_lease.sql) | 자동 조회 실행권과 중단된 예약 재처리 (MySQL [버전 7](migrations/mysql/007_integration_lease.sql)) |
 
 **규칙**
 

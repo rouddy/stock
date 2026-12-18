@@ -195,6 +195,11 @@ async fn migrate_mysql(db: &DatabaseConnection, target: &DatabaseTarget) -> Resu
         }
         txn.commit().await?;
     }
+    if version < 7 {
+        db.execute_unprepared(include_str!("../migrations/mysql/007_integration_lease.sql"))
+            .await?;
+        db.execute_unprepared("INSERT IGNORE INTO schema_migrations VALUES (7)").await?;
+    }
     Ok(())
 }
 
@@ -265,7 +270,7 @@ async fn sqlite_version(db: &impl ConnectionTrait) -> Result<i64> {
 }
 
 async fn migrate_sqlite(db: &DatabaseConnection, target: &DatabaseTarget) -> Result<()> {
-    if sqlite_version(db).await? >= 12 {
+    if sqlite_version(db).await? >= 13 {
         return Ok(());
     }
     let txn = db
@@ -301,6 +306,11 @@ async fn migrate_sqlite(db: &DatabaseConnection, target: &DatabaseTarget) -> Res
         txn.execute_unprepared(include_str!("../migrations/012_stock_sector_allocations.sql")).await?;
         migrate_stock_sector_allocations(&txn).await?;
         txn.execute_unprepared("PRAGMA user_version = 12").await?;
+    }
+    if version < 13 {
+        txn.execute_unprepared(include_str!("../migrations/013_integration_lease.sql"))
+            .await?;
+        txn.execute_unprepared("PRAGMA user_version = 13").await?;
     }
     txn.commit().await?;
     Ok(())
