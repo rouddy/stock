@@ -416,6 +416,37 @@ pub(crate) async fn upsert_stock_in_txn(db: &PortfolioDb<DatabaseTransaction>, i
     }
 }
 
+/// ETF 비교표에서 미등록 종목만 신규 생성한다. 기존 분류와 목표는 덮어쓰지 않는다.
+pub async fn watch_etf_stock(
+    db: &PortfolioDb,
+    sector_id: i64,
+    etf: &str,
+    symbol: &str,
+    name: &str,
+) -> Result<i64> {
+    let txn = db.begin_write().await?;
+    let sector = model::load_sectors(&txn).await?.into_iter()
+        .find(|s| s.id == sector_id && s.benchmark_etfs.iter().any(|code| code == etf))
+        .context("벤치마크 설정이 변경되었습니다. 새로고침하세요")?;
+    // ETF 외부 조회와 쓰기 사이에 다른 요청이 먼저 등록했을 수 있다.
+    let key = crate::research::canonical_symbol(symbol);
+    if model::load_stocks(&txn).await?.iter().any(|s| match &s.symbol {
+        Some(ticker) => crate::research::canonical_symbol(ticker) == key,
+        None => s.name.eq_ignore_ascii_case(name.trim()),
+    }) {
+        bail!("이미 등록된 종목입니다. 기존 분류와 목표를 유지했습니다");
+    }
+    let id = upsert_stock_in_txn(&txn, StockInput {
+        name: Some(name.to_owned()),
+        symbol: Some(Some(symbol.to_owned())),
+        asset_class: Some(EQUITY.into()),
+        sector: Some(Some(sector.name)),
+        ..Default::default()
+    }, &mut Vec::new()).await?;
+    txn.commit().await?;
+    Ok(id)
+}
+
 /// 종목을 삭제한다. 연결된 보유 잔고가 0일 때만 성공한다(보유 주식이 남아 있으면 거부).
 pub async fn delete_stocks(db: &PortfolioDb, ids: &[i64]) -> Result<Vec<String>> {
     if ids.is_empty() {

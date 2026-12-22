@@ -314,6 +314,32 @@ struct UpsertStocksRequest {
     stocks: Vec<ops::StockInput>,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WatchEtfStock {
+    etf: String,
+    symbol: String,
+}
+
+#[post("/sectors/<id>/watchlist", data = "<data>", format = "application/json")]
+async fn watch_etf_stock(db: Editable<'_>, id: i64, data: Data<'_>) -> JsonApiResult {
+    let req: WatchEtfStock = read_json_body(data).await?;
+    let portfolio = db.0.portfolio().await.map_err(auth::internal)?;
+    // 클라이언트가 보내는 이름·비중을 신뢰하지 않고, 표시한 상위 종목에서 직접 찾는다.
+    let fund = crate::research::comparison::top_holdings(&portfolio, id, &req.etf)
+        .await.map_err(|e| (Status::BadRequest, e.to_string()))?;
+    let symbol = req.symbol.trim().to_ascii_uppercase();
+    let row = fund.rows.iter().find(|row| {
+        row.symbol.as_deref() == Some(symbol.as_str()) && row.match_status != "unresolved"
+    }).ok_or_else(|| (Status::BadRequest, "추가할 수 있는 ETF 상위 종목을 선택하세요".into()))?;
+    if row.id.is_some() || row.tracked_stock_id.is_some() {
+        return Err((Status::Conflict, "보유 또는 관심종목에 이미 등록되어 있습니다".into()));
+    }
+    let stock_id = ops::watch_etf_stock(db.inner(), id, &fund.symbol, &symbol, &row.name)
+        .await.map_err(|e| (Status::BadRequest, e.to_string()))?;
+    to_json_response(&json!({"id":stock_id}))
+}
+
 #[post("/stocks", data = "<data>", format = "application/json")]
 async fn api_upsert_stocks(db: Editable<'_>, data: Data<'_>) -> JsonApiResult {
     let req: UpsertStocksRequest = read_json_body(data).await?;
@@ -720,6 +746,7 @@ pub fn build(figment: Figment, config: AppConfig, db: DatabaseConnection) -> Roc
                 api_delete_holdings,
                 api_delete_holding_one,
                 api_upsert_stocks,
+                watch_etf_stock,
                 api_delete_stocks,
                 api_delete_stock_one,
                 save_asset_classes,

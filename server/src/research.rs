@@ -2,6 +2,8 @@
 pub mod catalog;
 pub mod comparison;
 mod funds;
+#[cfg(test)]
+pub(crate) use funds::cache_test_fund;
 pub mod market_caps;
 
 use crate::{kb, model};

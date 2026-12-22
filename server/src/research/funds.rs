@@ -11,10 +11,20 @@ use tokio::sync::Mutex;
 
 type Snapshot = Arc<(Basket, Value)>;
 type FundCache = BTreeMap<String, (Instant, Snapshot)>;
+static CACHE: LazyLock<Mutex<FundCache>> = LazyLock::new(Mutex::default);
+
+#[cfg(test)]
+pub(crate) async fn cache_test_fund(symbol: &str, csv: &[u8]) {
+    let fund = json!({"name":"테스트 ETF","holdings_url":"https://example.com/test.csv"});
+    let snapshot = Arc::new((parse_csv(csv).unwrap(), fund));
+    CACHE.lock().await.insert(
+        symbol.into(),
+        (Instant::now() + Duration::from_secs(60), snapshot),
+    );
+}
 
 // 웹 탭을 전환하거나 원장을 새로 읽어도 ETF 원본만 재사용한다. 사용자별 비교값은 매번 계산한다.
 pub(super) async fn cached(symbol: &str) -> Result<Snapshot> {
-    static CACHE: LazyLock<Mutex<FundCache>> = LazyLock::new(Mutex::default);
     {
         let mut cache = CACHE.lock().await;
         cache.retain(|_, (until, _)| *until > Instant::now());
