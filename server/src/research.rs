@@ -6,6 +6,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
+pub fn is_etf_code(code: &str) -> bool {
+    ((1..=5).contains(&code.len()) && code.bytes().all(|c| c.is_ascii_uppercase()))
+        || (code.len() == 6 && code.as_bytes()[0].is_ascii_digit() && code.bytes().all(|c| c.is_ascii_alphanumeric()))
+}
+
 #[derive(Serialize)]
 pub struct Benchmark {
     pub symbol: &'static str,

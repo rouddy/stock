@@ -102,6 +102,8 @@ pub struct Sector {
     pub id: i64,
     pub name: String,
     pub description: String,
+    /// 비교 탭 순서대로 나열한 상장 ETF 코드
+    pub benchmark_etfs: Vec<String>,
     /// 위험자산 내 목표(%)
     pub target_weight: f64,
     /// 위험자산 내 점검 상한(%)
@@ -110,17 +112,20 @@ pub struct Sector {
     pub sort_order: i64,
 }
 
-impl From<sector::Model> for Sector {
-    fn from(m: sector::Model) -> Self {
-        Self {
+impl TryFrom<sector::Model> for Sector {
+    type Error = anyhow::Error;
+
+    fn try_from(m: sector::Model) -> Result<Self> {
+        Ok(Self {
             id: m.id,
             name: m.name,
             description: m.description,
+            benchmark_etfs: serde_json::from_str(&m.benchmark_etfs).context("섹터의 ETF 목록 형식 오류")?,
             target_weight: m.target_weight,
             max_weight: m.max_weight,
             tolerance_pp: m.tolerance_pp,
             sort_order: m.sort_order,
-        }
+        })
     }
 }
 
@@ -447,14 +452,14 @@ pub async fn load_asset_classes<C: ConnectionTrait>(db: &PortfolioDb<C>) -> Resu
 }
 
 pub async fn load_sectors<C: ConnectionTrait>(db: &PortfolioDb<C>) -> Result<Vec<Sector>> {
-    Ok(sector::Entity::find().filter(sector::Column::PortfolioId.eq(db.id))
+    sector::Entity::find().filter(sector::Column::PortfolioId.eq(db.id))
         .order_by_asc(sector::Column::SortOrder)
         .order_by_asc(sector::Column::Id)
         .all(&db.conn)
         .await?
         .into_iter()
-        .map(Into::into)
-        .collect())
+        .map(TryInto::try_into)
+        .collect()
 }
 
 pub async fn load_sector_groups<C: ConnectionTrait>(db: &PortfolioDb<C>) -> Result<Vec<SectorGroup>> {

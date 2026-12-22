@@ -578,6 +578,8 @@ fn tool_definitions(transport: Transport) -> Vec<Value> {
                                 "name": { "type": "string" },
                                 "new_name": { "type": "string" },
                                 "description": { "type": "string" },
+                                "benchmark_etfs": { "type": "array", "items": { "type": "string" }, "uniqueItems": true,
+                                    "description": "탭에 표시할 국내·미국 ETF 종목코드 전체 목록. 생략하면 유지, []이면 모두 제거" },
                                 "target_weight": { "type": "number", "minimum": 0, "maximum": 100, "description": "위험자산 내 목표(%)" },
                                 "max_weight": nullable_number("위험자산 내 점검 상한(%)"),
                                 "tolerance_pp": nullable_number("허용 범위(%p). null이면 기본값"),
