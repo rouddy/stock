@@ -58,6 +58,20 @@ export interface SectorView {
   positions: { stockId: number; valueKrw: number; weight: number | null }[]
 }
 
+export interface SectorMarketCaps {
+  coverage: number
+  incomplete: boolean
+  rows: {
+    stockIds: number[]
+    marketCapKrw: number
+    asOf: string
+    marketCapWeight: number
+    holdingWeight: number
+    diffPp: number
+    multiple: number
+  }[]
+}
+
 export interface SectorGroupView {
   id: number
   name: string
@@ -470,9 +484,10 @@ export async function portfolioFetch(url: string, init?: RequestInit) {
   return res
 }
 
-async function graphql<T>(view: PortfolioView, query: string, variables?: Record<string, unknown>): Promise<T> {
+async function graphql<T>(view: PortfolioView, query: string, variables?: Record<string, unknown>, signal?: AbortSignal): Promise<T> {
   const res = await portfolioFetch('/api/graphql', {
     method: 'POST',
+    signal,
     headers: { 'Content-Type': 'application/json', Accept: 'application/json', 'X-Portfolio-View': view },
     body: JSON.stringify({ query, variables }),
   })
@@ -563,6 +578,16 @@ async function requestJson<T>(method: 'POST' | 'DELETE', url: string, body: unkn
 export const api = {
   dashboard: (view: PortfolioView, includeHoldings: boolean) =>
     graphql<Dashboard>(view, DASHBOARD_QUERY, { changeLimit: 20, includeHoldings }),
+  sectorMarketCaps: async (view: PortfolioView, sectorId: number, signal: AbortSignal) => {
+    const data = await graphql<{ sectorMarketCaps: SectorMarketCaps }>(view, /* GraphQL */ `
+      query MarketCaps($sectorId: Int!) {
+        sectorMarketCaps(sectorId: $sectorId) {
+          coverage incomplete
+          rows { stockIds marketCapKrw asOf marketCapWeight holdingWeight diffPp multiple }
+        }
+      }`, { sectorId }, signal)
+    return data.sectorMarketCaps
+  },
   createAccount: (account: AccountCreatePayload) =>
     requestJson<unknown>('POST', '/api/accounts', { accounts: [{ ...account, create_only: true }] }),
   deleteAccount: (id: number) => requestJson<DeleteResult>('DELETE', '/api/accounts', { ids: [id] }),

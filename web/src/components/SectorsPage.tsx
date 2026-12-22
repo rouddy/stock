@@ -2,6 +2,7 @@ import { useEffect } from 'react'
 import type { Dashboard, PortfolioView, SectorView, StockView } from '../api'
 import { fmtKrw, fmtPct, fmtPp } from '../format'
 import { Card } from './Cards'
+import { MarketCapComparison } from './MarketCapComparison'
 import { StatusBadge } from './StatusBadge'
 
 interface Props {
@@ -102,6 +103,7 @@ export function SectorsPage({ data, sectorId, view, editable }: Props) {
     return <>
       {back}
       <SectorHeading sector={sector} />
+      <MarketCapComparison sector={sector} stocks={byId} view={view} />
       <SectorStocks sector={sector} stocks={byId} watched={watched.get(sector.name) ?? []} />
     </>
   }

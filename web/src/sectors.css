@@ -88,3 +88,55 @@
   .sector-stocks table.data { font-size: 12px; }
   .sector-stocks table.data th { font-size: 11px; }
 }
+
+/* 시총·벤치마크 공통 비교표 */
+.coverage-line, .sector-error {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 6px 12px;
+  margin-bottom: 12px;
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+.coverage-line > span, .sector-comparison small { color: var(--text-secondary); font-size: 12px; }
+.sector-error { padding: 12px; border-left: 3px solid var(--status-warning); background: var(--hover); }
+.comparison-excluded { margin-top: 12px; overflow-wrap: anywhere; }
+.weight-comparison { list-style: none; padding: 0; margin: 0; font-size: 13px; }
+.weight-comparison li {
+  display: grid;
+  grid-template-columns: minmax(155px, 1fr) minmax(220px, 1.7fr) 100px 128px;
+  align-items: center;
+  gap: 24px;
+  padding: 12px 0;
+  border-top: 1px solid var(--grid);
+}
+.weight-comparison li:last-child { padding-bottom: 2px; }
+.comparison-name { min-width: 0; overflow-wrap: anywhere; }
+.weight-bar { display: grid; grid-template-columns: 2.5em 1fr 4.8em; align-items: center; gap: 8px; color: var(--text-secondary); }
+.weight-bar.current { color: var(--text-primary); font-weight: 600; margin-bottom: 4px; }
+.weight-track, .weight-track span { height: 7px; border-radius: 4px; }
+.weight-track { background: var(--grid); }
+.weight-track span { display: block; background: var(--series-3); }
+.current .weight-track span { background: var(--series-1); }
+.comparison-diff, .weight-multiple { display: flex; flex-direction: column; gap: 2px; }
+.comparison-detail { justify-self: end; text-align: right; }
+.weight-multiple strong { font-size: 16px; font-variant-numeric: tabular-nums; }
+
+@media (max-width: 830px) {
+  .weight-comparison li {
+    grid-template-columns: minmax(0, 1fr) auto;
+    gap: 10px;
+    padding: 14px 0;
+  }
+  .comparison-detail { grid-column: 2; grid-row: 1; }
+  .weight-pair { grid-column: 1; }
+  .comparison-diff { grid-column: 2; }
+}
+@media (max-width: 480px) {
+  .sector-comparison { padding: 14px; }
+  .weight-bar { font-size: 12px; gap: 4px; grid-template-columns: 2.1em 1fr 4.4em; }
+  .comparison-diff { font-size: 12px; }
+  .weight-comparison .button { padding-inline: 8px; }
+}
