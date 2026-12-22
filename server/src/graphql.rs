@@ -29,6 +29,17 @@ pub struct Query;
 
 #[Object]
 impl Query {
+    /// 등록한 벤치마크의 공시 비중 상위 10개와 해당 섹터의 실제 보유 비중을 비교한다.
+    async fn sector_etf(
+        &self,
+        ctx: &Context<'_>,
+        sector_id: i64,
+        symbol: String,
+    ) -> async_graphql::Result<crate::research::comparison::SectorEtf> {
+        let p = ctx.data::<model::Portfolio>()?;
+        crate::research::comparison::top_holdings(p, sector_id, &symbol).await.map_err(gql_err)
+    }
+
     /// 해당 섹터의 보유 기업 중 원화 시가총액을 확인한 종목끼리 비중을 비교한다.
     async fn sector_market_caps(
         &self,

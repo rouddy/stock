@@ -2,6 +2,33 @@
 use super::{Basket, Holding, benchmark, catalog, download, is_etf_code, parse_csv};
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
+use std::{
+    collections::BTreeMap,
+    sync::{Arc, LazyLock},
+    time::{Duration, Instant},
+};
+use tokio::sync::Mutex;
+
+type Snapshot = Arc<(Basket, Value)>;
+type FundCache = BTreeMap<String, (Instant, Snapshot)>;
+
+// 웹 탭을 전환하거나 원장을 새로 읽어도 ETF 원본만 재사용한다. 사용자별 비교값은 매번 계산한다.
+pub(super) async fn cached(symbol: &str) -> Result<Snapshot> {
+    static CACHE: LazyLock<Mutex<FundCache>> = LazyLock::new(Mutex::default);
+    {
+        let mut cache = CACHE.lock().await;
+        cache.retain(|_, (until, _)| *until > Instant::now());
+        if let Some((_, snapshot)) = cache.get(symbol) {
+            return Ok(snapshot.clone());
+        }
+    }
+    let snapshot = Arc::new(fetch(symbol).await?);
+    CACHE.lock().await.insert(
+        symbol.into(),
+        (Instant::now() + Duration::from_secs(1800), snapshot.clone()),
+    );
+    Ok(snapshot)
+}
 
 fn parse_components(data: &Value, domestic: bool) -> Result<Basket> {
     let result = &data["result"];
