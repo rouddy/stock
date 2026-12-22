@@ -1,0 +1,90 @@
+/* 섹터 목록과 상세 */
+.sector-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 16px;
+}
+
+.sector-tile {
+  display: flex;
+  flex-direction: column;
+  color: inherit;
+  text-decoration: none;
+  font-variant-numeric: tabular-nums;
+}
+
+.sector-tile:hover, .sector-tile:focus-visible { border-color: var(--series-1); }
+.sector-title, .sector-amount, .sector-counts {
+  display: flex;
+  align-items: center;
+  gap: 6px 12px;
+}
+.sector-title h3, .sector-title h2, .sector-heading p { overflow-wrap: anywhere; }
+.sector-title h3 { font-size: 15px; }
+.sector-title h2 { font-size: 20px; }
+.sector-arrow { margin-left: auto; font-size: 20px; color: var(--text-secondary); line-height: 1; }
+.sector-description {
+  margin: 8px 0 18px;
+  font-size: 13px;
+  color: var(--text-secondary);
+  overflow-wrap: anywhere;
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow: hidden;
+}
+.sector-amount { margin-top: auto; flex-wrap: wrap; justify-content: space-between; }
+.sector-amount strong { font-size: 18px; }
+.sector-amount small, .sector-stats small { font-size: 12.5px; color: var(--text-secondary); font-weight: 400; }
+.sector-meter {
+  position: relative;
+  height: 6px;
+  background: var(--grid);
+  margin: 12px 0 14px;
+  border-radius: 4px;
+}
+.sector-meter span { display: block; height: 100%; border-radius: inherit; background: var(--series-1); }
+.sector-meter i {
+  position: absolute;
+  top: -3px;
+  height: 12px;
+  width: 2px;
+  background: var(--text-primary);
+  box-shadow: 0 0 0 1px var(--surface-1);
+}
+.sector-counts { flex-wrap: wrap; font-size: 12.5px; color: var(--text-secondary); }
+.sector-counts span:last-child { margin-left: auto; }
+.sector-back { align-self: flex-start; font-size: 13px; }
+.sector-stats {
+  margin: 16px 0 0;
+  padding-top: 14px;
+  border-top: 1px solid var(--grid);
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 12px 16px;
+}
+.sector-stats dt, .sector-stock-name small { color: var(--text-secondary); font-size: 12.5px; }
+.sector-stats dd { font-weight: 600; font-size: 19px; margin: 3px 0 0; overflow-wrap: anywhere; }
+.sector-stats small { display: inline-block; }
+.sector-note { overflow-wrap: anywhere; white-space: pre-line; }
+.sector-stock-name { display: flex; flex-direction: column; min-width: 6em; overflow-wrap: anywhere; }
+.sector-stocks table.data td { vertical-align: middle; }
+
+@media (max-width: 1080px) {
+  .sector-grid, .sector-stats { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+
+@media (max-width: 760px) {
+  .sector-grid { grid-template-columns: minmax(0, 1fr); gap: 12px; }
+  .sector-stats dd { font-size: 16px; }
+  .sector-description { margin-bottom: 12px; }
+  .sector-stocks table.data :is(th, td) { padding-inline: 4px; }
+  .page-nav .tab-btn { flex: auto; text-align: center; padding-inline: 4px; }
+}
+
+@media (max-width: 480px) {
+  .page:has(.sector-grid, .sector-heading) { padding-inline: 12px; }
+  .sector-heading, .sector-tile, .sector-stocks .card { padding: 14px; }
+  .sector-stocks table.data { font-size: 12px; }
+  .sector-stocks table.data th { font-size: 11px; }
+}
