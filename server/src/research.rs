@@ -1,5 +1,6 @@
 //! 운용사 공개 보유내역과 로컬 섹터 목표를 같은 분모로 비교한다.
 pub mod catalog;
+mod funds;
 pub mod market_caps;
 
 use crate::{kb, model, summary};
@@ -86,9 +87,11 @@ struct Holding {
     weight: Option<f64>,
 }
 struct Basket {
-    date: String,
+    source: &'static str,
+    date: Option<String>,
     stocks: Vec<Holding>,
-    other_weight: f64,
+    // 전체 명세가 공개된 경우에만 주식 외 비중을 알 수 있다.
+    other_weight: Option<f64>,
     missing_weights: usize,
 }
 
@@ -157,28 +160,33 @@ fn parse_csv(bytes: &[u8]) -> Result<Basket> {
     }
     ensure!(!stocks.is_empty(), "ETF 주식 보유내역이 비어 있습니다");
     Ok(Basket {
-        date: date.context("ETF 보유내역 기준일 누락")?.to_string(),
+        source: "iShares",
+        date: Some(date.context("ETF 보유내역 기준일 누락")?.to_string()),
         stocks,
-        other_weight,
+        other_weight: Some(other_weight),
         missing_weights,
     })
 }
 
 // 거래소가 다른 동명 티커를 같은 주식으로 취급하지 않는다.
 fn local_symbol(h: &Holding) -> Option<String> {
-    if h.symbol == "-" || h.symbol.is_empty() {
+    let code = h.symbol.replace([' ', '-'], ".");
+    if code.len() > 12 || code.split('.').any(|s| s.is_empty() || !s.bytes().all(|c| c.is_ascii_alphanumeric())) {
         return None;
     }
     let ex = h.exchange.to_ascii_uppercase();
-    let suffix = if ex.contains("NASDAQ") || ex.contains("NYSE") || ex.contains("NEW YORK STOCK EXCHANGE") || ex.contains("CBOE")
+    let suffix = if ex == "NASDAQ" || ex.starts_with("NASDAQ STOCK") || ex.contains("NYSE")
+        || ex.contains("NEW YORK STOCK EXCHANGE") || ex == "CBOE" || ex == "AMEX"
     {
         ""
     } else if ex.contains("TOKYO") {
         ".T"
     } else if ex.contains("KOSDAQ") {
         ".KQ"
-    } else if ex.contains("KOREA") {
+    } else if ex.contains("KOREA") || ex == "KOSPI" {
         ".KS"
+    } else if ex.contains("HONG KONG") || ex == "HONG_KONG" {
+        ".HK"
     } else if ex.contains("SHANGHAI") {
         ".SS"
     } else if ex.contains("SHENZHEN") {
@@ -186,7 +194,7 @@ fn local_symbol(h: &Holding) -> Option<String> {
     } else {
         return None;
     };
-    Some(format!("{}{suffix}", h.symbol))
+    Some(format!("{code}{suffix}"))
 }
 
 #[derive(Deserialize)]
@@ -223,20 +231,18 @@ fn benchmark(input: &str) -> Result<(String, Value)> {
 }
 
 pub async fn compare(db: &PortfolioDb, args: Comparison) -> Result<Value> {
-    let (url, fund) = benchmark(&args.etf)?;
     let limit = args.limit.unwrap_or(50);
     ensure!((1..=200).contains(&limit), "limit은 1~200입니다");
     let p = model::load_snapshot(db).await?;
     let s = sector(&p, &args.sector)?;
-    let response = kb::http_client().get(url).send().await?;
-    let basket = parse_csv(&kb::limited_body(response, 4 * 1024 * 1024).await?)?;
-    compare_basket(&p, s, basket, fund, limit, args.offset.unwrap_or(0))
+    let (basket, fund) = funds::fetch(&args.etf).await?;
+    compare_basket(&p, s, &basket, fund, limit, args.offset.unwrap_or(0))
 }
 
 fn compare_basket(
     p: &model::Portfolio,
     s: &model::Sector,
-    basket: Basket,
+    basket: &Basket,
     fund: Value,
     limit: usize,
     offset: usize,
@@ -248,7 +254,7 @@ fn compare_basket(
     let mut rows = Vec::new();
     for holding in &basket.stocks {
         if let Some(key) = local_symbol(holding) {
-            let row = members.entry(key).or_insert((&holding.name, Some(0.0)));
+            let row = members.entry(canonical_symbol(&key)).or_insert((&holding.name, Some(0.0)));
             row.1 = row.1.zip(holding.weight).map(|(sum, w)| sum + w);
         } else {
             rows.push(json!({"name":holding.name,"symbol":holding.symbol,"exchange":holding.exchange,"etf_weight":holding.weight,"match_status":"unresolved","current_sector_weight":null,"target_sector_weight":null,"diff_pp":null}));
@@ -258,17 +264,17 @@ fn compare_basket(
         let fraction = stock.sector_allocations.iter().find(|a| a.sector == s.name)?.weight / 100.0;
         Some((stock, fraction))
     }) {
-        let matched = stock.symbol.as_ref().and_then(|key| members.remove(key));
+        let matched = stock.symbol.as_ref().and_then(|key| members.remove(&canonical_symbol(key)));
         let weight = matched.and_then(|(_, weight)| weight);
         let target = stock.target_weight.filter(|_| budget > 0.0).map(|w| 100.0 * w * fraction / budget);
         rows.push(json!({"name":stock.name,"symbol":stock.symbol,"id":stock.id,"held":stock.held,"etf_weight":weight,
-            "match_status":if matched.is_some(){"matched"}else{"portfolio_only"},
+            "match_status":if matched.is_some(){"matched"}else if basket.other_weight.is_none(){"outside_top_10"}else{"portfolio_only"},
             "current_sector_weight":(!weights.is_empty()).then(||weights.get(&stock.id).copied().unwrap_or(0.0)),"target_sector_weight":target,
             "diff_pp":target.zip(weight).map(|(t,w)|t-w)}));
     }
     for (symbol, (name, weight)) in members {
         rows.push(json!({"name":name,"symbol":symbol,"etf_weight":weight,"match_status":"etf_only",
-            "tracked_stock_id":p.stocks.iter().find(|s|s.symbol.as_ref()==Some(&symbol)).map(|s|s.id),
+            "tracked_stock_id":p.stocks.iter().find(|s|s.symbol.as_deref().is_some_and(|code|canonical_symbol(code)==symbol)).map(|s|s.id),
             "current_sector_weight":(!weights.is_empty()).then_some(0),"target_sector_weight":(budget>0.0).then_some(0),"diff_pp":weight.filter(|_|budget>0.0).map(|v|-v)}));
     }
     rows.sort_by(|a, b| {
@@ -279,7 +285,8 @@ fn compare_basket(
     });
     let count = rows.len();
     Ok(
-        json!({"source":"iShares","benchmark":fund,"as_of":basket.date,"valuation_date":p.settings.valuation_date,
+        json!({"source":basket.source,"benchmark":fund,"as_of":basket.date,"valuation_date":p.settings.valuation_date,
+        "top_10_only":basket.other_weight.is_none(),
         "sector":s.name,"description":s.description,"non_equity_weight":basket.other_weight,"missing_weight_count":basket.missing_weights,"count":count,
         "next_offset":offset.checked_add(limit).filter(|v|*v<count),"rows":rows.into_iter().skip(offset).take(limit).collect::<Vec<_>>() }),
     )
@@ -318,7 +325,7 @@ mod tests {
         assert_eq!(positions[1].value_krw, 100.0);
         assert_eq!(positions[1].weight, Some(20.0));
         let basket = parse_csv(b"Fund Holdings as of,\"Nov 27, 2026\"\nTicker,Name,Asset Class,Exchange,Weight (%)\nAAA,Company,Equity,NASDAQ,70\nBBB,Other,Equity,NASDAQ,30\n").unwrap();
-        let result = compare_basket(&portfolio, sector(&portfolio, "AI").unwrap(), basket, Value::Null, 50, 0).unwrap();
+        let result = compare_basket(&portfolio, sector(&portfolio, "AI").unwrap(), &basket, Value::Null, 50, 0).unwrap();
         assert_eq!(result["rows"][0]["symbol"], "AAA");
         assert_eq!(result["rows"][0]["current_sector_weight"], 20.0);
         assert_eq!(result["rows"][0]["target_sector_weight"], 25.0);
@@ -339,9 +346,9 @@ mod tests {
     #[test]
     fn csv_preserves_date_cash_and_exchange() {
         let b=parse_csv(b"Demo ETF\nFund Holdings as of,\"Nov 27, 2026\"\nTicker,Name,Sector,Asset Class,Exchange,Weight (%)\nAAA,\"AA, Inc\",IT,Equity,NASDAQ,95.3\nUSD,Cash,Cash,Cash,-,4.7\n").unwrap();
-        assert_eq!(b.date, "2026-11-27");
+        assert_eq!(b.date.as_deref(), Some("2026-11-27"));
         assert_eq!(local_symbol(&b.stocks[0]).as_deref(), Some("AAA"));
-        assert_eq!(b.other_weight, 4.7);
+        assert_eq!(b.other_weight, Some(4.7));
         assert!(parse_csv(b"<html>maintenance</html>").is_err());
     }
 }

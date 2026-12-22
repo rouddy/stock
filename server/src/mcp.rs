@@ -393,7 +393,7 @@ fn tool_definitions(transport: Transport) -> Vec<Value> {
             }},"annotations":external_read}),
         json!({"name":"list_etf_benchmarks","title":"비교 ETF 검색","description":"국내·미국 상장 ETF 명부를 티커·상품명·투자 목적으로 검색한다. 인자를 생략하면 기본 ETF와 운용사 보유내역 출처를 반환한다.",
             "inputSchema":{"type":"object","additionalProperties":false,"properties":{"query":{"type":"string","minLength":1,"maxLength":100,"description":"한글·영문 상품명 키워드 또는 티커"}}},"annotations":external_read}),
-        json!({"name":"compare_sector_etf","title":"ETF와 섹터 구성 비교","description":"iShares의 공개 CSV를 조회해 섹터 안의 현재·목표 비중과 ETF 편입 비중을 비교한다. 종목의 평가액과 목표는 해당 섹터 기여 비중만큼 배정한다. ETF에만 있는 종목도 반환한다.",
+        json!({"name":"compare_sector_etf","title":"ETF와 섹터 구성 비교","description":"섹터 기여 비중을 반영한 현재·목표 비중과 ETF 편입 비중을 비교한다. 기본 iShares 상품 및 공식 주소는 전체 보유내역, 그 외 국내·미국 ETF는 네이버 증권의 상위 10개만 조회한다. top_10_only이면 목록 밖 종목의 편입 여부는 알 수 없다.",
             "inputSchema":{"type":"object","additionalProperties":false,"required":["sector","etf"],"properties":{"sector":{"type":"string"},"etf":{"type":"string","description":"벤치마크 코드 또는 iShares 미국 상품 페이지 HTTPS 주소"},"limit":{"type":"integer","minimum":1,"maximum":200},"offset":{"type":"integer","minimum":0}}},"annotations":external_read}),
         json!({"name":"preview_sector_allocation","title":"섹터 내 목표 변경 미리보기","description":"기존 종목은 id, 신규 종목은 name과 symbol을 지정한다. 해당 섹터 기여 비중을 반영해 섹터 내부 목표 %를 전체 종목 목표로 환산한다. 신규 종목은 해당 섹터에 100%를 배정한다. 목표 변경, 미배정 목표 비중, 다른 섹터에 대한 영향(other_sectors), preview_id를 반환한다.",
             "inputSchema":{"type":"object","required":["sector","stocks"],"additionalProperties":false,"properties":plan_properties},"annotations":read_only()}),
