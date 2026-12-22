@@ -1,6 +1,6 @@
 import { useEffect } from 'react'
 import type { Dashboard, PortfolioView, SectorView, StockView } from '../api'
-import { fmtKrw, fmtPct, fmtPp } from '../format'
+import { fmtKrw, fmtPct, fmtPp, fmtWeight } from '../format'
 import { Card } from './Cards'
 import { EtfComparison } from './EtfComparison'
 import { MarketCapComparison } from './MarketCapComparison'
@@ -45,7 +45,7 @@ function SectorStocks({ sector, stocks, watched }: {
                   <td><StockName stock={stock} /></td>
                   <td className="num">{portion == null ? '—' : fmtPct(portion, portion % 1 ? 2 : 0)}</td>
                   <td className="num">{fmtKrw(valueKrw)}</td>
-                  <td className="num strong">{weight == null ? '—' : fmtPct(weight)}</td>
+                  <td className="num strong">{weight == null ? '—' : fmtWeight(weight)}</td>
                 </tr>
               })}
             </tbody>

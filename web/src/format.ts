@@ -40,6 +40,11 @@ export function fmtPct(n: number, digits = 2): string {
   return `${n.toFixed(digits)}%`
 }
 
+/** 아주 작은 양의 비중을 미보유(0%)와 구별한다. */
+export function fmtWeight(n: number): string {
+  return n > 0 && n < 0.01 ? '<0.01%' : fmtPct(n)
+}
+
 export function fmtPctSigned(n: number, digits = 2): string {
   const r = Number(n.toFixed(digits))
   return `${r > 0 ? '+' : r < 0 ? '−' : ''}${Math.abs(r).toFixed(digits)}%`

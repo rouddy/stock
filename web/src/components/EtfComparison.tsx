@@ -1,4 +1,4 @@
-import { useCallback, useState, type KeyboardEvent } from 'react'
+import { useCallback, useLayoutEffect, useRef, useState, type KeyboardEvent } from 'react'
 import { api, type PortfolioView, type SectorEtf, type SectorView, type StockView } from '../api'
 import { fmtPct } from '../format'
 import { Card } from './Cards'
@@ -22,7 +22,7 @@ function EtfPanel({ view, sector, stocks, symbol, valuationDate, editable, onSav
   const [failure, setFailure] = useState<{ ticker: string; message: string } | null>(null)
 
   if (error) return <RequestError message={error} retry={retry} />
-  if (!result) return <p className="muted" role="status">{symbol} 구성종목을 불러오고 있습니다…</p>
+  if (!result) return <p className="muted etf-loading" role="status">{symbol} 구성종목을 불러오고 있습니다…</p>
 
   const watch = async (ticker: string) => {
     if (!result || pending) return
@@ -65,8 +65,8 @@ function EtfPanel({ view, sector, stocks, symbol, valuationDate, editable, onSav
   return <>
     <div className="coverage-line">
       <strong>{result.name} · 상위 {rows.length}개 중 {rows.filter((r) => r.held).length}개 보유</strong>
-      <span><a className="text-link" href={result.sourceUrl} target="_blank" rel="noreferrer">{result.source} 자료 ↗</a>
-        {' · '}ETF {result.asOf ?? '기준일 미제공'} · 보유 {valuationDate ?? '기준일 미지정'}</span>
+      <span className="etf-dates"><a className="text-link" href={result.sourceUrl} target="_blank" rel="noreferrer">{result.source} 자료 ↗</a>
+        {' · '}<span>ETF {result.asOf ?? '기준일 미제공'}</span> · <span>보유 {valuationDate ?? '기준일 미지정'}</span></span>
     </div>
     <p className="card-sub etf-coverage">상위 {rows.length}개 편입 비중 합계 {fmtPct(sum)} · ETF 전체에서 차지하는 비중을 그대로 표시합니다.
       {withoutTicker > 0 && ` 종목코드가 없는 보유 종목 ${withoutTicker}개는 ETF와 대조할 수 없습니다.`}</p>
@@ -91,6 +91,17 @@ export function EtfComparison({ symbols, ...props }: Props) {
   const names = useEtfNames(view, symbols)
   const [selected, setSelected] = useState(symbols[0])
   const active = symbols.includes(selected) ? selected : symbols[0]
+  const activeTab = useRef<HTMLButtonElement>(null)
+  // 상품명이 로드되거나 선택한 탭이 굵어져도 세로 스크롤을 건드리지 않고 탭 전체를 보여준다.
+  useLayoutEffect(() => {
+    const tab = activeTab.current
+    const list = tab?.parentElement
+    if (!tab || !list) return
+    const bounds = tab.getBoundingClientRect()
+    const frame = list.getBoundingClientRect()
+    if (bounds.left < frame.left) list.scrollLeft += Math.floor(bounds.left - frame.left)
+    else if (bounds.right > frame.right) list.scrollLeft += Math.ceil(bounds.right - frame.right)
+  }, [active, names])
   const settings = editable && <a className="text-link" href={`#settings?tab=allocation&view=${view}&sector=${sector.id}`}>벤치마크 설정</a>
   const onKeyDown = (event: KeyboardEvent<HTMLButtonElement>, index: number) => {
     const last = symbols.length - 1
@@ -108,6 +119,7 @@ export function EtfComparison({ symbols, ...props }: Props) {
     {symbols.length === 0 ? <p className="empty">등록한 벤치마크가 없습니다.{editable && ' 벤치마크 설정에서 비교할 ETF를 추가하세요.'}</p> : <>
       <div className="tabs" role="tablist" aria-label="섹터 벤치마크 ETF">
         {symbols.map((symbol, i) => <button type="button" key={symbol} role="tab" id={`etf-tab-${symbol}`}
+          ref={active === symbol ? activeTab : null}
           aria-controls={`etf-panel-${symbol}`} aria-selected={active === symbol} tabIndex={active === symbol ? 0 : -1}
           className={`tab-btn ${active === symbol ? 'active' : ''}`} onClick={() => setSelected(symbol)}
           onKeyDown={(event) => onKeyDown(event, i)}>

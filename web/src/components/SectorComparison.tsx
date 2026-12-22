@@ -1,6 +1,6 @@
-import { useCallback, useEffect, useState, type ReactNode } from 'react'
+import { useCallback, useEffect, useMemo, useState, type ReactNode } from 'react'
 import { api, type PortfolioView } from '../api'
-import { fmtPct, fmtPp } from '../format'
+import { fmtPp, fmtWeight } from '../format'
 
 type Read<T> = (signal: AbortSignal) => Promise<T>
 
@@ -44,7 +44,7 @@ export function useEtfNames(view: PortfolioView, symbols: string[]) {
   const read = useCallback((signal: AbortSignal) => codes
     ? api.etfListings(view, codes.split(','), signal) : Promise.resolve([]), [view, codes])
   const { result } = useSectorQuery(read)
-  return new Map(result?.map((item) => [item.symbol, item.name]))
+  return useMemo(() => new Map(result?.map((item) => [item.symbol, item.name])), [result])
 }
 
 interface ComparisonRow {
@@ -64,7 +64,7 @@ function WeightBar({ label, weight, scale, current }: {
     <span className="weight-track" aria-hidden="true">
       {weight != null && <span style={{ width: `${Math.max(0, weight) / scale * 100}%` }} />}
     </span>
-    <span className="num">{weight == null ? '—' : fmtPct(weight)}</span>
+    <span className="num">{weight == null ? '—' : fmtWeight(weight)}</span>
   </div>
 }
 

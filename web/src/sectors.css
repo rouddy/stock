@@ -1,4 +1,5 @@
 /* 섹터 목록과 상세 */
+.sector-tile, .sector-heading, .sector-comparison, .benchmark-editor { word-break: keep-all; }
 .sector-grid {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
@@ -187,6 +188,10 @@
 }
 
 .etf-comparison .card-actions { white-space: nowrap; font-size: 13px; }
+.etf-comparison .tabs { flex-wrap: nowrap; overflow-x: auto; scrollbar-width: thin; }
+.etf-comparison .tabs .tab-btn { flex: none; margin-bottom: 0; outline-offset: -2px; }
+.etf-loading { min-height: min(55vh, 480px); }
+.etf-dates > * { white-space: nowrap; }
 .etf-comparison .tab-btn { display: flex; align-items: center; gap: 6px; max-width: 100%; }
 .etf-tab-name { overflow: hidden; text-overflow: ellipsis; max-width: 12em; }
 .etf-comparison [role="tabpanel"] { padding-top: 16px; }
