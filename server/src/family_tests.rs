@@ -49,7 +49,8 @@ async fn sector_etf_top_ten_can_only_create_new_watch_stocks() {
         {"name":"기술","benchmark_etfs":["xtest"]}, {"name":"기타"}
     ]}), "combined").await;
     save(&client, &session, "/api/stocks", json!({"stocks":[
-        {"name":"기존","symbol":"C11.NAS","asset_class":"equity","sector":"기타","target_weight":5}
+        {"name":"기존","symbol":"C11.NAS","asset_class":"equity","sector":"기타","target_weight":5},
+        {"name":"기업9","asset_class":"equity","sector":"기술"}
     ]}), "combined").await;
     let query = json!({"query":r#"{ strategy { sectors { benchmarkEtfs } }
         sectorEtf(sectorId:1, symbol:"XTEST") {
@@ -64,9 +65,11 @@ async fn sector_etf_top_ten_can_only_create_new_watch_stocks() {
     assert!(rows[0]["currentSectorWeight"].is_null());
     assert_eq!(rows[1]["trackedStockId"], 1);
     assert_eq!(rows[2]["matchStatus"], "unresolved");
+    assert_eq!(rows[3]["matchStatus"], "unresolved");
+    assert!(rows[3]["currentSectorWeight"].is_null());
 
     let url = "/api/sectors/1/watchlist";
-    for (symbol, status) in [("C1",Status::BadRequest), ("C10",Status::BadRequest),
+    for (symbol, status) in [("C1",Status::BadRequest), ("C9",Status::BadRequest), ("C10",Status::BadRequest),
         ("C11",Status::Conflict), ("C12",Status::Ok), ("C12",Status::Conflict)] {
         let req = json!({"etf":"XTEST","symbol":symbol});
         assert_eq!(post(&client,&session,url,req,"combined").await.0, status);
@@ -75,13 +78,14 @@ async fn sector_etf_top_ten_can_only_create_new_watch_stocks() {
     assert_eq!(updated["data"]["sectorEtf"]["rows"][0]["held"], false);
     let view = dashboard(&client, &session, "combined").await;
     assert_eq!(view["summary"]["holdingCount"], 0);
-    assert_eq!(view["stocks"].as_array().unwrap().len(), 2);
+    assert_eq!(view["stocks"].as_array().unwrap().len(), 3);
     assert_eq!(view["stocks"][0]["name"], "기존");
     assert_eq!(view["stocks"][0]["targetWeight"], 5.0);
     assert_eq!(view["stocks"][0]["sector"], "기타");
-    assert_eq!(view["stocks"][1]["name"], "기업12");
-    assert_eq!(view["stocks"][1]["sector"], "기술");
-    assert!(view["stocks"][1]["targetWeight"].is_null());
+    assert_eq!(view["stocks"][1]["name"], "기업9");
+    assert_eq!(view["stocks"][2]["name"], "기업12");
+    assert_eq!(view["stocks"][2]["sector"], "기술");
+    assert!(view["stocks"][2]["targetWeight"].is_null());
 }
 
 #[tokio::test]

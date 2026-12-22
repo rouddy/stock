@@ -7,7 +7,7 @@ use crate::{
 use anyhow::{Context, Result, ensure};
 use async_graphql::SimpleObject;
 use serde::Serialize;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(SimpleObject)]
 pub struct SectorEtf {
@@ -73,7 +73,11 @@ pub(super) fn rows(p: &Portfolio, sector: &Sector, basket: &Basket) -> Result<Ve
         }
     }
 
+    let mut names_without_ticker = BTreeSet::new();
     for stock in &p.stocks {
+        if stock.symbol.is_none() {
+            names_without_ticker.insert(stock.name.to_ascii_uppercase());
+        }
         let member = stock
             .symbol
             .as_deref()
@@ -106,7 +110,9 @@ pub(super) fn rows(p: &Portfolio, sector: &Sector, basket: &Basket) -> Result<Ve
             row.current_sector_weight = row.current_sector_weight.zip(current).map(|(a, b)| a + b);
             row.target_sector_weight = row.target_sector_weight.zip(target).map(|(a, b)| a + b);
         } else {
-            let status = if basket.other_weight.is_none() {
+            let status = if stock.symbol.is_none() {
+                "unresolved"
+            } else if basket.other_weight.is_none() {
                 "outside_top_10"
             } else {
                 "portfolio_only"
@@ -124,6 +130,15 @@ pub(super) fn rows(p: &Portfolio, sector: &Sector, basket: &Basket) -> Result<Ve
         }
     }
     rows.extend(members.into_values().map(|mut row| {
+        // 이름만 같은 종목을 보유 비중 0%로 단정하거나 새 관심종목으로 중복 등록하지 않는다.
+        if row.id.is_none()
+            && row.tracked_stock_id.is_none()
+            && names_without_ticker.contains(&row.name.trim().to_ascii_uppercase())
+        {
+            row.match_status = "unresolved".into();
+            row.current_sector_weight = None;
+            row.target_sector_weight = None;
+        }
         row.current_diff_pp = row
             .current_sector_weight
             .zip(row.etf_weight)
