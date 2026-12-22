@@ -208,6 +208,15 @@ pub struct AssetClassView {
     pub status: Status,
 }
 
+/// 계좌별 평가액을 합산한 뒤 섹터 기여 비율만큼 배정한 보유분
+#[derive(Debug, Clone, Serialize, SimpleObject)]
+pub struct SectorPosition {
+    pub stock_id: i64,
+    pub value_krw: f64,
+    /// 섹터 평가액 대비 보유 비중(%). 평가액이 없으면 null
+    pub weight: Option<f64>,
+}
+
 /// 섹터별 현재 vs 목표 (위험자산 내부)
 #[derive(Debug, Clone, Serialize, SimpleObject)]
 pub struct SectorView {
@@ -229,6 +238,8 @@ pub struct SectorView {
     pub status: Status,
     /// 이 섹터에서 현재 보유 중인 종목 이름
     pub holdings: Vec<String>,
+    /// 섹터 배정액 내림차순, 미보유 관심종목 제외
+    pub positions: Vec<SectorPosition>,
 }
 
 /// 섹터 그룹 합산 점검
@@ -382,6 +393,29 @@ fn stock_aggregates(p: &Portfolio) -> Vec<StockAggregate<'_>> {
             .then(a.stock.id.cmp(&b.stock.id))
     });
     out
+}
+
+fn allocated_positions(aggs: &[StockAggregate<'_>], sector_id: i64) -> (f64, Vec<SectorPosition>) {
+    let mut positions: Vec<_> = aggs.iter()
+        .filter(|a| a.held && a.stock.asset_class == EQUITY)
+        .filter_map(|a| {
+            let fraction = a.stock.sector_fraction(sector_id);
+            (fraction > 0.0).then_some((a.stock.id, a.value * fraction))
+        })
+        .collect();
+    positions.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+    let total: f64 = positions.iter().map(|(_, value)| value).sum();
+    let positions = positions.into_iter().map(|(stock_id, value)| SectorPosition {
+        stock_id,
+        value_krw: krw(value),
+        // 시총·ETF 비교도 같은 분모를 쓰도록 비중은 화면에서 반올림한다.
+        weight: (total > 0.0).then(|| ratio(value, total)),
+    }).collect();
+    (total, positions)
+}
+
+pub fn sector_positions(p: &Portfolio, sector_id: i64) -> Vec<SectorPosition> {
+    allocated_positions(&stock_aggregates(p), sector_id).1
 }
 
 /// 모니터링·목표 종목 전체 (합산 평가액 내림차순, 미보유는 목표 비중 내림차순)
@@ -686,15 +720,7 @@ pub fn compute(p: &Portfolio) -> Summary {
         .sectors
         .iter()
         .map(|sec| {
-            let members: Vec<_> = aggs
-                .iter()
-                .filter(|agg| agg.stock.asset_class == EQUITY && agg.held)
-                .filter_map(|agg| {
-                    let fraction = agg.stock.sector_fraction(sec.id);
-                    (fraction > 0.0).then_some((agg, agg.value * fraction))
-                })
-                .collect();
-            let current: f64 = members.iter().map(|(_, value)| value).sum();
+            let (current, positions) = allocated_positions(&aggs, sec.id);
             let w_eq = ratio(current, equity);
             sector_weights.insert(sec.id, (current, w_eq));
             let target_value = total * equity_target / 100.0 * sec.target_weight / 100.0;
@@ -755,7 +781,8 @@ pub fn compute(p: &Portfolio) -> Summary {
                 max_weight: sec.max_weight,
                 tolerance_pp: tolerance,
                 status: st,
-                holdings: members.iter().map(|(agg, _)| agg.stock.name.clone()).collect(),
+                holdings: positions.iter().filter_map(|pos| p.stock(pos.stock_id)).map(|s| s.name.clone()).collect(),
+                positions,
             }
         })
         .collect();

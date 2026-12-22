@@ -11,6 +11,7 @@ pub struct Model {
     pub id: i64,
     pub name: String,
     pub description: String,
+    pub benchmark_etfs: String,
     pub target_weight: f64,
     pub max_weight: Option<f64>,
     pub tolerance_pp: Option<f64>,

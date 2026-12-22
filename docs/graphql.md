@@ -20,12 +20,12 @@
 | 엔드포인트 | `POST /api/graphql` (GET도 지원) |
 | GraphQL IDE | <http://127.0.0.1:8000/api/graphiql> (GraphiQL — 스키마 탐색, 자동완성, 쿼리 실행) |
 | 루트 타입 | `Query`만 있음. Mutation·Subscription 없음 |
-| 인증 | 없음 |
+| 인증 | Google 로그인 세션 쿠키. `X-Portfolio-View` 헤더로 개인(`personal`) 또는 가족 통합(`combined`) 선택 |
 | CORS | 설정하지 않음 — 같은 출처(서버가 제공하는 대시보드)나 Vite 개발 서버 프록시에서만 브라우저 호출 가능 |
 | 구현 | async-graphql 7 + async-graphql-rocket ([server/src/graphql.rs](../server/src/graphql.rs)) |
 
-- 계산 결과는 MCP의 `get_portfolio_summary` 등과 **같은 코드**에서 나옵니다. 필드 이름 표기만 다릅니다([7장](#7-mcp-응답과의-대응)).
-- 요청마다 DB에서 전체 포트폴리오를 읽어 계산합니다(수십 종목 규모라 캐시하지 않음). MCP로 바꾼 내용은 다음 요청부터 바로 반영됩니다.
+- 현황과 비중 계산은 MCP의 `get_portfolio_summary`, `compare_sector_etf`와 같은 코드를 사용합니다([7장](#7-mcp-응답과의-대응)).
+- 원장은 요청마다 읽습니다. 서버는 외부 공개 명부와 시총·ETF 자료만 일시 보관합니다. [출처와 보관 기간](../server/README.md#섹터-비교-자료)
 - Google 로그인 세션 쿠키가 필요합니다. 자녀는 `X-Portfolio-View: combined`로 가족 통합 화면을 조회합니다. 기본 범위는 부모에게는 통합, 자녀에게는 개인입니다.
 
 ## 2. 요청 방법
@@ -79,6 +79,10 @@ curl -s -G http://127.0.0.1:8000/api/graphql \
 | `accounts` | — | `[AccountView!]!` | `list_accounts` |
 | `strategy` | — | `Strategy!` | `get_strategy` |
 | `sectorChanges` | `stockId: Int`, `limit: Int! = 50` | `[SectorChange!]!` | `get_sector_change_history` |
+| `sectorMarketCaps` | `sectorId: Int!` | `SectorMarketCaps!` | — |
+| `etfBenchmarks` | `query: String!` | `EtfSearch!` | `list_etf_benchmarks` |
+| `etfListings` | `symbols: [String!]!` | `[ListedEtf!]!` | — |
+| `sectorEtf` | `sectorId: Int!`, `symbol: String!` | `SectorEtf!` | `compare_sector_etf` |
 
 ### summary
 
@@ -124,9 +128,38 @@ curl -s -G http://127.0.0.1:8000/api/graphql \
 목표 설정입니다: 자산군 목표(`assetClasses`), 섹터 목표(`sectors`), 섹터 그룹(`sectorGroups`), 각 목표 합계, 환율, 설정(`settings` — 한도 규칙, 전략 메모 `notes`).
 현재 금액은 들어 있지 않습니다. 현재 vs 목표 비교는 `summary`를 쓰세요.
 
+각 섹터의 `strategy.sectors[].benchmarkEtfs`는 설정에서 저장한 비교 탭 순서입니다. 기본값은 빈 배열입니다.
+
 ### sectorChanges
 
 종목의 섹터 비중 변경 이력을 최신순으로 반환합니다. `fromSectorAllocations`와 `toSectorAllocations`에 변경 전후 섹터 이름과 비중을 반환합니다. `limit`은 1~500이며 범위를 벗어나면 검증 오류입니다. 종목을 삭제해도 이력은 남습니다.
+
+### sectorMarketCaps
+
+보유 종목에 각 계좌의 원화 환산액과 섹터 기여율을 적용해 섹터 배정액을 구합니다. 배정액이 양수이고 시가총액을 확인한 기업끼리 비교합니다. 관심종목, 종목코드가 없는 종목, 확인한 ETF와 시총 미제공 종목은 제외합니다. 같은 상장 종목의 코드 표기가 다른 경우(예를 들어 `005930`과 `005930.KS`)에는 배정액을 합산하고 기업 시총은 한 번만 셉니다.
+
+| 응답 | 계산 |
+|---|---|
+| `coverage` | 비교에 포함한 배정액 합계 ÷ 전체 섹터 평가액 × 100 |
+| `incomplete` | 외부 시세 또는 관련 ETF 명부를 불러오는 데 실패한 경우 true |
+| `rows[].stockIds`, `marketCapKrw`, `asOf` | 원장의 종목 ID 목록, 원화 시가총액, 시장 현지 거래일 |
+| `marketCapWeight` | 기업 시총 ÷ 비교 대상 기업의 시총 합계 × 100 |
+| `holdingWeight` | 기업의 섹터 배정액 ÷ 비교 대상 기업의 배정액 합계 × 100 |
+| `diffPp`, `multiple` | 보유 비중 − 시총 비중(%p), 보유 비중 ÷ 시총 비중(배) |
+
+행은 `diffPp` 내림차순입니다. 시총 비중 10%, 보유 비중 30%라면 차이는 +20%p, 배수는 3입니다. 시총을 확인한 기업이 한 곳뿐이면 두 비중이 모두 100%이므로 웹에서는 기업 시총만 표시합니다.
+
+### etfBenchmarks / etfListings
+
+`etfBenchmarks`는 검색어(1~100자)로 국내·미국 상장 ETF의 코드·상품명·제공된 투자 목적을 검색합니다. `benchmarks`에는 최대 30개, `unavailable`에는 조회 실패한 시장이 들어갑니다. `etfListings`는 종목코드 배열로 명부에서 찾은 상품만 입력 순으로 반환합니다. 대소문자는 구분하지 않고 중복은 한 번만 표시합니다.
+
+### sectorEtf
+
+해당 섹터에 등록된 ETF 한 개의 공개 편입 비중 상위 10개를 반환합니다. `source`, `sourceUrl`은 자료 출처, `asOf`는 자료 기준일입니다. 기준일이 없으면 null입니다. ETF와 내 포트폴리오의 평가일이 다를 수 있습니다.
+
+- `etfWeight`는 ETF 전체에서 차지하는 비중이고 `currentSectorWeight`는 해당 종목의 배정액이 섹터 전체 평가액에서 차지하는 비중입니다. 두 값 모두 상위 10개 합계로 다시 나누지 않습니다. `currentDiffPp`는 보유 비중 − ETF 비중입니다.
+- `matchStatus`는 `matched`(섹터 내 보유 또는 관심), `etf_only`(해당 섹터에 없음), `unresolved`(식별 불가)입니다. 등록된 다른 종목의 ID는 `trackedStockId`에 표시합니다. 섹터 평가액이 없거나 종목을 식별할 수 없으면 현재 비중과 차이가 null입니다.
+- `matchStatus`가 `etf_only`이고 `trackedStockId`가 없을 때 편집 권한이 있으면 [관심종목 추가 API](../server/README.md#52-라우트)를 사용할 수 있습니다.
 
 ## 4. 주요 타입
 
@@ -167,7 +200,8 @@ curl -s -G http://127.0.0.1:8000/api/graphql \
 | `maxWeight` | — | 위험자산 내 점검 상한 (`null`이면 없음) |
 | `tolerancePp` | 적용된 허용 범위 (항목 값 또는 기본값) | 같음 |
 | `status` | `Status` | `Status` |
-| `holdings` | — | 섹터에 속한 종목 이름 (여러 계좌에 있어도 한 번만) |
+| `holdings` | — | 섹터의 보유 종목 이름 (여러 계좌에 있어도 한 번만) |
+| `positions` | — | `stockId`, 섹터 배정액 `valueKrw`, 섹터 전체 평가액 대비 `weight`(분모가 없으면 null). 미보유 종목 제외 |
 
 섹터의 목표 금액은 **현재 위험자산 금액이 아니라 가족 전체 평가액**을 기준으로 계산합니다(전략 문서 5.2의 공식).
 그래서 섹터 목표 합계가 100%이면 섹터 `targetValue`의 합은 위험자산 현재 금액이 아니라 `totalValue × 위험자산 목표`가 됩니다.
@@ -244,8 +278,8 @@ curl -s -G http://127.0.0.1:8000/api/graphql \
 | 필드 이름 | camelCase |
 | 원화 금액 | `Float`, **원 단위 반올림** (`totalValue`, `valueKrw`, `currentValue`, `targetValue`, `gapValue` 등) |
 | 보유 통화 금액 | `marketValue`, `price` — 반올림하지 않은 원래 값 |
-| 비중 | `Float`, **% 단위(0~100), 소수 둘째 자리 반올림** |
-| 차이 | `diffPp`(%p) = 현재 − 목표, `gapValue`(원) = 목표 − 현재 |
+| 비중 | `Float`, % 단위. 일반 현황은 소수 둘째 자리로 반올림하며 `positions`와 시총·ETF 비교값은 계산 정밀도를 유지 |
+| 차이 | 일반 현황의 `diffPp`(%p) = 현재 − 목표, `gapValue`(원) = 목표 − 현재 |
 | id | `Int` |
 | 날짜 | `String`, `YYYY-MM-DD` |
 | 시각 | `String`, UTC `YYYY-MM-DD HH:MM:SS` |
@@ -305,6 +339,30 @@ query Dashboard($changeLimit: Int!) {
 { "changeLimit": 20 }
 ```
 
+### 섹터 비교
+
+섹터 ID와 해당 섹터에 등록된 ETF 코드를 사용합니다. 웹에서는 외부 자료 한 곳의 장애가 다른 표에 영향을 주지 않도록 시총과 ETF 쿼리를 각각 호출합니다.
+
+```graphql
+query CompareSector($sectorId: Int!, $symbol: String!) {
+  sectorMarketCaps(sectorId: $sectorId) {
+    coverage incomplete
+    rows { stockIds marketCapKrw asOf marketCapWeight holdingWeight diffPp multiple }
+  }
+  sectorEtf(sectorId: $sectorId, symbol: $symbol) {
+    symbol name source sourceUrl asOf
+    rows { name symbol etfWeight currentSectorWeight currentDiffPp matchStatus held trackedStockId }
+  }
+}
+```
+
+```graphql
+{
+  etfBenchmarks(query: "반도체") { benchmarks { symbol name market objective } unavailable }
+  etfListings(symbols: ["091160", "SOXX"]) { symbol name }
+}
+```
+
 ### 목표 대비 부족한 섹터와 부족액
 
 서버에 상태 필터가 없으므로 받아서 `status == UNDER` 또는 `gapValue > 0`으로 거릅니다.
@@ -359,7 +417,7 @@ query History($id: Int!) {
   strategy {
     settings { notes singleHoldingMaxWeight holdingBuyStopPp holdingRebalancePp rebalanceBandPp }
     assetClasses { code name targetWeight }
-    sectors { name targetWeight maxWeight description }
+    sectors { id name targetWeight maxWeight description benchmarkEtfs }
     sectorGroups { name sectors targetWeight maxWeight }
     assetClassTargetSum
     sectorTargetSum
@@ -369,7 +427,7 @@ query History($id: Int!) {
 
 ## 7. MCP 응답과의 대응
 
-GraphQL과 MCP는 같은 구조체를 직렬화합니다. 차이는 표기뿐입니다.
+현황과 전략은 GraphQL과 MCP가 같은 구조체를 직렬화합니다. ETF 탐색용 MCP 도구는 미등록 후보도 비교할 수 있고 더 많은 행과 목표 비중을 제공합니다.
 
 | 구분 | GraphQL | MCP (JSON) |
 |---|---|---|
@@ -388,6 +446,7 @@ GraphQL과 MCP는 같은 구조체를 직렬화합니다. 차이는 표기뿐입
 | [server/src/graphql.rs](../server/src/graphql.rs) | `Query` 루트, 스키마 생성(`build_schema`), SDL 출력(`sdl`) |
 | [server/src/summary.rs](../server/src/summary.rs) | `Summary`, `HoldingView` 등 계산 결과 타입 (`SimpleObject`), `Status`·`AlertLevel`·`AlertScope` (`Enum`) |
 | [server/src/model.rs](../server/src/model.rs) | `Settings`, `FxRate`, `Sector`, `Account` 등 도메인 타입 (`SimpleObject`), `AccountType` (`Enum`) |
+| [server/src/research/](../server/src/research/) | ETF 명부·공개 보유내역, 시총과 섹터 비중 비교 |
 | [server/src/ops.rs](../server/src/ops.rs) | `Strategy` 타입 |
 | [server/src/web.rs](../server/src/web.rs) | `/api/graphql`(POST·GET), `/api/graphiql` 라우트 |
 | [web/src/api.ts](../web/src/api.ts) | 대시보드 쿼리와 TypeScript 타입 |
@@ -401,8 +460,7 @@ GraphQL과 MCP는 같은 구조체를 직렬화합니다. 차이는 표기뿐입
   cd server && cargo run -q -- schema
   ```
 
-- **Mutation을 추가한다면**: 현재 쓰기 작업은 MCP(토큰·Origin 검사 있음)로만 열려 있습니다. GraphQL에 쓰기를 열면
-  `/api/graphql`에도 같은 수준의 인증이 필요하고, 입력 검증은 `ops.rs`의 함수를 그대로 재사용하는 것이 좋습니다.
+- 변경 작업은 REST API와 MCP가 담당하며 `ops.rs`의 입력 검증과 트랜잭션을 공유합니다.
 
 ## 부록: 전체 스키마 (SDL)
 
@@ -527,6 +585,38 @@ type AssetClassView {
   status: Status!
 }
 
+type EtfRow {
+  name: String!
+  symbol: String
+  exchange: String
+  etfWeight: Float
+  currentSectorWeight: Float
+  """
+  현재 섹터 내 보유 비중 − ETF 비중(%p)
+  """
+  currentDiffPp: Float
+  targetSectorWeight: Float
+  """
+  섹터 내 목표 비중 − ETF 비중(%p)
+  """
+  diffPp: Float
+  matchStatus: String!
+  id: Int
+  held: Boolean
+  """
+  섹터 밖에서 이미 관리 중인 종목
+  """
+  trackedStockId: Int
+}
+
+type EtfSearch {
+  benchmarks: [ListedEtf!]!
+  """
+  명부 갱신에 실패한 시장
+  """
+  unavailable: [String!]!
+}
+
 """
 통화별 환율 (1 단위당 KRW)
 """
@@ -615,6 +705,35 @@ type HoldingView {
   updatedAt: String!
 }
 
+type ListedEtf {
+  symbol: String!
+  name: String!
+  market: String!
+  objective: String
+}
+
+type MarketCapRow {
+  """
+  같은 상장 종목의 거래소 접미사 유무가 다른 경우 한 행으로 합산한다.
+  """
+  stockIds: [Int!]!
+  marketCapKrw: Float!
+  asOf: String!
+  marketCapWeight: Float!
+  """
+  비교 가능한 종목에 배정한 금액 합계 대비 비중(%)
+  """
+  holdingWeight: Float!
+  """
+  보유 비중 − 시총 비중(%p)
+  """
+  diffPp: Float!
+  """
+  보유 비중 ÷ 시총 비중
+  """
+  multiple: Float!
+}
+
 type OwnerView {
   owner: String!
   value: Float!
@@ -622,6 +741,22 @@ type OwnerView {
 }
 
 type Query {
+  """
+  등록한 벤치마크의 공시 비중 상위 10개와 해당 섹터의 실제 보유 비중을 비교한다.
+  """
+  sectorEtf(sectorId: Int!, symbol: String!): SectorEtf!
+  """
+  해당 섹터의 보유 기업 중 원화 시가총액을 확인한 종목끼리 비중을 비교한다.
+  """
+  sectorMarketCaps(sectorId: Int!): SectorMarketCaps!
+  """
+  국내·미국 상장 ETF를 티커·상품명·투자 목적으로 검색한다 (최대 30개).
+  """
+  etfBenchmarks(query: String!): EtfSearch!
+  """
+  설정과 비교 탭에 표시할 ETF 상품명을 종목코드 목록으로 한 번에 조회한다.
+  """
+  etfListings(symbols: [String!]!): [ListedEtf!]!
   """
   포트폴리오 현황 요약: 총 평가액, 자산군·섹터별 현재 vs 목표, 섹터 그룹 점검, 소유자별, 계좌별, 보조 노출, 상위 종목, 경고
   """
@@ -706,6 +841,10 @@ type Sector {
   name: String!
   description: String!
   """
+  비교 탭 순서대로 나열한 상장 ETF 코드
+  """
+  benchmarkEtfs: [String!]!
+  """
   위험자산 내 목표(%)
   """
   targetWeight: Float!
@@ -746,6 +885,15 @@ type SectorChange {
   changedAt: String!
 }
 
+type SectorEtf {
+  symbol: String!
+  name: String!
+  source: String!
+  sourceUrl: String!
+  asOf: String
+  rows: [EtfRow!]!
+}
+
 """
 섹터 합산 점검 그룹
 """
@@ -776,6 +924,27 @@ type SectorGroupView {
   status: Status!
 }
 
+type SectorMarketCaps {
+  """
+  시총을 확인한 종목들이 섹터 평가액에서 차지하는 비중(%)
+  """
+  coverage: Float!
+  rows: [MarketCapRow!]!
+  incomplete: Boolean!
+}
+
+"""
+계좌별 평가액을 합산한 뒤 섹터 기여 비율만큼 배정한 보유분
+"""
+type SectorPosition {
+  stockId: Int!
+  valueKrw: Float!
+  """
+  섹터 평가액 대비 보유 비중(%). 평가액이 없으면 null
+  """
+  weight: Float
+}
+
 """
 섹터별 현재 vs 목표 (위험자산 내부)
 """
@@ -804,6 +973,10 @@ type SectorView {
   이 섹터에서 현재 보유 중인 종목 이름
   """
   holdings: [String!]!
+  """
+  섹터 배정액 내림차순, 미보유 관심종목 제외
+  """
+  positions: [SectorPosition!]!
 }
 
 """

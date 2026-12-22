@@ -4,8 +4,10 @@
 //!   - Streamable HTTP: Rocket `POST /mcp` (web.rs) — 요청마다 application/json 단일 응답
 //!   - stdio: `stock-portfolio mcp` — 줄 단위 JSON-RPC (Claude Desktop 등 로컬 클라이언트용)
 //!
-//! 도구(tools)만 제공한다. 실제 매매·주문 기능은 없다.
+//! 도구(tools)와 프롬프트(prompts)를 제공한다. 실제 매매·주문 기능은 없다.
 //! 계좌·시세·환율·보유 수량/평가액 직접 변경 같은 사실(원장) 데이터 수정은 MCP에서 제공하지 않으며 REST API로 처리한다.
+
+mod prompts;
 
 use anyhow::{Context, Result, bail};
 use crate::portfolio_db::PortfolioDb;
@@ -30,6 +32,7 @@ const INSTRUCTIONS: &str = "가족 투자 포트폴리오의 현황을 조회하
 - 역할 경계(사실 데이터 보호): 계좌 등록/삭제, 시세·환율·평가 기준일 직접 갱신, 보유 잔고 직접 수정/삭제는 MCP에서 불가능하며 REST API(/api/accounts, /api/market-data, /api/holdings)로 처리해야 합니다.\n\
 - 주식 종목의 평가액과 목표는 sector_allocations의 기여 비중에 따라 각 섹터에 배정됩니다. 미배정 비중은 미분류로 집계됩니다.\n\
 - 전략 원칙과 점검 규칙은 get_strategy 결과의 settings.notes에 있으니 조언 전에 확인하세요.\n\
+- 섹터의 투자 철학과 비슷한 ETF를 찾으려면 find_sector_etfs 프롬프트에 등록된 섹터 이름을 전달하세요.\n\
 - 후보 근거는 query_kb, ETF 비교는 list_etf_benchmarks → compare_sector_etf를 사용하세요. 조회 기준일과 출처를 표시하세요.\n\
 - 관심종목만 등록할지 비중도 조정할지 사용자에게 확인하세요. 섹터 내 목표 % 변경은 preview_sector_allocation 결과와 다른 섹터에 대한 영향을 제시하고 사용자가 승인한 동일 입력과 preview_id로 apply_sector_allocation을 호출하세요.";
 
@@ -90,10 +93,11 @@ async fn handle_message(db: &PortfolioDb, kb: Option<&Kb>, msg: Value, transport
         "ping" => Ok(json!({})),
         "tools/list" => Ok(json!({ "tools": tool_definitions(transport) })),
         "tools/call" => tools_call(db, kb, &params, transport).await,
+        "prompts/list" => Ok(prompts::list()),
+        "prompts/get" => prompts::get(db, &params).await,
         // 광고하지 않은 기능이지만 일부 클라이언트가 호출하므로 빈 목록으로 응답한다.
         "resources/list" => Ok(json!({ "resources": [] })),
         "resources/templates/list" => Ok(json!({ "resourceTemplates": [] })),
-        "prompts/list" => Ok(json!({ "prompts": [] })),
         _ => Err((-32601, format!("Method not found: {method}"))),
     };
     Some(match result {
@@ -109,7 +113,7 @@ fn initialize(params: &Value, transport: Transport) -> Value {
         .unwrap_or(SUPPORTED_PROTOCOL_VERSIONS[0]);
     json!({
         "protocolVersion": version,
-        "capabilities": { "tools": { "listChanged": false } },
+        "capabilities": { "tools": { "listChanged": false }, "prompts": { "listChanged": false } },
         "serverInfo": {
             "name": env!("CARGO_PKG_NAME"),
             "title": "가족 포트폴리오",
@@ -216,7 +220,13 @@ async fn run_tool(db: &PortfolioDb, kb: Option<&Kb>, name: &str, args: Value, tr
             }
             .await
         }
-        "list_etf_benchmarks" => Ok(json!({"benchmarks":crate::research::FUNDS})),
+        "list_etf_benchmarks" => match args.get("query") {
+            None => Ok(json!({"benchmarks":crate::research::FUNDS})),
+            Some(query) => async {
+                let query = query.as_str().context("ETF 검색어는 문자열이어야 합니다")?;
+                Ok(serde_json::to_value(crate::research::catalog::search(query).await?)?)
+            }.await,
+        },
         "compare_sector_etf" => async { crate::research::compare(db, parse(args)?).await }.await,
         "preview_sector_allocation" | "apply_sector_allocation" => {
             async { crate::allocation_plan::run(db, parse(args)?, name == "apply_sector_allocation").await }.await
@@ -385,8 +395,9 @@ fn tool_definitions(transport: Transport) -> Vec<Value> {
                 "kind":{"type":"string","enum":["candidates","company","quote","fx","domestic_balance","overseas_balance"]},
                 "symbol":{"type":"string"},"exchange":{"type":"string","enum":["KRX","NAS","NYS","AMX","HKS","SHS","SZS","TSE","HSX","HNX"]},"next_key":{"type":"string","maxLength":512}
             }},"annotations":external_read}),
-        json!({"name":"list_etf_benchmarks","title":"비교 ETF 목록","description":"지원하는 ETF의 투자 목적과 운용사 보유내역 출처를 읽고 섹터 설명과 유사한 ETF를 고른다.","inputSchema":{"type":"object","properties":{}},"annotations":read_only()}),
-        json!({"name":"compare_sector_etf","title":"ETF와 섹터 구성 비교","description":"iShares의 공개 CSV를 조회해 섹터 안의 현재·목표 비중과 ETF 편입 비중을 비교한다. 종목의 평가액과 목표는 해당 섹터 기여 비중만큼 배정한다. ETF에만 있는 종목도 반환한다.",
+        json!({"name":"list_etf_benchmarks","title":"비교 ETF 검색","description":"국내·미국 상장 ETF 명부를 티커·상품명·투자 목적으로 검색한다. 인자를 생략하면 기본 ETF와 운용사 보유내역 출처를 반환한다.",
+            "inputSchema":{"type":"object","additionalProperties":false,"properties":{"query":{"type":"string","minLength":1,"maxLength":100,"description":"한글·영문 상품명 키워드 또는 티커"}}},"annotations":external_read}),
+        json!({"name":"compare_sector_etf","title":"ETF와 섹터 구성 비교","description":"섹터 기여 비중을 반영한 현재·목표 비중과 ETF 편입 비중을 비교한다. 기본 iShares 상품 및 공식 주소는 전체 보유내역, 그 외 국내·미국 ETF는 네이버 증권의 상위 10개만 조회한다. top_10_only이면 목록 밖 종목의 편입 여부는 알 수 없다.",
             "inputSchema":{"type":"object","additionalProperties":false,"required":["sector","etf"],"properties":{"sector":{"type":"string"},"etf":{"type":"string","description":"벤치마크 코드 또는 iShares 미국 상품 페이지 HTTPS 주소"},"limit":{"type":"integer","minimum":1,"maximum":200},"offset":{"type":"integer","minimum":0}}},"annotations":external_read}),
         json!({"name":"preview_sector_allocation","title":"섹터 내 목표 변경 미리보기","description":"기존 종목은 id, 신규 종목은 name과 symbol을 지정한다. 해당 섹터 기여 비중을 반영해 섹터 내부 목표 %를 전체 종목 목표로 환산한다. 신규 종목은 해당 섹터에 100%를 배정한다. 목표 변경, 미배정 목표 비중, 다른 섹터에 대한 영향(other_sectors), preview_id를 반환한다.",
             "inputSchema":{"type":"object","required":["sector","stocks"],"additionalProperties":false,"properties":plan_properties},"annotations":read_only()}),
@@ -578,6 +589,8 @@ fn tool_definitions(transport: Transport) -> Vec<Value> {
                                 "name": { "type": "string" },
                                 "new_name": { "type": "string" },
                                 "description": { "type": "string" },
+                                "benchmark_etfs": { "type": "array", "items": { "type": "string" }, "uniqueItems": true,
+                                    "description": "탭에 표시할 국내·미국 ETF 종목코드 전체 목록. 생략하면 유지, []이면 모두 제거" },
                                 "target_weight": { "type": "number", "minimum": 0, "maximum": 100, "description": "위험자산 내 목표(%)" },
                                 "max_weight": nullable_number("위험자산 내 점검 상한(%)"),
                                 "tolerance_pp": nullable_number("허용 범위(%p). null이면 기본값"),
@@ -695,6 +708,55 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn find_sector_etfs_uses_only_the_selected_portfolio_and_sector() {
+        use sea_orm::ConnectionTrait;
+        let dir = tempfile::tempdir().unwrap();
+        let db = crate::db::connect(&dir.path().join("prompt.db")).await.unwrap();
+        let other = PortfolioDb::new(db.conn.clone(), 2);
+        other.conn.execute_raw(other.statement("INSERT INTO portfolios(id) VALUES (?)")).await.unwrap();
+        crate::portfolio_db::initialize(&other.conn, other.id).await.unwrap();
+        let before = upsert_sectors(&db, json!({"sectors":[
+            {"name":"AI","description":"설계와 \"장비\"\n제조","benchmark_etfs":["SOXX"]},
+            {"name":"전력망","description":"송배전 설비"}
+        ]})).await.unwrap();
+        upsert_sectors(&other, json!({"sectors":[{"name":"AI","description":"다른 원장의 섹터"}]})).await.unwrap();
+
+        let params = json!({"name":"find_sector_etfs","arguments":{"sector":" ai "}});
+        let request = |params: Value| json!({"jsonrpc":"2.0","id":3,"method":"prompts/get","params":params});
+        for transport in [Transport::Stdio, Transport::Http { oauth: false }, Transport::Http { oauth: true }] {
+            let messages = json!([
+                {"jsonrpc":"2.0","id":1,"method":"initialize"},
+                {"jsonrpc":"2.0","id":2,"method":"prompts/list"},
+                request(params.clone())
+            ]);
+            let raw = handle_raw(&db, None, &messages.to_string(), transport).await.unwrap();
+            let res: Value = serde_json::from_str(&raw).unwrap();
+            assert_eq!(res[0]["result"]["capabilities"]["prompts"]["listChanged"], false);
+            let prompt = &res[1]["result"]["prompts"][0];
+            assert_eq!(prompt["name"], params["name"]);
+            assert_eq!(prompt["arguments"][0]["name"], "sector");
+            assert_eq!(prompt["arguments"][0]["required"], true);
+            let message = &res[2]["result"]["messages"][0];
+            assert_eq!(message["role"], "user");
+            assert_eq!(message["content"]["type"], "text");
+            let text = message["content"]["text"].as_str().unwrap();
+            assert!(text.contains(r#"설계와 \"장비\"\n제조"#));
+            assert!(text.contains("SOXX") && text.contains("list_etf_benchmarks") && text.contains("compare_sector_etf"));
+            assert!(!text.contains("송배전 설비") && !text.contains("다른 원장의 섹터"));
+        }
+        let result = rpc(&other, request(params)).await.to_string();
+        assert!(result.contains("다른 원장의 섹터") && !result.contains("SOXX"));
+        for args in [json!({}), json!({"sector":" "}), json!({"sector":"미등록"}), json!({"sector":1}),
+            json!({"sector":"AI","description":"다른 기준"})] {
+            let res = rpc(&db, request(json!({"name":"find_sector_etfs","arguments":args}))).await;
+            assert_eq!(res["error"]["code"], -32602);
+        }
+        let unknown = rpc(&db, request(json!({"name":"unknown","arguments":{"sector":"AI"}}))).await;
+        assert_eq!(unknown["error"]["code"], -32602);
+        assert_eq!(json!(model::load_sectors(&db).await.unwrap()), before["sectors"]);
+    }
+
+    #[tokio::test]
     async fn mcp_sector_contributions_are_weighted_and_patch_atomically() {
         let dir = tempfile::tempdir().unwrap();
         let db = crate::db::connect(&dir.path().join("test.db")).await.unwrap();
@@ -713,6 +775,7 @@ mod tests {
         assert_eq!(summary["sectors"][0]["current_value"], 600.0);
         assert_eq!(summary["sectors"][1]["current_value"], 300.0);
         assert_eq!(summary["sectors"][1]["holdings"], json!(["혼합 종목"]));
+        assert_eq!(summary["sectors"][1]["positions"], json!([{"stock_id":id,"value_krw":300.0,"weight":100.0}]));
         assert_eq!(summary["sector_groups"][0]["current_value"], 900.0);
         assert_eq!(summary["unclassified_equity_value"], 100.0);
         assert_eq!(summary["top_holdings"][0]["sector_allocations"], allocations);

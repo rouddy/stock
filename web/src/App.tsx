@@ -16,6 +16,7 @@ import {
 import { AccountMenu } from './components/AccountMenu'
 import { AccountsPage } from './components/AccountsPage'
 import { HoldingsTable } from './components/HoldingsTable'
+import { SectorsPage } from './components/SectorsPage'
 import { SettingsPage } from './components/SettingsPage'
 import { TooltipProvider } from './components/Tooltip'
 
@@ -27,6 +28,7 @@ const PAGES = [
   { hash: '#dashboard', label: '대시보드' },
   { hash: '#accounts', label: '계좌' },
   { hash: '#holdings', label: '보유 종목' },
+  { hash: '#sectors', label: '섹터' },
   { hash: '#settings', label: '설정' },
 ] as const
 
@@ -99,6 +101,7 @@ function PortfolioScreen({ session, view, setView, refresh }: {
   const page = pages.find((page) => page.hash === section)?.hash ?? '#dashboard'
   const params = new URLSearchParams(search)
   const accountFilter = params.get('view') === view ? params.get('account') : null
+  const sectorId = !params.has('view') || params.get('view') === view ? params.get('sector') : null
   const confirmLeave = () => page !== '#settings' || !settingsDirty || window.confirm('저장되지 않은 변경사항을 버리고 이동할까요?')
 
   const load = useCallback(async () => {
@@ -211,10 +214,12 @@ function PortfolioScreen({ session, view, setView, refresh }: {
         {s && data && (
           <main className={loading && page === '#dashboard' ? 'dim' : undefined} aria-busy={loading}>
             {page === '#settings' ? (
-              <SettingsPage data={data} onSaved={load} onDirtyChange={setSettingsDirty}
+              <SettingsPage data={data} view={view} initialSectorId={sectorId} onSaved={load} onDirtyChange={setSettingsDirty}
                 initialTab={params.get('tab') === 'import' ? 'import' : 'allocation'} />
             ) : page === '#accounts' ? (
               <AccountsPage accounts={s.accounts} unassignedValue={s.unassignedAccountValue} view={view} editable={editable} onSaved={load} />
+            ) : page === '#sectors' ? (
+              <SectorsPage data={data} view={view} editable={editable} sectorId={sectorId} onSaved={load} />
             ) : page === '#holdings' ? (
               data.holdings && <>
                 <HoldingsTable key={accountFilter} holdings={data.holdings} accounts={s.accounts}
@@ -235,7 +240,7 @@ function PortfolioScreen({ session, view, setView, refresh }: {
                   <AssetClassCard s={s} />
                   <AlertsCard s={s} />
                 </div>
-                <SectorCard s={s} />
+                <SectorCard s={s} view={view} />
                 <div className="grid two">
                   <TopHoldingsCard s={s} />
                   <GroupsCard s={s} />

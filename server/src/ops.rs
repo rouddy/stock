@@ -416,6 +416,37 @@ pub(crate) async fn upsert_stock_in_txn(db: &PortfolioDb<DatabaseTransaction>, i
     }
 }
 
+/// ETF 비교표에서 미등록 종목만 신규 생성한다. 기존 분류와 목표는 덮어쓰지 않는다.
+pub async fn watch_etf_stock(
+    db: &PortfolioDb,
+    sector_id: i64,
+    etf: &str,
+    symbol: &str,
+    name: &str,
+) -> Result<i64> {
+    let txn = db.begin_write().await?;
+    let sector = model::load_sectors(&txn).await?.into_iter()
+        .find(|s| s.id == sector_id && s.benchmark_etfs.iter().any(|code| code == etf))
+        .context("벤치마크 설정이 변경되었습니다. 새로고침하세요")?;
+    // ETF 외부 조회와 쓰기 사이에 다른 요청이 먼저 등록했을 수 있다.
+    let key = crate::research::canonical_symbol(symbol);
+    if model::load_stocks(&txn).await?.iter().any(|s| match &s.symbol {
+        Some(ticker) => crate::research::canonical_symbol(ticker) == key,
+        None => s.name.eq_ignore_ascii_case(name.trim()),
+    }) {
+        bail!("이미 등록된 종목입니다. 기존 분류와 목표를 유지했습니다");
+    }
+    let id = upsert_stock_in_txn(&txn, StockInput {
+        name: Some(name.to_owned()),
+        symbol: Some(Some(symbol.to_owned())),
+        asset_class: Some(EQUITY.into()),
+        sector: Some(Some(sector.name)),
+        ..Default::default()
+    }, &mut Vec::new()).await?;
+    txn.commit().await?;
+    Ok(id)
+}
+
 /// 종목을 삭제한다. 연결된 보유 잔고가 0일 때만 성공한다(보유 주식이 남아 있으면 거부).
 pub async fn delete_stocks(db: &PortfolioDb, ids: &[i64]) -> Result<Vec<String>> {
     if ids.is_empty() {
@@ -1372,11 +1403,26 @@ pub async fn upsert_asset_classes(db: &PortfolioDb, items: Vec<AssetClassInput>)
     Ok(warnings)
 }
 
+fn normalize_benchmarks(items: Vec<String>) -> Result<Vec<String>> {
+    let mut seen = std::collections::HashSet::new();
+    items.into_iter().map(|raw| {
+        let code = raw.trim().to_ascii_uppercase();
+        if !crate::research::is_etf_code(&code) {
+            bail!("국내 또는 미국 상장 ETF의 종목코드를 입력하세요: {raw}");
+        }
+        if !seen.insert(code.clone()) {
+            bail!("벤치마크 ETF가 중복되었습니다: {code}");
+        }
+        Ok(code)
+    }).collect()
+}
+
 #[derive(Debug, Deserialize)]
 pub struct SectorInput {
     pub name: String,
     pub new_name: Option<String>,
     pub description: Option<String>,
+    pub benchmark_etfs: Option<Vec<String>>,
     pub target_weight: Option<f64>,
     #[serde(default, deserialize_with = "nullable")]
     pub max_weight: Option<Option<f64>>,
@@ -1392,6 +1438,7 @@ pub struct SectorSaveInput {
     pub name: String,
     #[serde(default)]
     pub description: Option<String>,
+    pub benchmark_etfs: Option<Vec<String>>,
     pub target_weight: Option<f64>,
     #[serde(default, deserialize_with = "nullable")]
     pub max_weight: Option<Option<f64>>,
@@ -1436,6 +1483,7 @@ pub async fn save_sectors(db: &PortfolioDb, input: SaveSectorsInput) -> Result<S
 
     for item in input.upsert {
         let name = non_empty("name", &item.name)?;
+        let benchmarks = item.benchmark_etfs.map(normalize_benchmarks).transpose()?;
         match item.id {
             Some(id) => {
                 if seen_ids.contains(&id) {
@@ -1449,6 +1497,9 @@ pub async fn save_sectors(db: &PortfolioDb, input: SaveSectorsInput) -> Result<S
                     .ok_or_else(|| anyhow!("id={id} 섹터가 없습니다"))?;
                 let mut updated = old.clone();
                 updated.name = name;
+                if let Some(etfs) = benchmarks {
+                    updated.benchmark_etfs = etfs;
+                }
                 if let Some(d) = item.description {
                     updated.description = d.trim().to_string();
                 }
@@ -1488,6 +1539,7 @@ pub async fn save_sectors(db: &PortfolioDb, input: SaveSectorsInput) -> Result<S
                     id: 0,
                     name,
                     description: item.description.unwrap_or_default().trim().to_string(),
+                    benchmark_etfs: benchmarks.unwrap_or_default(),
                     target_weight,
                     max_weight,
                     tolerance_pp,
@@ -1536,6 +1588,7 @@ pub async fn save_sectors(db: &PortfolioDb, input: SaveSectorsInput) -> Result<S
             id: Set(s.id),
             name: Set(s.name),
             description: Set(s.description),
+            benchmark_etfs: Set(serde_json::to_string(&s.benchmark_etfs)?),
             target_weight: Set(s.target_weight),
             max_weight: Set(s.max_weight),
             tolerance_pp: Set(s.tolerance_pp),
@@ -1550,6 +1603,7 @@ pub async fn save_sectors(db: &PortfolioDb, input: SaveSectorsInput) -> Result<S
             id: Set(txn.next_id(LocalId::Sector).await?),
             name: Set(s.name),
             description: Set(s.description),
+            benchmark_etfs: Set(serde_json::to_string(&s.benchmark_etfs)?),
             target_weight: Set(s.target_weight),
             max_weight: Set(s.max_weight),
             tolerance_pp: Set(s.tolerance_pp),
@@ -1579,6 +1633,7 @@ pub async fn upsert_sectors(db: &PortfolioDb, items: Vec<SectorInput>) -> Result
                 id: 0,
                 name: name.clone(),
                 description: String::new(),
+                benchmark_etfs: Vec::new(),
                 target_weight: 0.0,
                 max_weight: None,
                 tolerance_pp: None,
@@ -1602,6 +1657,9 @@ pub async fn upsert_sectors(db: &PortfolioDb, items: Vec<SectorInput>) -> Result
         if let Some(d) = item.description {
             s.description = d.trim().to_string();
         }
+        if let Some(etfs) = item.benchmark_etfs {
+            s.benchmark_etfs = normalize_benchmarks(etfs)?;
+        }
         if let Some(t) = item.target_weight {
             s.target_weight = check_weight(&format!("{name}.target_weight"), t)?;
         }
@@ -1619,6 +1677,7 @@ pub async fn upsert_sectors(db: &PortfolioDb, items: Vec<SectorInput>) -> Result
             id: NotSet,
             name: Set(s.name),
             description: Set(s.description),
+            benchmark_etfs: Set(serde_json::to_string(&s.benchmark_etfs)?),
             target_weight: Set(s.target_weight),
             max_weight: Set(s.max_weight),
             tolerance_pp: Set(s.tolerance_pp),
@@ -1893,6 +1952,33 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn sector_benchmarks_preserve_order_and_patch_atomically() {
+        use serde_json::{from_value, json};
+        let tmp = TempDb::new().await;
+        let db = &tmp.db;
+        save_sectors(db, from_value(json!({"upsert":[
+            {"name":"반도체","benchmark_etfs":[" smh ", "soxx", "091160"]},
+            {"name":"기타"}
+        ]})).unwrap()).await.unwrap();
+        let rows = model::load_sectors(db).await.unwrap();
+        assert_eq!(rows[0].benchmark_etfs, ["SMH", "SOXX", "091160"]);
+        assert!(rows[1].benchmark_etfs.is_empty());
+
+        upsert_sectors(db, vec![from_value(json!({"name":"반도체","new_name":"칩"})).unwrap()]).await.unwrap();
+        for invalid in [json!(["SOXX", "soxx"]), json!([""]), json!(["../url"])] {
+            let input = from_value(json!({"upsert":[{"id":rows[0].id,"name":"칩","benchmark_etfs":invalid}],
+                "delete_ids":[rows[1].id]})).unwrap();
+            assert!(save_sectors(db, input).await.is_err());
+        }
+        let current = strategy(db).await.unwrap().sectors;
+        assert_eq!(current.len(), 2);
+        assert_eq!(current[0].name, "칩");
+        assert_eq!(current[0].benchmark_etfs, rows[0].benchmark_etfs);
+        upsert_sectors(db, vec![from_value(json!({"name":"칩","benchmark_etfs":[]})).unwrap()]).await.unwrap();
+        assert!(model::load_sectors(db).await.unwrap()[0].benchmark_etfs.is_empty());
+    }
+
+    #[tokio::test]
     async fn save_sectors_supports_rename_swap_add_and_delete_guard() {
         let tmp = TempDb::new().await;
 
@@ -1900,8 +1986,8 @@ mod tests {
             &tmp.db,
             SaveSectorsInput {
                 upsert: vec![
-                    SectorSaveInput { id: None, name: "AI".into(), description: Some("인공지능".into()), target_weight: Some(60.0), max_weight: Some(Some(70.0)), tolerance_pp: Some(None), sort_order: Some(1) },
-                    SectorSaveInput { id: None, name: "Energy".into(), description: Some("에너지".into()), target_weight: Some(40.0), max_weight: Some(None), tolerance_pp: Some(Some(3.0)), sort_order: Some(2) },
+                    SectorSaveInput { id: None, name: "AI".into(), description: Some("인공지능".into()), benchmark_etfs: None, target_weight: Some(60.0), max_weight: Some(Some(70.0)), tolerance_pp: Some(None), sort_order: Some(1) },
+                    SectorSaveInput { id: None, name: "Energy".into(), description: Some("에너지".into()), benchmark_etfs: None, target_weight: Some(40.0), max_weight: Some(None), tolerance_pp: Some(Some(3.0)), sort_order: Some(2) },
                 ],
                 delete_ids: vec![],
             },
@@ -1934,9 +2020,9 @@ mod tests {
             &tmp.db,
             SaveSectorsInput {
                 upsert: vec![
-                    SectorSaveInput { id: Some(id_ai), name: "Energy".into(), description: None, target_weight: Some(50.0), max_weight: None, tolerance_pp: None, sort_order: Some(1) },
-                    SectorSaveInput { id: Some(id_energy), name: "AI".into(), description: None, target_weight: Some(30.0), max_weight: None, tolerance_pp: None, sort_order: Some(2) },
-                    SectorSaveInput { id: None, name: "Bio".into(), description: Some("바이오".into()), target_weight: Some(20.0), max_weight: Some(None), tolerance_pp: Some(None), sort_order: Some(3) },
+                    SectorSaveInput { id: Some(id_ai), name: "Energy".into(), description: None, benchmark_etfs: None, target_weight: Some(50.0), max_weight: None, tolerance_pp: None, sort_order: Some(1) },
+                    SectorSaveInput { id: Some(id_energy), name: "AI".into(), description: None, benchmark_etfs: None, target_weight: Some(30.0), max_weight: None, tolerance_pp: None, sort_order: Some(2) },
+                    SectorSaveInput { id: None, name: "Bio".into(), description: Some("바이오".into()), benchmark_etfs: None, target_weight: Some(20.0), max_weight: Some(None), tolerance_pp: Some(None), sort_order: Some(3) },
                 ],
                 delete_ids: vec![],
             },
@@ -1960,8 +2046,8 @@ mod tests {
             &tmp.db,
             SaveSectorsInput {
                 upsert: vec![
-                    SectorSaveInput { id: None, name: "AI".into(), description: None, target_weight: Some(50.0), max_weight: None, tolerance_pp: None, sort_order: Some(1) },
-                    SectorSaveInput { id: None, name: "Bio".into(), description: None, target_weight: Some(50.0), max_weight: None, tolerance_pp: None, sort_order: Some(2) },
+                    SectorSaveInput { id: None, name: "AI".into(), description: None, benchmark_etfs: None, target_weight: Some(50.0), max_weight: None, tolerance_pp: None, sort_order: Some(1) },
+                    SectorSaveInput { id: None, name: "Bio".into(), description: None, benchmark_etfs: None, target_weight: Some(50.0), max_weight: None, tolerance_pp: None, sort_order: Some(2) },
                 ],
                 delete_ids: vec![],
             },
@@ -2063,6 +2149,7 @@ mod tests {
                     id: None,
                     name: "AI".into(),
                     description: None,
+                    benchmark_etfs: None,
                     target_weight: Some(100.0),
                     max_weight: None,
                     tolerance_pp: None,
@@ -2177,7 +2264,7 @@ mod tests {
             .unwrap()
             .try_get_by_index(0)
             .unwrap();
-        assert_eq!(ver, 13);
+        assert_eq!(ver, 14);
 
         let accounts = model::load_accounts(&db).await.unwrap();
         assert_eq!(accounts.len(), 2);

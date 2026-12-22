@@ -25,7 +25,7 @@ MCP(Model Context Protocol)로 조회/재설정하며, React 대시보드로 현
 | [server/README.md](server/README.md) | 서버 빌드·실행, CLI, 설정, 코드 구조, **REST API**, **DB 스키마(ERD)**, 마이그레이션, 백업·운영 |
 | [web/README.md](web/README.md) | 대시보드 개발·빌드, 데이터 흐름, 화면·차트 구성, 색·숫자 표기 규칙 |
 | [k8s/README.md](k8s/README.md) | `https://stock.ster.pe.kr` 배포, Docker 이미지, Kubernetes와 데이터 백업 |
-| [docs/mcp.md](docs/mcp.md) | MCP 연결 방법(Claude Code·Desktop·Inspector), 전송·인증, 도구 19개 레퍼런스, 작업 흐름 |
+| [docs/mcp.md](docs/mcp.md) | MCP 연결 방법(Claude Code·Desktop·Inspector), 전송·인증, 도구 레퍼런스, 섹터 ETF 탐색 프롬프트와 작업 흐름 |
 | [docs/graphql.md](docs/graphql.md) | GraphQL 요청 방법, Query·타입 레퍼런스, 예시 쿼리, 전체 스키마 |
 | [example/portfolio_allocation_strategy.md](example/portfolio_allocation_strategy.md) | 자산배분 전략 문서 (seed 데이터와 규칙의 출처) |
 
@@ -61,6 +61,15 @@ Google Cloud에서 OAuth 클라이언트 유형으로 **웹 애플리케이션**
 
 **설정 → 연동**에서 환율과 현재가 공급자를 각각 선택하고 API 키를 등록합니다. 보유종목을 가져올 증권사는 **보유종목 조회**를 켭니다. 자동 조회는 기본 1일이며 **Sync**를 누르면 저장된 연결로 바로 조회합니다. 자동 조회 시간과 공급자별 서버 설정은 [연동 가이드](server/README.md#외부-api-연동)를 참조하세요.
 
+## 섹터 분석
+
+1. **섹터** 탭에서 섹터별 평가액과 목표 대비 비중을 확인합니다. 섹터를 누르면 설명, 시총 대비 보유 비중, 보유·관심종목과 벤치마크가 한 화면에 열립니다.
+2. **시가총액 대비 보유 비중**은 비교 가능한 보유 기업끼리 시가총액과 섹터 배정액을 각각 100%로 환산합니다. 예를 들어 시총 비중이 5%인데 보유 비중이 15%라면 3배, +10%p로 표시합니다. 시총 기준일과 비교에서 빠진 종목도 함께 확인하세요.
+3. **설정 → 자산배분 → 위험자산 섹터 및 목표 비중**에서 섹터별로 국내·미국 상장 ETF를 검색하고 **섹터 저장**을 누릅니다. 섹터 상세의 **벤치마크 설정**에서도 바로 이동할 수 있습니다.
+4. 섹터 상세에서 ETF 탭을 선택하면 ETF의 상위 10개 편입 비중과 내 섹터 전체 평가액 대비 비중을 비교합니다. **+ 관심종목**을 누르면 해당 섹터에 미보유 종목이 추가됩니다. 잔고와 목표 비중은 그대로 유지됩니다.
+
+시총과 ETF 자료는 [공개 출처](server/README.md#섹터-비교-자료)에서 조회합니다. 해당 섹터의 투자 기준과 가까운 ETF를 조사하려면 MCP의 [`find_sector_etfs` 프롬프트](docs/mcp.md#find_sector_etfs)에 섹터 이름을 입력하세요.
+
 ## MCP
 
 MCP 클라이언트에서 포트폴리오를 조회하고 종목(모니터링·목표)과 전략을 설정합니다. 읽기 도구 10개, 쓰기 도구 9개가 있고 매매 기능은 없습니다.
@@ -74,7 +83,8 @@ claude mcp add --transport http portfolio http://127.0.0.1:8000/mcp --header "Au
 | 도구 | 용도 |
 |---|---|
 | `get_portfolio_summary`, `list_stocks`, `list_holdings`, `get_strategy`, `get_sector_change_history`, `list_accounts` | 조회 |
-| `query_kb`, `list_etf_benchmarks`, `compare_sector_etf` | 설정 → 연동에서 등록한 키로 국내·해외 시세와 잔고 조회, 운용사 보유내역과 섹터 비교 |
+| `query_kb` | 설정 → 연동에서 등록한 키로 국내·해외 시세와 잔고 조회 |
+| `list_etf_benchmarks`, `compare_sector_etf` | 국내·미국 상장 ETF 검색, 공개 편입 비중과 섹터의 보유·목표 비중 비교 |
 | `preview_sector_allocation`, `apply_sector_allocation` | 섹터 내부 비중을 전체 목표로 환산하고 승인 후 반영 |
 | `upsert_stocks`, `delete_stocks` | 모니터링·목표 종목 추가/분류/목표 수정, 미보유(보유 0) 종목 삭제 |
 | `import_holdings_xlsx` | stdio에서 증권사 엑셀(`.xlsx`)로 등록 계좌 잔고 자동 동기화 (`dry_run` 지원) |
@@ -85,8 +95,8 @@ stdio 연결, Claude Desktop 설정, 인자·응답 형식, 작업 흐름은 **[
 ## GraphQL & REST API
 
 - **GraphQL (읽기 전용)**: `POST /api/graphql`, IDE는 <http://127.0.0.1:8000/api/graphiql>.
-  Query는 `summary`, `stocks`, `holdings`, `accounts`, `strategy`, `sectorChanges` 6개입니다.
-- **REST 쓰기 API**: 사실 데이터와 설정 변경은 `/api/accounts`, `/api/market-data`, `/api/holdings`, `/api/stocks`, `/api/import-xlsx`, `/api/allocation/*`로 제공합니다 ([server/README.md 5.2](server/README.md#52-라우트)).
+  원장 조회 쿼리 6개와 섹터 분석용 `sectorMarketCaps`, `etfBenchmarks`, `etfListings`, `sectorEtf`를 제공합니다.
+- **REST 쓰기 API**: 사실 데이터와 설정 변경은 `/api/accounts`, `/api/market-data`, `/api/holdings`, `/api/stocks`, `/api/sectors/<id>/watchlist`, `/api/import-xlsx`, `/api/allocation/*`로 제공합니다 ([server/README.md 5.2](server/README.md#52-라우트)).
 
 ```bash
 curl -s -X POST http://127.0.0.1:8000/api/graphql -H 'Content-Type: application/json' \
@@ -153,7 +163,7 @@ curl -s -X POST http://127.0.0.1:8000/api/graphql -H 'Content-Type: application/
 example/   자산배분 전략 문서 (seed 데이터의 출처)
 docs/      MCP·GraphQL API 문서
 server/    Rust 서버 — Rocket + SeaORM(SQLite / MySQL) + async-graphql + MCP
-web/       React + Vite + TypeScript 대시보드 (GraphQL 쿼리 한 번으로 화면 전체를 읽음)
+web/       React + Vite + TypeScript 대시보드 (원장 조회와 섹터별 비교 자료를 분리해 로드)
 k8s/       Docker 이미지, Kubernetes 배포 매니페스트, 운영 스크립트
 ```
 

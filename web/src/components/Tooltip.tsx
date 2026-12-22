@@ -1,4 +1,4 @@
-import { createContext, useCallback, useContext, useMemo, useState, type FocusEvent, type PointerEvent, type ReactNode } from 'react'
+import { createContext, useCallback, useContext, useEffect, useMemo, useState, type FocusEvent, type PointerEvent, type ReactNode } from 'react'
 
 interface TipState {
   x: number
@@ -47,6 +47,8 @@ export function TooltipProvider({ children }: { children: ReactNode }) {
 /** 마크에 붙이는 hover + 키보드 focus 툴팁 props */
 export function useTip() {
   const { show, hide } = useContext(TipContext)
+  // 링크로 화면이 바뀌면 마우스가 나가기 전에 차트 자체가 사라질 수 있다.
+  useEffect(() => hide, [hide])
   return useCallback(
     (content: ReactNode) => ({
       tabIndex: 0,

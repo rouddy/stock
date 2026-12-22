@@ -188,6 +188,7 @@ fn sectors() -> Vec<SectorInput> {
         name: name.into(),
         new_name: None,
         description: Some(desc.into()),
+        benchmark_etfs: None,
         target_weight: Some(target),
         max_weight: Some(max),
         tolerance_pp: None,
