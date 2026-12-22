@@ -192,6 +192,25 @@ async fn quotes(keys: Vec<String>, domestic: bool) -> (BTreeMap<String, Cap>, bo
     (caps, failed)
 }
 
+fn filter_funds(positions: &mut BTreeMap<String, Position>, etfs: &catalog::Catalog) -> bool {
+    let missing_kr = etfs.unavailable.iter().any(|market| market == "KRX");
+    let missing_us = etfs.unavailable.iter().any(|market| market != "KRX");
+    let mut incomplete = false;
+    positions.retain(|key, _| {
+        if etfs.by_symbol.contains_key(key) {
+            return false;
+        }
+        if super::domestic_code(key) {
+            // 국내 시세는 ETF에도 marketValueFullRaw를 제공한다. 명부 없이는 시총으로 쓰지 않는다.
+            incomplete |= missing_kr;
+            return !missing_kr;
+        }
+        incomplete |= missing_us && !key.contains('.');
+        true
+    });
+    incomplete
+}
+
 pub async fn analyze(p: &Portfolio, sector_id: i64) -> Result<SectorMarketCaps> {
     p.sector(sector_id).context("등록된 섹터를 지정하세요")?;
     let mut positions = BTreeMap::<String, Position>::new();
@@ -213,16 +232,7 @@ pub async fn analyze(p: &Portfolio, sector_id: i64) -> Result<SectorMarketCaps> 
     }
     // 펀드의 순자산 규모를 기업의 시가총액과 비교하지 않는다.
     let etfs = catalog::catalog().await;
-    positions.retain(|key, _| !etfs.by_symbol.contains_key(key));
-    let missing_catalog = etfs.unavailable.iter().any(|market| {
-        positions.keys().any(|key| {
-            if market == "KRX" {
-                super::domestic_code(key)
-            } else {
-                !key.contains('.') && !super::domestic_code(key)
-            }
-        })
-    });
+    let missing_catalog = filter_funds(&mut positions, &etfs);
     let (kr, overseas): (Vec<_>, Vec<_>) = positions
         .keys()
         .cloned()
@@ -241,6 +251,30 @@ pub async fn analyze(p: &Portfolio, sector_id: i64) -> Result<SectorMarketCaps> 
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn a_missing_krx_directory_cannot_mix_fund_assets_into_company_values() {
+        let mut positions = BTreeMap::from([
+            ("069500".into(), Position::default()),
+            ("SOXX".into(), Position::default()),
+            ("NVDA".into(), Position::default()),
+        ]);
+        let etfs = catalog::Catalog {
+            unavailable: vec!["KRX".into()],
+            by_symbol: BTreeMap::from([(
+                "SOXX".into(),
+                catalog::ListedEtf {
+                    symbol: "SOXX".into(),
+                    name: "반도체".into(),
+                    market: "NASDAQ".into(),
+                    objective: None,
+                },
+            )]),
+        };
+        assert!(filter_funds(&mut positions, &etfs));
+        assert_eq!(positions.keys().collect::<Vec<_>>(), ["NVDA"]);
+        assert!(!filter_funds(&mut positions, &etfs));
+    }
 
     #[test]
     fn ratios_use_the_same_covered_companies_and_keep_sector_coverage() {
@@ -311,6 +345,10 @@ mod tests {
         );
         assert_eq!(quote_codes("7974.T"), ["7974.T"]);
         assert_eq!(quote_codes("BRK.B")[1], "BRKb");
+        assert_eq!(super::super::canonical_symbol("brk-b.nys"), "BRK.B");
+        assert_eq!(super::super::canonical_symbol("BRK B"), "BRK.B");
+        assert_eq!(super::super::canonical_symbol("00700.HKS"), "0700.HK");
+        assert_eq!(super::super::canonical_symbol("700.HK"), "0700.HK");
         for bad in ["", "AAA,BBB", "A/B", "A?B", "A.SW", "../123"] {
             assert!(quote_codes(bad).is_empty());
         }

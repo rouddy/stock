@@ -31,15 +31,18 @@ pub fn is_etf_code(code: &str) -> bool {
 
 // 수입된 종목코드와 거래소 접미사가 있는 코드의 비교 키. 원장의 티커 자체는 바꾸지 않는다.
 pub fn canonical_symbol(symbol: &str) -> String {
-    let symbol = symbol.trim().to_ascii_uppercase();
+    let symbol = symbol.trim().to_ascii_uppercase().replace(['-', ' '], ".");
     match symbol.rsplit_once('.') {
         Some((base, "KS" | "KQ")) if domestic_code(base) => base.into(),
         Some((base, "NAS" | "NASDAQ" | "NYS" | "NYSE" | "AMX" | "AMEX")) => base.into(),
         Some((base, "TSE")) => format!("{base}.T"),
-        Some((base, "HKS")) => format!("{base}.HK"),
+        Some((base, "HK" | "HKS")) if (1..=5).contains(&base.len()) && base.bytes().all(|b| b.is_ascii_digit()) => {
+            // 증권사와 ETF의 00700, 시세의 0700은 같은 홍콩 상장 종목이다.
+            format!("{:0>4}.HK", base.trim_start_matches('0'))
+        }
         Some((base, "SHS")) => format!("{base}.SS"),
         Some((base, "SZS")) => format!("{base}.SZ"),
-        _ => symbol.replace('-', "."),
+        _ => symbol,
     }
 }
 
