@@ -4,8 +4,10 @@
 //!   - Streamable HTTP: Rocket `POST /mcp` (web.rs) — 요청마다 application/json 단일 응답
 //!   - stdio: `stock-portfolio mcp` — 줄 단위 JSON-RPC (Claude Desktop 등 로컬 클라이언트용)
 //!
-//! 도구(tools)만 제공한다. 실제 매매·주문 기능은 없다.
+//! 도구(tools)와 프롬프트(prompts)를 제공한다. 실제 매매·주문 기능은 없다.
 //! 계좌·시세·환율·보유 수량/평가액 직접 변경 같은 사실(원장) 데이터 수정은 MCP에서 제공하지 않으며 REST API로 처리한다.
+
+mod prompts;
 
 use anyhow::{Context, Result, bail};
 use crate::portfolio_db::PortfolioDb;
@@ -30,6 +32,7 @@ const INSTRUCTIONS: &str = "가족 투자 포트폴리오의 현황을 조회하
 - 역할 경계(사실 데이터 보호): 계좌 등록/삭제, 시세·환율·평가 기준일 직접 갱신, 보유 잔고 직접 수정/삭제는 MCP에서 불가능하며 REST API(/api/accounts, /api/market-data, /api/holdings)로 처리해야 합니다.\n\
 - 주식 종목의 평가액과 목표는 sector_allocations의 기여 비중에 따라 각 섹터에 배정됩니다. 미배정 비중은 미분류로 집계됩니다.\n\
 - 전략 원칙과 점검 규칙은 get_strategy 결과의 settings.notes에 있으니 조언 전에 확인하세요.\n\
+- 섹터의 투자 철학과 비슷한 ETF를 찾으려면 find_sector_etfs 프롬프트에 등록된 섹터 이름을 전달하세요.\n\
 - 후보 근거는 query_kb, ETF 비교는 list_etf_benchmarks → compare_sector_etf를 사용하세요. 조회 기준일과 출처를 표시하세요.\n\
 - 관심종목만 등록할지 비중도 조정할지 사용자에게 확인하세요. 섹터 내 목표 % 변경은 preview_sector_allocation 결과와 다른 섹터에 대한 영향을 제시하고 사용자가 승인한 동일 입력과 preview_id로 apply_sector_allocation을 호출하세요.";
 
@@ -90,10 +93,11 @@ async fn handle_message(db: &PortfolioDb, kb: Option<&Kb>, msg: Value, transport
         "ping" => Ok(json!({})),
         "tools/list" => Ok(json!({ "tools": tool_definitions(transport) })),
         "tools/call" => tools_call(db, kb, &params, transport).await,
+        "prompts/list" => Ok(prompts::list()),
+        "prompts/get" => prompts::get(db, &params).await,
         // 광고하지 않은 기능이지만 일부 클라이언트가 호출하므로 빈 목록으로 응답한다.
         "resources/list" => Ok(json!({ "resources": [] })),
         "resources/templates/list" => Ok(json!({ "resourceTemplates": [] })),
-        "prompts/list" => Ok(json!({ "prompts": [] })),
         _ => Err((-32601, format!("Method not found: {method}"))),
     };
     Some(match result {
@@ -109,7 +113,7 @@ fn initialize(params: &Value, transport: Transport) -> Value {
         .unwrap_or(SUPPORTED_PROTOCOL_VERSIONS[0]);
     json!({
         "protocolVersion": version,
-        "capabilities": { "tools": { "listChanged": false } },
+        "capabilities": { "tools": { "listChanged": false }, "prompts": { "listChanged": false } },
         "serverInfo": {
             "name": env!("CARGO_PKG_NAME"),
             "title": "가족 포트폴리오",
@@ -701,6 +705,55 @@ mod tests {
     async fn rpc(db: &PortfolioDb, req: Value) -> Value {
         let raw = handle_raw(db, None, &req.to_string(), Transport::Stdio).await.expect("응답 필요");
         serde_json::from_str(&raw).unwrap()
+    }
+
+    #[tokio::test]
+    async fn find_sector_etfs_uses_only_the_selected_portfolio_and_sector() {
+        use sea_orm::ConnectionTrait;
+        let dir = tempfile::tempdir().unwrap();
+        let db = crate::db::connect(&dir.path().join("prompt.db")).await.unwrap();
+        let other = PortfolioDb::new(db.conn.clone(), 2);
+        other.conn.execute_raw(other.statement("INSERT INTO portfolios(id) VALUES (?)")).await.unwrap();
+        crate::portfolio_db::initialize(&other.conn, other.id).await.unwrap();
+        let before = upsert_sectors(&db, json!({"sectors":[
+            {"name":"AI","description":"설계와 \"장비\"\n제조","benchmark_etfs":["SOXX"]},
+            {"name":"전력망","description":"송배전 설비"}
+        ]})).await.unwrap();
+        upsert_sectors(&other, json!({"sectors":[{"name":"AI","description":"다른 원장의 섹터"}]})).await.unwrap();
+
+        let params = json!({"name":"find_sector_etfs","arguments":{"sector":" ai "}});
+        let request = |params: Value| json!({"jsonrpc":"2.0","id":3,"method":"prompts/get","params":params});
+        for transport in [Transport::Stdio, Transport::Http { oauth: false }, Transport::Http { oauth: true }] {
+            let messages = json!([
+                {"jsonrpc":"2.0","id":1,"method":"initialize"},
+                {"jsonrpc":"2.0","id":2,"method":"prompts/list"},
+                request(params.clone())
+            ]);
+            let raw = handle_raw(&db, None, &messages.to_string(), transport).await.unwrap();
+            let res: Value = serde_json::from_str(&raw).unwrap();
+            assert_eq!(res[0]["result"]["capabilities"]["prompts"]["listChanged"], false);
+            let prompt = &res[1]["result"]["prompts"][0];
+            assert_eq!(prompt["name"], params["name"]);
+            assert_eq!(prompt["arguments"][0]["name"], "sector");
+            assert_eq!(prompt["arguments"][0]["required"], true);
+            let message = &res[2]["result"]["messages"][0];
+            assert_eq!(message["role"], "user");
+            assert_eq!(message["content"]["type"], "text");
+            let text = message["content"]["text"].as_str().unwrap();
+            assert!(text.contains(r#"설계와 \"장비\"\n제조"#));
+            assert!(text.contains("SOXX") && text.contains("list_etf_benchmarks") && text.contains("compare_sector_etf"));
+            assert!(!text.contains("송배전 설비") && !text.contains("다른 원장의 섹터"));
+        }
+        let result = rpc(&other, request(params)).await.to_string();
+        assert!(result.contains("다른 원장의 섹터") && !result.contains("SOXX"));
+        for args in [json!({}), json!({"sector":" "}), json!({"sector":"미등록"}), json!({"sector":1}),
+            json!({"sector":"AI","description":"다른 기준"})] {
+            let res = rpc(&db, request(json!({"name":"find_sector_etfs","arguments":args}))).await;
+            assert_eq!(res["error"]["code"], -32602);
+        }
+        let unknown = rpc(&db, request(json!({"name":"unknown","arguments":{"sector":"AI"}}))).await;
+        assert_eq!(unknown["error"]["code"], -32602);
+        assert_eq!(json!(model::load_sectors(&db).await.unwrap()), before["sectors"]);
     }
 
     #[tokio::test]
