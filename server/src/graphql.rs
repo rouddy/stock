@@ -55,6 +55,11 @@ impl Query {
         crate::research::catalog::search(&query).await.map_err(gql_err)
     }
 
+    /// 설정과 비교 탭에 표시할 ETF 상품명을 종목코드 목록으로 한 번에 조회한다.
+    async fn etf_listings(&self, symbols: Vec<String>) -> Vec<crate::research::catalog::ListedEtf> {
+        crate::research::catalog::listings(symbols).await
+    }
+
     /// 포트폴리오 현황 요약: 총 평가액, 자산군·섹터별 현재 vs 목표, 섹터 그룹 점검, 소유자별, 계좌별, 보조 노출, 상위 종목, 경고
     async fn summary(&self, ctx: &Context<'_>) -> async_graphql::Result<Summary> {
         let portfolio = ctx.data::<model::Portfolio>()?;

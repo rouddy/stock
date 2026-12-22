@@ -2,7 +2,7 @@ import { useCallback, useState, type KeyboardEvent } from 'react'
 import { api, type PortfolioView, type SectorEtf, type SectorView, type StockView } from '../api'
 import { fmtPct } from '../format'
 import { Card } from './Cards'
-import { RequestError, useSectorQuery, WeightComparison } from './SectorComparison'
+import { RequestError, useEtfNames, useSectorQuery, WeightComparison } from './SectorComparison'
 
 interface Props {
   view: PortfolioView
@@ -88,6 +88,7 @@ function EtfPanel({ view, sector, stocks, symbol, valuationDate, editable, onSav
 
 export function EtfComparison({ symbols, ...props }: Props) {
   const { editable, view, sector } = props
+  const names = useEtfNames(view, symbols)
   const [selected, setSelected] = useState(symbols[0])
   const active = symbols.includes(selected) ? selected : symbols[0]
   const settings = editable && <a className="text-link" href={`#settings?tab=allocation&view=${view}&sector=${sector.id}`}>벤치마크 설정</a>
@@ -109,7 +110,10 @@ export function EtfComparison({ symbols, ...props }: Props) {
         {symbols.map((symbol, i) => <button type="button" key={symbol} role="tab" id={`etf-tab-${symbol}`}
           aria-controls={`etf-panel-${symbol}`} aria-selected={active === symbol} tabIndex={active === symbol ? 0 : -1}
           className={`tab-btn ${active === symbol ? 'active' : ''}`} onClick={() => setSelected(symbol)}
-          onKeyDown={(event) => onKeyDown(event, i)}>{symbol}</button>)}
+          onKeyDown={(event) => onKeyDown(event, i)}>
+          {names.has(symbol) && <span className="etf-tab-name" title={names.get(symbol)}>{names.get(symbol)}</span>}
+          {symbol}
+        </button>)}
       </div>
       {symbols.map((symbol) => <div key={symbol} role="tabpanel" id={`etf-panel-${symbol}`}
         aria-labelledby={`etf-tab-${symbol}`} tabIndex={0} hidden={symbol !== active}>

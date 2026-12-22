@@ -4,7 +4,7 @@ use anyhow::{Context, Result, ensure};
 use async_graphql::SimpleObject;
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -114,6 +114,16 @@ pub(super) struct Catalog {
 }
 
 impl Catalog {
+    fn listings(&self, symbols: Vec<String>) -> Vec<ListedEtf> {
+        let mut seen = BTreeSet::new();
+        symbols
+            .iter()
+            .filter_map(|symbol| self.by_symbol.get(&symbol.trim().to_ascii_uppercase()))
+            .filter(|etf| seen.insert(&etf.symbol))
+            .cloned()
+            .collect()
+    }
+
     fn extend(&mut self, market: &str, result: Result<Vec<ListedEtf>>) {
         match result {
             Ok(rows) => self
@@ -163,7 +173,12 @@ impl Catalog {
             })
             .collect();
         matches.sort_by_key(|(priority, etf)| {
-            (*priority, etf.objective.is_none(), etf.name.len(), &etf.symbol)
+            (
+                *priority,
+                etf.objective.is_none(),
+                etf.name.len(),
+                &etf.symbol,
+            )
         });
         EtfSearch {
             benchmarks: matches
@@ -209,6 +224,10 @@ pub async fn search(query: &str) -> Result<EtfSearch> {
     Ok(catalog().await.search(query))
 }
 
+pub async fn listings(symbols: Vec<String>) -> Vec<ListedEtf> {
+    catalog().await.listings(symbols)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -230,7 +249,10 @@ mod tests {
         let matches = catalog.search("반도체").benchmarks;
         assert_eq!(matches.len(), 30);
         assert_eq!(matches[0].symbol, "091160");
-        assert_eq!(catalog.search("kodex 반도체").benchmarks[0].symbol, "091160");
+        assert_eq!(
+            catalog.search("kodex 반도체").benchmarks[0].symbol,
+            "091160"
+        );
     }
 
     #[test]
@@ -248,6 +270,15 @@ mod tests {
         assert_eq!(catalog.search("100 nasdaq").benchmarks[0].symbol, "QQQM");
         assert_eq!(catalog.search("S&P").benchmarks.len(), 2);
         assert_eq!(catalog.search("반도체").benchmarks.len(), 2);
+        let names = catalog.listings(vec![
+            "0123a0".into(),
+            "미등록".into(),
+            "QQQ".into(),
+            "qqq".into(),
+        ]);
+        assert_eq!(names.len(), 2);
+        assert_eq!(names[0].name, "국내 반도체");
+        assert_eq!(names[1].symbol, "QQQ");
         assert!(catalog.search("company").benchmarks.is_empty());
         assert!(catalog.search("test").benchmarks.is_empty());
         assert!(us_list(b"bad response", "미국").is_err());

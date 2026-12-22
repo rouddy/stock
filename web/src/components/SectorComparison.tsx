@@ -1,4 +1,5 @@
-import { useEffect, useState, type ReactNode } from 'react'
+import { useCallback, useEffect, useState, type ReactNode } from 'react'
+import { api, type PortfolioView } from '../api'
 import { fmtPct, fmtPp } from '../format'
 
 type Read<T> = (signal: AbortSignal) => Promise<T>
@@ -35,6 +36,15 @@ export function RequestError({ message, retry }: { message: string; retry: () =>
     <span>{message}</span>
     <button type="button" className="button sm" onClick={retry}>다시 시도</button>
   </div>
+}
+
+// 숫자로 시작하는 국내 ETF 코드는 상품명을 함께 표시한다. 명부가 없어도 코드는 남긴다.
+export function useEtfNames(view: PortfolioView, symbols: string[]) {
+  const codes = symbols.filter((code) => /^\d/.test(code)).join(',')
+  const read = useCallback((signal: AbortSignal) => codes
+    ? api.etfListings(view, codes.split(','), signal) : Promise.resolve([]), [view, codes])
+  const { result } = useSectorQuery(read)
+  return new Map(result?.map((item) => [item.symbol, item.name]))
 }
 
 interface ComparisonRow {

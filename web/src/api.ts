@@ -611,6 +611,13 @@ export const api = {
       }`, { query }, signal)
     return data.etfBenchmarks
   },
+  etfListings: async (view: PortfolioView, symbols: string[], signal: AbortSignal) => {
+    const data = await graphql<{ etfListings: { symbol: string; name: string }[] }>(view, /* GraphQL */ `
+      query EtfListings($symbols: [String!]!) {
+        etfListings(symbols: $symbols) { symbol name }
+      }`, { symbols }, signal)
+    return data.etfListings
+  },
   sectorMarketCaps: async (view: PortfolioView, sectorId: number, signal: AbortSignal) => {
     const data = await graphql<{ sectorMarketCaps: SectorMarketCaps }>(view, /* GraphQL */ `
       query MarketCaps($sectorId: Int!) {

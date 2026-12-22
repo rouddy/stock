@@ -1,6 +1,6 @@
 import { useCallback, useState } from 'react'
 import { api, type PortfolioView } from '../api'
-import { RequestError, useSectorQuery } from './SectorComparison'
+import { RequestError, useEtfNames, useSectorQuery } from './SectorComparison'
 
 interface Draft {
   key: string
@@ -52,6 +52,7 @@ function SearchResults({ view, query, selected, saving, onChange }: Omit<Props, 
 export function BenchmarkEditor({ view, rows, selected, saving, onSelect, onChange }: Props) {
   const [query, setQuery] = useState('')
   const symbols = selected.benchmarkEtfs
+  const names = useEtfNames(view, symbols)
   return <section className="benchmark-editor" aria-labelledby="benchmark-heading">
     <h3 id="benchmark-heading">섹터 벤치마크 ETF</h3>
     <p className="card-sub">국내·미국 상장 ETF를 검색해 추가하세요. 섹터를 저장하면 추가한 순서대로 상세 화면에 비교 탭이 생깁니다.</p>
@@ -70,7 +71,9 @@ export function BenchmarkEditor({ view, rows, selected, saving, onSelect, onChan
     <div className="benchmark-selection" aria-live="polite">
       {symbols.length === 0 ? <span className="muted">등록한 ETF가 없습니다.</span> : symbols.map((symbol) =>
         <span className="benchmark-chip" key={symbol}>
-          <button type="button" aria-label={`${symbol} 상품 검색`} onClick={() => setQuery(symbol)}>{symbol}</button>
+          <button type="button" aria-label={`${symbol} 상품 검색`} onClick={() => setQuery(symbol)}>
+            {names.has(symbol) && `${names.get(symbol)} · `}{symbol}
+          </button>
           <button type="button" disabled={saving} aria-label={`${symbol} 벤치마크 제거`}
             onClick={() => onChange(symbols.filter((item) => item !== symbol))}>×</button>
         </span>)}

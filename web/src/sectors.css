@@ -159,6 +159,7 @@
 .benchmark-chip {
   display: inline-flex;
   align-items: center;
+  max-width: 100%;
   background: var(--page);
   border: 1px solid var(--border);
   border-radius: 8px;
@@ -186,6 +187,8 @@
 }
 
 .etf-comparison .card-actions { white-space: nowrap; font-size: 13px; }
+.etf-comparison .tab-btn { display: flex; align-items: center; gap: 6px; max-width: 100%; }
+.etf-tab-name { overflow: hidden; text-overflow: ellipsis; max-width: 12em; }
 .etf-comparison [role="tabpanel"] { padding-top: 16px; }
 .etf-comparison .coverage-line { margin-bottom: 4px; }
 .etf-coverage { margin-bottom: 12px; }
