@@ -209,13 +209,8 @@ fn compare_basket(
     offset: usize,
 ) -> Result<Value> {
     let budget = sector_budget(p, s)?;
-    let mut values = BTreeMap::<i64, f64>::new();
-    for h in &p.holdings {
-        if let Some(stock) = p.stock(h.stock_id) {
-            *values.entry(h.stock_id).or_default() += summary::value_krw(p, h) * stock.sector_fraction(s.id);
-        }
-    }
-    let total: f64 = values.values().sum();
+    let weights: BTreeMap<_, _> = summary::sector_positions(p, s.id)
+        .into_iter().filter_map(|pos| Some((pos.stock_id, pos.weight?))).collect();
     let mut members: BTreeMap<String, (&str, Option<f64>)> = BTreeMap::new();
     let mut rows = Vec::new();
     for holding in &basket.stocks {
@@ -235,13 +230,13 @@ fn compare_basket(
         let target = stock.target_weight.filter(|_| budget > 0.0).map(|w| 100.0 * w * fraction / budget);
         rows.push(json!({"name":stock.name,"symbol":stock.symbol,"id":stock.id,"held":stock.held,"etf_weight":weight,
             "match_status":if matched.is_some(){"matched"}else{"portfolio_only"},
-            "current_sector_weight":(total>0.0).then(||100.0*values.get(&stock.id).copied().unwrap_or(0.0)/total),"target_sector_weight":target,
+            "current_sector_weight":(!weights.is_empty()).then(||weights.get(&stock.id).copied().unwrap_or(0.0)),"target_sector_weight":target,
             "diff_pp":target.zip(weight).map(|(t,w)|t-w)}));
     }
     for (symbol, (name, weight)) in members {
         rows.push(json!({"name":name,"symbol":symbol,"etf_weight":weight,"match_status":"etf_only",
             "tracked_stock_id":p.stocks.iter().find(|s|s.symbol.as_ref()==Some(&symbol)).map(|s|s.id),
-            "current_sector_weight":(total>0.0).then_some(0),"target_sector_weight":(budget>0.0).then_some(0),"diff_pp":weight.filter(|_|budget>0.0).map(|v|-v)}));
+            "current_sector_weight":(!weights.is_empty()).then_some(0),"target_sector_weight":(budget>0.0).then_some(0),"diff_pp":weight.filter(|_|budget>0.0).map(|v|-v)}));
     }
     rows.sort_by(|a, b| {
         b["etf_weight"]
@@ -284,6 +279,11 @@ mod tests {
         }).collect();
         ops::upsert_holdings(&db, holdings).await.unwrap();
         let portfolio = model::load_snapshot(&db).await.unwrap();
+        let positions = &summary::compute(&portfolio).sectors[0].positions;
+        assert_eq!(positions.len(), 2);
+        assert_eq!(positions[0].value_krw, 400.0);
+        assert_eq!(positions[1].value_krw, 100.0);
+        assert_eq!(positions[1].weight, Some(20.0));
         let basket = parse_csv(b"Fund Holdings as of,\"Nov 27, 2026\"\nTicker,Name,Asset Class,Exchange,Weight (%)\nAAA,Company,Equity,NASDAQ,70\nBBB,Other,Equity,NASDAQ,30\n").unwrap();
         let result = compare_basket(&portfolio, sector(&portfolio, "AI").unwrap(), basket, Value::Null, 50, 0).unwrap();
         assert_eq!(result["rows"][0]["symbol"], "AAA");

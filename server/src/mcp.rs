@@ -715,6 +715,7 @@ mod tests {
         assert_eq!(summary["sectors"][0]["current_value"], 600.0);
         assert_eq!(summary["sectors"][1]["current_value"], 300.0);
         assert_eq!(summary["sectors"][1]["holdings"], json!(["혼합 종목"]));
+        assert_eq!(summary["sectors"][1]["positions"], json!([{"stock_id":id,"value_krw":300.0,"weight":100.0}]));
         assert_eq!(summary["sector_groups"][0]["current_value"], 900.0);
         assert_eq!(summary["unclassified_equity_value"], 100.0);
         assert_eq!(summary["top_holdings"][0]["sector_allocations"], allocations);

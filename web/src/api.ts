@@ -55,6 +55,7 @@ export interface SectorView {
   tolerancePp: number
   status: Status
   holdings: string[]
+  positions: { stockId: number; valueKrw: number; weight: number | null }[]
 }
 
 export interface SectorGroupView {
@@ -221,6 +222,7 @@ export interface SectorConfig {
   id: number
   name: string
   description: string
+  benchmarkEtfs: string[]
   targetWeight: number
   maxWeight: number | null
   tolerancePp: number | null
@@ -303,6 +305,7 @@ const DASHBOARD_QUERY = /* GraphQL */ `
         tolerancePp
         status
         holdings
+        positions { stockId valueKrw weight }
       }
       sectorTargetSum
       unclassifiedEquityValue
@@ -435,6 +438,7 @@ const DASHBOARD_QUERY = /* GraphQL */ `
         id
         name
         description
+        benchmarkEtfs
         targetWeight
         maxWeight
         tolerancePp
@@ -491,6 +495,7 @@ export interface SectorSavePayload {
   id: number | null
   name: string
   description: string
+  benchmark_etfs?: string[]
   target_weight: number
   max_weight: number | null
   tolerance_pp: number | null
