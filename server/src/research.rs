@@ -1,10 +1,21 @@
 //! 운용사 공개 보유내역과 로컬 섹터 목표를 같은 분모로 비교한다.
+pub mod catalog;
+
 use crate::{kb, model, summary};
 use anyhow::{Context, Result, ensure};
 use crate::portfolio_db::PortfolioDb;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
+use std::{sync::LazyLock, time::Duration};
+
+// 공개 시세·상품 자료만 조회한다. 계좌 정보와 증권사 인증 헤더를 보내지 않는다.
+static CLIENT: LazyLock<reqwest::Client> = LazyLock::new(kb::http_client);
+
+async fn download(url: &str) -> Result<Vec<u8>> {
+    let response = CLIENT.get(url).timeout(Duration::from_secs(8)).send().await?;
+    kb::limited_body(response, 4 * 1024 * 1024).await
+}
 
 pub fn is_etf_code(code: &str) -> bool {
     ((1..=5).contains(&code.len()) && code.bytes().all(|c| c.is_ascii_uppercase()))
@@ -14,6 +25,7 @@ pub fn is_etf_code(code: &str) -> bool {
 #[derive(Serialize)]
 pub struct Benchmark {
     pub symbol: &'static str,
+    name: &'static str,
     objective: &'static str,
     holdings_url: &'static str,
 }
@@ -21,16 +33,19 @@ pub struct Benchmark {
 pub const FUNDS: &[Benchmark] = &[
     Benchmark {
         symbol: "SOXX",
+        name: "iShares Semiconductor ETF",
         objective: "미국 상장 반도체 기업, 반도체 설계·제조·장비",
         holdings_url: "https://www.ishares.com/us/products/239705/ishares-semiconductor-etf/latest-holdings.csv",
     },
     Benchmark {
         symbol: "ICLN",
+        name: "iShares Global Clean Energy ETF",
         objective: "글로벌 청정에너지 전환, 재생에너지 생산과 관련 기술·장비",
         holdings_url: "https://www.ishares.com/us/products/239738/ishares-global-clean-energy-etf/latest-holdings.csv",
     },
     Benchmark {
         symbol: "IVV",
+        name: "iShares Core S&P 500 ETF",
         objective: "미국 대형주 전반, S&P 500 시장 대표 지수",
         holdings_url: "https://www.ishares.com/us/products/239726/ishares-core-sp-500-etf/latest-holdings.csv",
     },

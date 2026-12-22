@@ -29,6 +29,11 @@ pub struct Query;
 
 #[Object]
 impl Query {
+    /// 국내·미국 상장 ETF를 티커·상품명·투자 목적으로 검색한다 (최대 30개).
+    async fn etf_benchmarks(&self, query: String) -> async_graphql::Result<crate::research::catalog::EtfSearch> {
+        crate::research::catalog::search(&query).await.map_err(gql_err)
+    }
+
     /// 포트폴리오 현황 요약: 총 평가액, 자산군·섹터별 현재 vs 목표, 섹터 그룹 점검, 소유자별, 계좌별, 보조 노출, 상위 종목, 경고
     async fn summary(&self, ctx: &Context<'_>) -> async_graphql::Result<Summary> {
         let portfolio = ctx.data::<model::Portfolio>()?;

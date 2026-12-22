@@ -3033,6 +3033,7 @@ dependencies = [
  "calamine",
  "chrono",
  "csv",
+ "encoding_rs",
  "getifs",
  "rand",
  "reqwest",
