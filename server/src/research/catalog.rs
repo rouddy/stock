@@ -110,7 +110,7 @@ fn kr_list(bytes: &[u8]) -> Result<Vec<ListedEtf>> {
 #[derive(Default)]
 pub(super) struct Catalog {
     pub(super) by_symbol: BTreeMap<String, ListedEtf>,
-    unavailable: Vec<String>,
+    pub(super) unavailable: Vec<String>,
 }
 
 impl Catalog {

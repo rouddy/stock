@@ -29,6 +29,16 @@ pub struct Query;
 
 #[Object]
 impl Query {
+    /// 해당 섹터의 보유 기업 중 원화 시가총액을 확인한 종목끼리 비중을 비교한다.
+    async fn sector_market_caps(
+        &self,
+        ctx: &Context<'_>,
+        sector_id: i64,
+    ) -> async_graphql::Result<crate::research::market_caps::SectorMarketCaps> {
+        let p = ctx.data::<model::Portfolio>()?;
+        crate::research::market_caps::analyze(p, sector_id).await.map_err(gql_err)
+    }
+
     /// 국내·미국 상장 ETF를 티커·상품명·투자 목적으로 검색한다 (최대 30개).
     async fn etf_benchmarks(&self, query: String) -> async_graphql::Result<crate::research::catalog::EtfSearch> {
         crate::research::catalog::search(&query).await.map_err(gql_err)

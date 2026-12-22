@@ -1,5 +1,6 @@
 //! 운용사 공개 보유내역과 로컬 섹터 목표를 같은 분모로 비교한다.
 pub mod catalog;
+pub mod market_caps;
 
 use crate::{kb, model, summary};
 use anyhow::{Context, Result, ensure};
@@ -17,9 +18,26 @@ async fn download(url: &str) -> Result<Vec<u8>> {
     kb::limited_body(response, 4 * 1024 * 1024).await
 }
 
+fn domestic_code(code: &str) -> bool {
+    code.len() == 6 && code.as_bytes()[0].is_ascii_digit() && code.bytes().all(|c| c.is_ascii_alphanumeric())
+}
+
 pub fn is_etf_code(code: &str) -> bool {
-    ((1..=5).contains(&code.len()) && code.bytes().all(|c| c.is_ascii_uppercase()))
-        || (code.len() == 6 && code.as_bytes()[0].is_ascii_digit() && code.bytes().all(|c| c.is_ascii_alphanumeric()))
+    ((1..=5).contains(&code.len()) && code.bytes().all(|c| c.is_ascii_uppercase())) || domestic_code(code)
+}
+
+// 수입된 종목코드와 거래소 접미사가 있는 코드의 비교 키. 원장의 티커 자체는 바꾸지 않는다.
+pub fn canonical_symbol(symbol: &str) -> String {
+    let symbol = symbol.trim().to_ascii_uppercase();
+    match symbol.rsplit_once('.') {
+        Some((base, "KS" | "KQ")) if domestic_code(base) => base.into(),
+        Some((base, "NAS" | "NASDAQ" | "NYS" | "NYSE" | "AMX" | "AMEX")) => base.into(),
+        Some((base, "TSE")) => format!("{base}.T"),
+        Some((base, "HKS")) => format!("{base}.HK"),
+        Some((base, "SHS")) => format!("{base}.SS"),
+        Some((base, "SZS")) => format!("{base}.SZ"),
+        _ => symbol.replace('-', "."),
+    }
 }
 
 #[derive(Serialize)]
