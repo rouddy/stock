@@ -2,6 +2,7 @@ import { useEffect } from 'react'
 import type { Dashboard, PortfolioView, SectorView, StockView } from '../api'
 import { fmtKrw, fmtPct, fmtPp } from '../format'
 import { Card } from './Cards'
+import { EtfComparison } from './EtfComparison'
 import { MarketCapComparison } from './MarketCapComparison'
 import { StatusBadge } from './StatusBadge'
 
@@ -10,6 +11,7 @@ interface Props {
   view: PortfolioView
   editable: boolean
   sectorId: string | null
+  onSaved: () => Promise<void>
 }
 
 function allocation(stock: StockView, sector: SectorView) {
@@ -81,7 +83,7 @@ function SectorHeading({ sector }: { sector: SectorView }) {
   </section>
 }
 
-export function SectorsPage({ data, sectorId, view, editable }: Props) {
+export function SectorsPage({ data, sectorId, view, editable, onSaved }: Props) {
   const { summary, strategy, stocks } = data
   const watched = new Map<string, StockView[]>()
   for (const stock of stocks) {
@@ -105,6 +107,8 @@ export function SectorsPage({ data, sectorId, view, editable }: Props) {
       <SectorHeading sector={sector} />
       <MarketCapComparison sector={sector} stocks={byId} view={view} />
       <SectorStocks sector={sector} stocks={byId} watched={watched.get(sector.name) ?? []} />
+      <EtfComparison key={sector.id} view={view} sector={sector} stocks={byId} symbols={benchmarkCodes.get(sector.id) ?? []}
+        valuationDate={summary.settings.valuationDate} editable={editable} onSaved={onSaved} />
     </>
   }
 

@@ -184,3 +184,18 @@
 @media (max-width: 680px) {
   .benchmark-fields { grid-template-columns: minmax(0, 1fr); }
 }
+
+.etf-comparison .card-actions { white-space: nowrap; font-size: 13px; }
+.etf-comparison [role="tabpanel"] { padding-top: 16px; }
+.etf-comparison .coverage-line { margin-bottom: 4px; }
+.etf-coverage { margin-bottom: 12px; }
+.etf-stock { display: flex; align-items: center; gap: 10px; }
+.etf-rank { flex: none; width: 1.6em; text-align: center; color: var(--text-secondary); font-variant-numeric: tabular-nums; }
+.watch-success, .watch-error { font-size: 12.5px; overflow-wrap: anywhere; }
+.watch-success { margin: 12px 0; padding: 8px 12px; border-left: 3px solid var(--series-3); background: var(--hover); }
+.watch-error { margin-top: 6px; }
+@media (max-width: 830px) {
+  .etf-comparison .comparison-detail { max-width: 110px; }
+  .etf-stock { gap: 4px; }
+  .etf-comparison .sector-stock-name { min-width: 0; }
+}

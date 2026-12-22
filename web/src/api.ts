@@ -63,6 +63,24 @@ export interface EtfSearch {
   unavailable: string[]
 }
 
+export interface SectorEtf {
+  symbol: string
+  name: string
+  source: string
+  sourceUrl: string
+  asOf: string | null
+  rows: {
+    name: string
+    symbol: string | null
+    etfWeight: number
+    currentSectorWeight: number | null
+    currentDiffPp: number | null
+    matchStatus: 'matched' | 'etf_only' | 'unresolved'
+    held: boolean | null
+    trackedStockId: number | null
+  }[]
+}
+
 export interface SectorMarketCaps {
   coverage: number
   incomplete: boolean
@@ -567,10 +585,10 @@ export interface DeleteResult {
   deleted: string[]
 }
 
-async function requestJson<T>(method: 'POST' | 'DELETE', url: string, body: unknown): Promise<T> {
+async function requestJson<T>(method: 'POST' | 'DELETE', url: string, body: unknown, view?: PortfolioView): Promise<T> {
   const res = await portfolioFetch(url, {
     method,
-    headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+    headers: { 'Content-Type': 'application/json', Accept: 'application/json', ...(view && { 'X-Portfolio-View': view }) },
     body: JSON.stringify(body),
   })
   if (!res.ok) {
@@ -603,6 +621,18 @@ export const api = {
       }`, { sectorId }, signal)
     return data.sectorMarketCaps
   },
+  sectorEtf: async (view: PortfolioView, sectorId: number, symbol: string, signal: AbortSignal) => {
+    const data = await graphql<{ sectorEtf: SectorEtf }>(view, /* GraphQL */ `
+      query CompareEtf($sectorId: Int!, $symbol: String!) {
+        sectorEtf(sectorId: $sectorId, symbol: $symbol) {
+          symbol name source sourceUrl asOf
+          rows { name symbol etfWeight currentSectorWeight currentDiffPp matchStatus held trackedStockId }
+        }
+      }`, { sectorId, symbol }, signal)
+    return data.sectorEtf
+  },
+  watchEtfStock: (view: PortfolioView, sectorId: number, etf: string, symbol: string) =>
+    requestJson<{ id: number }>('POST', `/api/sectors/${sectorId}/watchlist`, { etf, symbol }, view),
   createAccount: (account: AccountCreatePayload) =>
     requestJson<unknown>('POST', '/api/accounts', { accounts: [{ ...account, create_only: true }] }),
   deleteAccount: (id: number) => requestJson<DeleteResult>('DELETE', '/api/accounts', { ids: [id] }),

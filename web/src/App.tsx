@@ -219,7 +219,7 @@ function PortfolioScreen({ session, view, setView, refresh }: {
             ) : page === '#accounts' ? (
               <AccountsPage accounts={s.accounts} unassignedValue={s.unassignedAccountValue} view={view} editable={editable} onSaved={load} />
             ) : page === '#sectors' ? (
-              <SectorsPage data={data} view={view} editable={editable} sectorId={sectorId} />
+              <SectorsPage data={data} view={view} editable={editable} sectorId={sectorId} onSaved={load} />
             ) : page === '#holdings' ? (
               data.holdings && <>
                 <HoldingsTable key={accountFilter} holdings={data.holdings} accounts={s.accounts}
