@@ -27,7 +27,7 @@
 | 웹 서버 | Rocket 0.5.2 | 라우팅, 설정(figment), 정적 파일 |
 | ORM | SeaORM 2.0.4 | `sqlx-sqlite` 및 `sqlx-mysql` 백엔드. SQLite 3.54는 번들되어 시스템 SQLite와 무관 |
 | GraphQL | async-graphql 7.2 + async-graphql-rocket | Query만 사용 |
-| MCP | 직접 구현 | JSON-RPC 2.0, 도구만 제공 ([이유](../docs/mcp.md#8-구현-메모)) |
+| MCP | 직접 구현 | JSON-RPC 2.0, 도구와 프롬프트 제공 ([이유](../docs/mcp.md#8-구현-메모)) |
 | 비동기 | tokio (Rocket 런타임) | stdio 입출력도 tokio 사용 |
 | 기타 | anyhow, serde / serde_json, chrono | chrono는 UTC 타임스탬프 생성과 날짜 검증용 |
 
@@ -170,6 +170,20 @@ Kubernetes에서는 [내부 API 조회 워커](../k8s/README.md#api-조회-워�
 ```
 
 
+### 섹터 비교 자료
+
+섹터 상세와 ETF 검색은 증권사 연동 키 없이 아래 공개 자료를 HTTPS로 조회합니다. 서버 프로세스는 공개 자료만 재사용합니다. 원장별 비교 비중은 현재 원장의 스냅샷에서 매번 계산합니다.
+
+| 자료 | 출처와 재사용 시간 |
+|---|---|
+| 국내·미국 ETF 명부 | [네이버 증권 ETF 목록](https://finance.naver.com/api/sise/etfItemList.nhn)과 [Nasdaq Trader 종목 명부](https://www.nasdaqtrader.com/trader.aspx?id=symboldirdefs). 6시간, 일부 시장 실패 시 1분 |
+| 원화 시가총액 | `polling.finance.naver.com`의 국내·해외 종목 시세. 15분, 시총 미제공 시 1분 |
+| ETF 편입 비중 | SOXX·ICLN·IVV는 [iShares](https://www.ishares.com/us/products/etf-investments) 공개 CSV, 그 밖의 상장 상품은 `m.stock.naver.com`의 상위 구성종목. 웹에서 30분, MCP 비교는 호출할 때마다 조회 |
+
+명부 검색어는 서버에서 처리합니다. 시총·편입 비중 조회 시 해당 종목코드나 ETF 식별자가 외부로 전송됩니다. 계좌, 수량, 평가액, 섹터 설명, 증권사 인증 정보는 전송하지 않습니다. 외부 자료 요청은 원장 트랜잭션 밖에서 수행합니다.
+
+상품에 따라 편입 비중·기준일이 없거나 외부 서비스가 응답하지 않을 수 있습니다. 확인한 ETF는 기업 시총 비교에서 제외합니다. 국내 명부를 읽지 못하면 펀드 규모가 시총에 섞이지 않도록 국내 비교를 보류합니다. 상세 계산은 [GraphQL 섹터 비교](../docs/graphql.md#sectormarketcaps)를 참고하세요.
+
 ### 4.3 경로 해석 주의
 
 `Rocket.toml`은 상위 디렉터리까지 찾아 올라가지만, **그 안의 상대 경로는 `Rocket.toml` 위치가 아니라 실행 위치 기준**입니다.
@@ -230,7 +244,8 @@ flowchart LR
 | [src/summary.rs](src/summary.rs) | `compute(&Portfolio) -> Summary` — 비중·목표 금액·상태·경고 계산. **DB 접근이 없는 순수 함수** |
 | [src/ops.rs](src/ops.rs) | 쓰기 작업 전부(입력 구조체, 검증, 트랜잭션), `Strategy` 조회 |
 | [src/graphql.rs](src/graphql.rs) | GraphQL `Query` 루트, 스키마 생성, SDL 출력 |
-| [src/mcp.rs](src/mcp.rs) | MCP JSON-RPC 처리, 도구 정의(`tools/list`), 도구 실행, stdio 루프 |
+| [src/mcp.rs](src/mcp.rs) | MCP JSON-RPC 처리, 도구 실행, [섹터 ETF 탐색 프롬프트](src/mcp/prompts.rs), stdio 루프 |
+| [src/research.rs](src/research.rs)와 [src/research/](src/research/) | 종목코드·거래소 대조, 시가총액과 ETF 명부·구성종목 조회, 비중 비교 |
 | [src/web.rs](src/web.rs) | 앱 설정(`AppConfig`), 라우트, MCP 인증 가드(`McpAccess`), Rocket 조립 |
 | [src/seed.rs](src/seed.rs) | 예제 문서 데이터 — `ops`의 쓰기 함수로 입력 |
 | [migrations/](migrations/) | 스키마 SQL (스키마의 원본) |
@@ -254,7 +269,8 @@ flowchart LR
 | `GET`, `POST`, `DELETE` | `/api/auth/mcp-token` | 상태 조회, 발급·교체, 폐기 | Google 로그인 세션의 계정별 HTTP MCP 토큰 관리 |
 | `POST` | `/api/import-xlsx-path` | `import_xlsx_json` | 로컬 경로 기반 엑셀 동기화 (JSON) |
 | `POST` | `/api/allocation/asset-classes` | `save_asset_classes` | 대분류(자산군) 추가·수정·삭제 일괄 저장 |
-| `POST` | `/api/allocation/sectors` | `save_sectors` | 섹터 추가·수정·삭제 일괄 저장 |
+| `POST` | `/api/allocation/sectors` | `save_sectors` | 섹터와 벤치마크 추가·수정·삭제 일괄 저장 |
+| `POST` | `/api/sectors/<id>/watchlist` | `watch_etf_stock` | 해당 섹터의 벤치마크 상위 종목을 관심종목으로 추가 |
 | `POST` | `/api/allocation/stocks` | `save_stocks_allocation` | 종목별 대분류·섹터 기여 비중·목표 비중 일괄 저장 |
 | `GET/POST/DELETE` | `/api/integrations/kb` | KB 연결 설정 | 상태 조회 / 토큰 발급 확인 후 키 쌍 저장 / 연결 해제 |
 | `POST` | `/api/integrations/kb/test` | KB 연결 확인 | 저장된 키로 환율 조회, 성공 시 확인 시각 갱신 |
@@ -265,6 +281,10 @@ flowchart LR
 정적 파일 서버는 rank 10이라 `/api/*`, `/mcp` 라우트가 먼저 매칭됩니다.
 
 `POST /api/import-xlsx`의 계좌 동기화 시각은 파일명에 있는 `YYYY-MM-DD` 날짜의 한국 시간 자정과 엑셀 문서의 생성 시각 순으로 확인합니다. 둘 다 확인할 수 없으면 서버가 업로드를 받은 시각을 사용합니다. 파일에 포함된 계좌 중 하나라도 마지막 동기화 시각이 업로드 기준 시각보다 최신이면 파일 전체를 거절합니다. `POST /api/import-xlsx-path`와 CLI의 `import` 명령은 서버가 잔고를 반영한 시각을 기록합니다.
+
+`POST /api/allocation/sectors`의 `upsert[]`에 `benchmark_etfs`를 지정하면 그 섹터의 비교 탭을 입력 순서대로 교체합니다. 예를 들어 `{"upsert":[{"id":1,"name":"반도체","benchmark_etfs":["SOXX","091160"]}]}`입니다. 코드의 앞뒤 공백 제거와 대문자 변환 후 형식과 중복을 검사합니다. 국내 코드는 첫 글자가 숫자인 영숫자 6자, 미국 코드는 영문자 1~5자입니다. 목록을 생략하면 기존 값이 유지되며 `[]`는 전체 해제입니다. 웹은 검색 결과에서 선택하며 외부 명부의 상품 존재 여부는 조회 시 확인합니다.
+
+`POST /api/sectors/1/watchlist`에 `{"etf":"SOXX","symbol":"AVGO"}`처럼 비교 결과의 코드를 전달합니다. 서버는 섹터에 등록한 ETF의 상위 10개 안에서 식별 가능한 종목인지 확인합니다. 예시는 해당 시점에 해당 종목이 상위 10개일 때만 유효합니다. 원장 쓰기 권한이 필요하며 자녀의 가족 통합 화면에서는 사용할 수 없습니다. 기존 종목과 중복되면 거부합니다. 성공하면 해당 섹터 기여율이 100%인 신규 `equity` 종목의 `id`를 반환합니다. 잔고나 목표 비중은 생성하지 않습니다.
 
 `POST /api/allocation/stocks`는 `stocks[]`의 각 항목에 `id`와 `asset_class`를 받습니다. `sector_allocations`를 보내면 해당 종목의 섹터 비중 전체를 교체합니다. 빈 배열이나 `null`은 모두 비우며, 생략하면 기존 배정을 유지합니다. 기존 배정이 바뀔 때는 `sector_change_reason`이 필요합니다. `POST /api/stocks`는 같은 비중 필드로 신규 종목도 등록할 수 있습니다. 두 경로의 `sector` 호환 입력은 단일 섹터를 100%로 배정합니다. 예시는 [MCP 종목 저장 명세](../docs/mcp.md#upsert_stocks)를 참고하세요.
 
@@ -336,6 +356,7 @@ erDiagram
         INTEGER id PK "원장별 ID"
         TEXT name UK "COLLATE NOCASE"
         TEXT description
+        TEXT benchmark_etfs "비교 탭 순서대로 ETF 코드 JSON 배열"
         REAL target_weight "위험자산 내 (%)"
         REAL max_weight "점검 상한, NULL 가능"
         REAL tolerance_pp "NULL 가능"
@@ -470,6 +491,7 @@ erDiagram
 | `id` | INTEGER PK | | 원장별 ID | |
 | `name` | TEXT | | — | `UNIQUE COLLATE NOCASE` — 대소문자만 다른 이름 금지 |
 | `description` | TEXT | | `''` | 분류 기준 설명 |
+| `benchmark_etfs` | TEXT | | `[]` | 비교 탭 순서대로 ETF 코드 JSON 배열 |
 | `target_weight` | REAL | | `0` | **주식 위험자산 내** 목표(%) |
 | `max_weight` | REAL | ✓ | | 위험자산 내 점검 상한(%) |
 | `tolerance_pp` | REAL | ✓ | | 허용 범위(%p) |
@@ -646,6 +668,7 @@ MySQL은 `schema_migrations`, SQLite는 `PRAGMA user_version`에 스키마 버�
 | 11 | [011_account_sync.sql](migrations/011_account_sync.sql) | 계좌별 마지막 동기화 시각 (MySQL 버전 5) |
 | 12 | [012_stock_sector_allocations.sql](migrations/012_stock_sector_allocations.sql) | 종목별 섹터 비중과 변경 이력. 기존 단일 섹터를 100%로 이관 (MySQL [버전 6](migrations/mysql/006_stock_sector_allocations.sql)) |
 | 13 | [013_integration_lease.sql](migrations/013_integration_lease.sql) | 자동 조회 실행권과 중단된 예약 재처리 (MySQL [버전 7](migrations/mysql/007_integration_lease.sql)) |
+| 14 | [014_sector_benchmarks.sql](migrations/014_sector_benchmarks.sql) | 기존 섹터에 빈 벤치마크 목록 추가 (MySQL [버전 8](migrations/mysql/008_sector_benchmarks.sql)) |
 
 **규칙**
 

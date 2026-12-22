@@ -20,9 +20,14 @@ export function fmtKrw(n: number): string {
 /** 74728665 → "7,473만원", 123456789 → "1.23억원" */
 export function fmtKrwCompact(n: number): string {
   const abs = Math.abs(n)
+  if (abs >= 1e12) return `${fmtNum(n / 1e12, 2)}조원`
   if (abs >= 1e8) return `${(n / 1e8).toFixed(2)}억원`
   if (abs >= 1e4) return `${int.format(Math.round(n / 1e4))}만원`
   return fmtKrw(n)
+}
+
+export function fmtMultiple(n: number): string {
+  return n > 0 && n < 0.01 ? '0.01배 미만' : `${fmtNum(n, 2)}배`
 }
 
 /** 부호 있는 원화: +857,248원 / -5,058,386원 */
@@ -33,6 +38,11 @@ export function fmtKrwSigned(n: number): string {
 
 export function fmtPct(n: number, digits = 2): string {
   return `${n.toFixed(digits)}%`
+}
+
+/** 아주 작은 양의 비중을 미보유(0%)와 구별한다. */
+export function fmtWeight(n: number): string {
+  return n > 0 && n < 0.01 ? '<0.01%' : fmtPct(n)
 }
 
 export function fmtPctSigned(n: number, digits = 2): string {

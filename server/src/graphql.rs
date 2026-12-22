@@ -29,6 +29,37 @@ pub struct Query;
 
 #[Object]
 impl Query {
+    /// 등록한 벤치마크의 공시 비중 상위 10개와 해당 섹터의 실제 보유 비중을 비교한다.
+    async fn sector_etf(
+        &self,
+        ctx: &Context<'_>,
+        sector_id: i64,
+        symbol: String,
+    ) -> async_graphql::Result<crate::research::comparison::SectorEtf> {
+        let p = ctx.data::<model::Portfolio>()?;
+        crate::research::comparison::top_holdings(p, sector_id, &symbol).await.map_err(gql_err)
+    }
+
+    /// 해당 섹터의 보유 기업 중 원화 시가총액을 확인한 종목끼리 비중을 비교한다.
+    async fn sector_market_caps(
+        &self,
+        ctx: &Context<'_>,
+        sector_id: i64,
+    ) -> async_graphql::Result<crate::research::market_caps::SectorMarketCaps> {
+        let p = ctx.data::<model::Portfolio>()?;
+        crate::research::market_caps::analyze(p, sector_id).await.map_err(gql_err)
+    }
+
+    /// 국내·미국 상장 ETF를 티커·상품명·투자 목적으로 검색한다 (최대 30개).
+    async fn etf_benchmarks(&self, query: String) -> async_graphql::Result<crate::research::catalog::EtfSearch> {
+        crate::research::catalog::search(&query).await.map_err(gql_err)
+    }
+
+    /// 설정과 비교 탭에 표시할 ETF 상품명을 종목코드 목록으로 한 번에 조회한다.
+    async fn etf_listings(&self, symbols: Vec<String>) -> Vec<crate::research::catalog::ListedEtf> {
+        crate::research::catalog::listings(symbols).await
+    }
+
     /// 포트폴리오 현황 요약: 총 평가액, 자산군·섹터별 현재 vs 목표, 섹터 그룹 점검, 소유자별, 계좌별, 보조 노출, 상위 종목, 경고
     async fn summary(&self, ctx: &Context<'_>) -> async_graphql::Result<Summary> {
         let portfolio = ctx.data::<model::Portfolio>()?;

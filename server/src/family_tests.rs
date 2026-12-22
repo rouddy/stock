@@ -1,6 +1,6 @@
 //! 임시 원장과 서로 다른 로그인 세션으로 실제 HTTP 진입점을 검증한다.
 use super::{
-    tests::{login, test_client},
+    tests::{login, test_client, web_query},
     *,
 };
 use rocket::http::{Cookie, Header};
@@ -34,6 +34,83 @@ async fn dashboard(client: &Client, who: &Session, view: &str) -> Value {
     assert_eq!(status, Status::Ok, "{value}");
     assert!(value.get("errors").is_none(), "{value}");
     value["data"].clone()
+}
+
+#[tokio::test]
+async fn sector_page_queries_match_server_schema_without_external_requests() {
+    let (client, _dir, session) = test_client(false).await;
+    save(&client, &session, "/api/allocation/sectors", json!({"upsert":[
+        {"name":"기술","benchmark_etfs":["XTAB"]}
+    ]}), "combined").await;
+    crate::research::cache_test_fund("XTAB", b"Fund Holdings as of,\"Nov 27, 2026\"\nTicker,Name,Asset Class,Exchange,Weight (%)\nAA,Stock,Equity,NASDAQ,20\n").await;
+    for (name, variables) in [
+        ("MarketCaps", json!({"sectorId":1})),
+        ("CompareEtf", json!({"sectorId":1,"symbol":"XTAB"})),
+        ("EtfListings", json!({"symbols":[]})),
+        ("FindEtfs", json!({"query":" "})),
+    ] {
+        let request = json!({"query":web_query(name),"variables":variables});
+        let (status, body) = post(&client, &session, "/api/graphql", request, "combined").await;
+        assert_eq!(status, Status::Ok);
+        // 검색어 오류는 외부 접속 전에 발생한다. 스키마 검증까지 통과해야 이 메시지를 받는다.
+        if name == "FindEtfs" {
+            assert_eq!(body["errors"][0]["message"], "ETF 검색어를 1~100자로 입력하세요");
+        } else {
+            assert!(body.get("errors").is_none(), "{name} 스키마 불일치: {body}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn sector_etf_top_ten_can_only_create_new_watch_stocks() {
+    let (client, _dir, session) = test_client(false).await;
+    let mut csv = String::from("Fund Holdings as of,\"Nov 27, 2026\"\nTicker,Name,Asset Class,Exchange,Weight (%)\n");
+    for n in 1..=12 {
+        let exchange = if n == 10 { "Unknown" } else { "NASDAQ" };
+        csv.push_str(&format!("C{n},기업{n},Equity,{exchange},{n}\n"));
+    }
+    crate::research::cache_test_fund("XTEST", csv.as_bytes()).await;
+    save(&client, &session, "/api/allocation/sectors", json!({"upsert":[
+        {"name":"기술","benchmark_etfs":["xtest"]}, {"name":"기타"}
+    ]}), "combined").await;
+    save(&client, &session, "/api/stocks", json!({"stocks":[
+        {"name":"기존","symbol":"C11.NAS","asset_class":"equity","sector":"기타","target_weight":5},
+        {"name":"기업9","asset_class":"equity","sector":"기술"}
+    ]}), "combined").await;
+    let query = json!({"query":r#"{ strategy { sectors { benchmarkEtfs } }
+        sectorEtf(sectorId:1, symbol:"XTEST") {
+            asOf rows { symbol etfWeight currentSectorWeight held matchStatus trackedStockId }
+        } }"#});
+    let (_, result) = post(&client, &session, "/api/graphql", query.clone(), "combined").await;
+    assert_eq!(result["data"]["strategy"]["sectors"][0]["benchmarkEtfs"], json!(["XTEST"]));
+    let rows = result["data"]["sectorEtf"]["rows"].as_array().unwrap();
+    assert_eq!(rows.len(), 10);
+    assert_eq!(rows[0]["symbol"], "C12");
+    assert_eq!(rows[0]["etfWeight"], 12.0);
+    assert!(rows[0]["currentSectorWeight"].is_null());
+    assert_eq!(rows[1]["trackedStockId"], 1);
+    assert_eq!(rows[2]["matchStatus"], "unresolved");
+    assert_eq!(rows[3]["matchStatus"], "unresolved");
+    assert!(rows[3]["currentSectorWeight"].is_null());
+
+    let url = "/api/sectors/1/watchlist";
+    for (symbol, status) in [("C1",Status::BadRequest), ("C9",Status::BadRequest), ("C10",Status::BadRequest),
+        ("C11",Status::Conflict), ("C12",Status::Ok), ("C12",Status::Conflict)] {
+        let req = json!({"etf":"XTEST","symbol":symbol});
+        assert_eq!(post(&client,&session,url,req,"combined").await.0, status);
+    }
+    let (_, updated) = post(&client, &session, "/api/graphql", query, "combined").await;
+    assert_eq!(updated["data"]["sectorEtf"]["rows"][0]["held"], false);
+    let view = dashboard(&client, &session, "combined").await;
+    assert_eq!(view["summary"]["holdingCount"], 0);
+    assert_eq!(view["stocks"].as_array().unwrap().len(), 3);
+    assert_eq!(view["stocks"][0]["name"], "기존");
+    assert_eq!(view["stocks"][0]["targetWeight"], 5.0);
+    assert_eq!(view["stocks"][0]["sector"], "기타");
+    assert_eq!(view["stocks"][1]["name"], "기업9");
+    assert_eq!(view["stocks"][2]["name"], "기업12");
+    assert_eq!(view["stocks"][2]["sector"], "기술");
+    assert!(view["stocks"][2]["targetWeight"].is_null());
 }
 
 #[tokio::test]
@@ -164,6 +241,8 @@ async fn check_family(client: Client, parent: Session) {
     );
 
     let family = dashboard(&client, &parent, "combined").await;
+    let request = json!({"etf":"SOXX","symbol":"NVDA"});
+    assert_eq!(post(&client, &child, "/api/sectors/1/watchlist", request, "combined").await.0, Status::Forbidden);
     assert_eq!(family, dashboard(&client, &child, "combined").await);
     assert_eq!(family["summary"]["totalValue"], 27125.0);
     assert_eq!(family["accounts"].as_array().unwrap().len(), 2);

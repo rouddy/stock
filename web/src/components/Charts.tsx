@@ -84,6 +84,7 @@ export function SegmentedBar({ label, segments }: { label: string; segments: Seg
 export interface MeterRow {
   key: string
   name: string
+  href?: string
   sub?: string
   value: number
   target?: number | null
@@ -125,9 +126,9 @@ export function TargetMeterList({ rows, axisLabel }: { rows: MeterRow[]; axisLab
   return (
     <div className="meter-list">
       {rows.map((r) => (
-        <div className="meter-row" key={r.key} {...tip(r.tip)} aria-label={`${r.name} ${fmtPct(r.value)}`}>
+        <div className="meter-row" key={r.key} {...tip(r.tip)} tabIndex={r.href ? -1 : 0} aria-label={`${r.name} ${fmtPct(r.value)}`}>
           <div className="meter-name">
-            <span>{r.name}</span>
+            {r.href ? <a className="text-link" href={r.href}>{r.name}</a> : <span>{r.name}</span>}
             {r.sub && <small>{r.sub}</small>}
           </div>
           <div className="meter-track">

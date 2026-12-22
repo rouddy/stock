@@ -1,0 +1,209 @@
+/* 섹터 목록과 상세 */
+.sector-tile, .sector-heading, .sector-comparison, .benchmark-editor { word-break: keep-all; }
+.sector-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 16px;
+}
+
+.sector-tile {
+  display: flex;
+  flex-direction: column;
+  color: inherit;
+  text-decoration: none;
+  font-variant-numeric: tabular-nums;
+}
+
+.sector-tile:hover, .sector-tile:focus-visible { border-color: var(--series-1); }
+.sector-title, .sector-amount, .sector-counts {
+  display: flex;
+  align-items: center;
+  gap: 6px 12px;
+}
+.sector-title h3, .sector-title h2, .sector-heading p { overflow-wrap: anywhere; }
+.sector-title h3 { font-size: 15px; }
+.sector-title h2 { font-size: 20px; }
+.sector-arrow { margin-left: auto; font-size: 20px; color: var(--text-secondary); line-height: 1; }
+.sector-description {
+  margin: 8px 0 18px;
+  font-size: 13px;
+  color: var(--text-secondary);
+  overflow-wrap: anywhere;
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow: hidden;
+}
+.sector-amount { margin-top: auto; flex-wrap: wrap; justify-content: space-between; }
+.sector-amount strong { font-size: 18px; }
+.sector-amount small, .sector-stats small { font-size: 12.5px; color: var(--text-secondary); font-weight: 400; }
+.sector-meter {
+  position: relative;
+  height: 6px;
+  background: var(--grid);
+  margin: 12px 0 14px;
+  border-radius: 4px;
+}
+.sector-meter span { display: block; height: 100%; border-radius: inherit; background: var(--series-1); }
+.sector-meter i {
+  position: absolute;
+  top: -3px;
+  height: 12px;
+  width: 2px;
+  background: var(--text-primary);
+  box-shadow: 0 0 0 1px var(--surface-1);
+}
+.sector-counts { flex-wrap: wrap; font-size: 12.5px; color: var(--text-secondary); }
+.sector-counts span:last-child { margin-left: auto; }
+.sector-back { align-self: flex-start; font-size: 13px; }
+.sector-stats {
+  margin: 16px 0 0;
+  padding-top: 14px;
+  border-top: 1px solid var(--grid);
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 12px 16px;
+}
+.sector-stats dt, .sector-stock-name small { color: var(--text-secondary); font-size: 12.5px; }
+.sector-stats dd { font-weight: 600; font-size: 19px; margin: 3px 0 0; overflow-wrap: anywhere; }
+.sector-stats small { display: inline-block; }
+.sector-note { overflow-wrap: anywhere; white-space: pre-line; }
+.sector-stock-name { display: flex; flex-direction: column; min-width: 6em; overflow-wrap: anywhere; }
+.sector-stocks table.data td { vertical-align: middle; }
+
+@media (max-width: 1080px) {
+  .sector-grid, .sector-stats { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+
+@media (max-width: 760px) {
+  .sector-grid { grid-template-columns: minmax(0, 1fr); gap: 12px; }
+  .sector-stats dd { font-size: 16px; }
+  .sector-description { margin-bottom: 12px; }
+  .sector-stocks table.data :is(th, td) { padding-inline: 4px; }
+  .page-nav .tab-btn { flex: auto; text-align: center; padding-inline: 4px; }
+}
+
+@media (max-width: 480px) {
+  .page:has(.sector-grid, .sector-heading) { padding-inline: 12px; }
+  .sector-heading, .sector-tile, .sector-stocks .card { padding: 14px; }
+  .sector-stocks table.data { font-size: 12px; }
+  .sector-stocks table.data th { font-size: 11px; }
+}
+
+/* 시총·벤치마크 공통 비교표 */
+.coverage-line, .sector-error {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 6px 12px;
+  margin-bottom: 12px;
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+.coverage-line > span, .sector-comparison small { color: var(--text-secondary); font-size: 12px; }
+.sector-error { padding: 12px; border-left: 3px solid var(--status-warning); background: var(--hover); }
+.comparison-excluded { margin-top: 12px; overflow-wrap: anywhere; }
+.weight-comparison { list-style: none; padding: 0; margin: 0; font-size: 13px; }
+.weight-comparison li {
+  display: grid;
+  grid-template-columns: minmax(155px, 1fr) minmax(220px, 1.7fr) 100px 128px;
+  align-items: center;
+  gap: 24px;
+  padding: 12px 0;
+  border-top: 1px solid var(--grid);
+}
+.weight-comparison li:last-child { padding-bottom: 2px; }
+.comparison-name { min-width: 0; overflow-wrap: anywhere; }
+.weight-bar { display: grid; grid-template-columns: 2.5em 1fr 4.8em; align-items: center; gap: 8px; color: var(--text-secondary); }
+.weight-bar.current { color: var(--text-primary); font-weight: 600; margin-bottom: 4px; }
+.weight-track, .weight-track span { height: 7px; border-radius: 4px; }
+.weight-track { background: var(--grid); }
+.weight-track span { display: block; background: var(--series-3); }
+.current .weight-track span { background: var(--series-1); }
+.comparison-diff, .weight-multiple { display: flex; flex-direction: column; gap: 2px; }
+.comparison-detail { justify-self: end; text-align: right; }
+.weight-multiple strong { font-size: 16px; font-variant-numeric: tabular-nums; }
+
+@media (max-width: 830px) {
+  .weight-comparison li {
+    grid-template-columns: minmax(0, 1fr) auto;
+    gap: 10px;
+    padding: 14px 0;
+  }
+  .comparison-detail { grid-column: 2; grid-row: 1; }
+  .weight-pair { grid-column: 1; }
+  .comparison-diff { grid-column: 2; }
+}
+@media (max-width: 480px) {
+  .sector-comparison { padding: 14px; }
+  .weight-bar { font-size: 12px; gap: 4px; grid-template-columns: 2.1em 1fr 4.4em; }
+  .comparison-diff { font-size: 12px; }
+  .weight-comparison .button { padding-inline: 8px; }
+}
+
+/* 설정의 종목 검색과 섹터별 비교 목록 */
+.benchmark-jump { display: block; margin: 5px 0 0; }
+.benchmark-anchor { scroll-margin-top: 16px; }
+.benchmark-editor {
+  margin: 16px 0;
+  padding-top: 16px;
+  border-top: 1px solid var(--axis);
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+.benchmark-editor h3 { font-size: 14px; }
+.benchmark-fields { display: grid; grid-template-columns: 1fr 2fr; gap: 12px; margin: 14px 0 8px; }
+.benchmark-fields label { display: flex; flex-direction: column; min-width: 0; gap: 4px; }
+.benchmark-fields input, .benchmark-fields select { min-width: 0; width: 100%; height: 36px; }
+.benchmark-selection { display: flex; flex-wrap: wrap; align-items: center; margin: 12px 0; gap: 6px; }
+.benchmark-chip {
+  display: inline-flex;
+  align-items: center;
+  max-width: 100%;
+  background: var(--page);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+}
+.benchmark-chip button {
+  padding: 5px 8px;
+  border: none;
+  border-radius: inherit;
+  background: none;
+  font: inherit;
+  font-weight: 600;
+  color: var(--text-primary);
+  cursor: pointer;
+}
+.benchmark-chip button:last-child { padding: 2px 9px; font-size: 16px; color: var(--text-secondary); }
+.benchmark-chip button:hover { background: var(--hover); }
+.etf-results { max-height: 290px; margin: 6px 0; list-style: none; padding: 0; overflow-y: auto; }
+.etf-results li { display: flex; align-items: center; justify-content: space-between; padding: 9px 4px; border-top: 1px solid var(--grid); gap: 8px; }
+.etf-results button { flex: none; }
+@media (max-width: 760px) {
+  .benchmark-anchor ~ .save-bar .save-bar-info { flex-basis: auto; }
+}
+@media (max-width: 680px) {
+  .benchmark-fields { grid-template-columns: minmax(0, 1fr); }
+}
+
+.etf-comparison .card-actions { white-space: nowrap; font-size: 13px; }
+.etf-comparison .tabs { flex-wrap: nowrap; overflow-x: auto; scrollbar-width: thin; }
+.etf-comparison .tabs .tab-btn { flex: none; margin-bottom: 0; outline-offset: -2px; }
+.etf-loading { min-height: min(55vh, 480px); }
+.etf-dates > * { white-space: nowrap; }
+.etf-comparison .tab-btn { display: flex; align-items: center; gap: 6px; max-width: 100%; }
+.etf-tab-name { overflow: hidden; text-overflow: ellipsis; max-width: 12em; }
+.etf-comparison [role="tabpanel"] { padding-top: 16px; }
+.etf-comparison .coverage-line { margin-bottom: 4px; }
+.etf-coverage { margin-bottom: 12px; }
+.etf-stock { display: flex; align-items: center; gap: 10px; }
+.etf-rank { flex: none; width: 1.6em; text-align: center; color: var(--text-secondary); font-variant-numeric: tabular-nums; }
+.watch-success, .watch-error { font-size: 12.5px; overflow-wrap: anywhere; }
+.watch-success { margin: 12px 0; padding: 8px 12px; border-left: 3px solid var(--series-3); background: var(--hover); }
+.watch-error { margin-top: 6px; }
+@media (max-width: 830px) {
+  .etf-comparison .comparison-detail { max-width: 110px; }
+  .etf-stock { gap: 4px; }
+  .etf-comparison .sector-stock-name { min-width: 0; }
+}

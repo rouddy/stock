@@ -15,7 +15,7 @@
 
 ## 1. 개요
 
-- **도구(tools)만 제공합니다.** resources, prompts, sampling 같은 다른 MCP 기능은 없습니다.
+- 도구와 [섹터별 ETF 탐색 프롬프트](#find_sector_etfs)를 제공합니다. resources와 sampling은 지원하지 않습니다.
 - **실제 매매·주문 기능은 없습니다.** 포트폴리오 현황 조회와 종목(모니터링·분류·목표)·자산배분 전략 관리, 증권사 엑셀 잔고 동기화를 제공합니다.
 - 읽기 도구 10개와 쓰기 도구 9개가 있습니다. HTTP에서는 로컬 엑셀 파일 임포트를 제외한 8개 쓰기 도구를 제공합니다. 쓰기 도구는 호출 하나가 하나의 DB 트랜잭션이라, 중간에 실패하면 그 호출의 변경이 모두 취소됩니다.
 - **사실(원장) 데이터와 전략 데이터의 분리**: 계좌 등록·삭제, 시세·환율·평가 기준일 직접 갱신, 보유 잔고 수량/평가액 직접 수정·삭제는 MCP에서 제공하지 않으며 REST API(`/api/accounts`, `/api/market-data`, `/api/holdings`)로 처리합니다.
@@ -154,11 +154,13 @@ kubectl -n stock logs deployment/stock -c server --since=24h | rg -F '[mcp-auth]
 
 | method | 처리 |
 |---|---|
-| `initialize` | 프로토콜 버전 협상, `capabilities: { tools: { listChanged: false } }`, `serverInfo`, `instructions`(사용 안내문) 응답 |
+| `initialize` | 프로토콜 버전 협상, `tools`와 `prompts` 기능(각각 `listChanged: false`), `serverInfo`, `instructions`(사용 안내문) 응답 |
 | `ping` | `{}` |
-| `tools/list` | 도구 19개의 이름·제목·설명·입력 스키마(JSON Schema)·annotations |
+| `tools/list` | stdio 19개, HTTP 18개 도구의 이름·제목·설명·입력 스키마(JSON Schema)·annotations |
 | `tools/call` | 도구 실행 ([6장](#6-도구-레퍼런스)) |
-| `resources/list`, `resources/templates/list`, `prompts/list` | 빈 목록 (광고하지 않지만 일부 클라이언트가 호출하므로) |
+| `prompts/list` | [`find_sector_etfs`](#find_sector_etfs) 이름·제목·설명과 필수 인자 |
+| `prompts/get` | 원장의 해당 섹터에 맞게 구성한 `messages` 반환 |
+| `resources/list`, `resources/templates/list` | 빈 목록 (광고하지 않지만 일부 클라이언트가 호출하므로) |
 | `notifications/*` 등 id 없는 메시지 | 처리 없이 무시 |
 | 그 밖의 method | `-32601 Method not found` |
 
@@ -169,7 +171,8 @@ kubectl -n stock logs deployment/stock -c server --since=24h | rg -F '[mcp-auth]
 | `-32700` | JSON 파싱 실패 (`id: null`) |
 | `-32600` | 객체가 아니거나 `method`가 없는 메시지, 빈 배치 |
 | `-32601` | 지원하지 않는 method |
-| `-32602` | `tools/call`에 `params.name`이 없거나 알 수 없는 도구 이름 |
+| `-32602` | `tools/call`에 `params.name`이 없거나 알 수 없는 도구 이름, 잘못된 프롬프트 이름·인자 또는 미등록 섹터 |
+| `-32603` | 프롬프트 생성 중 원장 조회 실패 |
 
 **도구 실행 오류는 JSON-RPC 오류가 아닙니다.** 인자 검증 실패, 존재하지 않는 id·섹터, 제약 위반 등은
 `result.isError: true`와 `"오류: ..."` 텍스트로 돌려줍니다. 모델이 메시지를 읽고 인자를 고쳐 다시 호출할 수 있게 하기 위해서입니다.
@@ -185,11 +188,27 @@ kubectl -n stock logs deployment/stock -c server --since=24h | rg -F '[mcp-auth]
 }
 ```
 
-정상 결과는 `content[0].text`에 **압축된 JSON 문자열** 하나로 들어갑니다(`structuredContent`는 쓰지 않음).
+도구의 정상 결과는 `content[0].text`에 **압축된 JSON 문자열** 하나로 들어갑니다(`structuredContent`는 쓰지 않음).
 
 ```json
 { "jsonrpc": "2.0", "id": 3, "result": { "content": [{ "type": "text", "text": "{\"count\":1,\"holdings\":[...]}" }], "isError": false } }
 ```
+
+### find_sector_etfs
+
+[표준 MCP 프롬프트](https://modelcontextprotocol.io/specification/2025-11-25/server/prompts)입니다. 예를 들어 `AI Infrastructure` 섹터에 맞는 ETF를 찾으려면 먼저 `get_strategy`에서 등록된 섹터 이름을 확인합니다. HTTP와 stdio 모두 다음 두 요청을 지원합니다.
+
+```json
+{"jsonrpc":"2.0","id":10,"method":"prompts/list"}
+```
+
+```json
+{"jsonrpc":"2.0","id":11,"method":"prompts/get","params":{"name":"find_sector_etfs","arguments":{"sector":"AI Infrastructure"}}}
+```
+
+필수 문자열 `sector`에는 이름만 전달합니다. 서버는 인증된 원장에서 그 섹터의 최신 설명과 기존 `benchmark_etfs`를 읽어 `result.messages[0]`에 사용자 역할의 텍스트를 반환합니다. 프롬프트를 가져올 때 외부 검색이나 원장 변경은 일어나지 않습니다.
+
+클라이언트가 이 메시지를 모델에 전달하면 투자 대상과 가치사슬, 편입·제외 기준을 분석하고 한글·영문 키워드로 `list_etf_benchmarks`를 검색하도록 안내합니다. 이어서 운용사·지수 방법론과 `compare_sector_etf` 결과를 살펴보고 후보별 일치점·차이·집중 위험·근거와 기준일을 제시합니다. 설명이 부족하거나 보유내역이 일부만 공개된 경우에는 그 한계를 표시합니다. 등록은 별도로 사용자가 선택한 후 설정 화면이나 `upsert_sectors`로 처리합니다.
 
 ## 5. 응답 값 규칙
 
@@ -198,8 +217,8 @@ kubectl -n stock logs deployment/stock -c server --since=24h | rg -F '[mcp-auth]
 | 키 이름 | snake_case (GraphQL은 같은 값을 camelCase로 돌려줌) |
 | 원화 금액 | `value_krw`, `current_value`, `target_value`, `gap_value`, `total_value` 등 — **원 단위 반올림** |
 | 보유 통화 금액 | `market_value`, `price` — 반올림하지 않은 원래 값 (USD, JPY 등) |
-| 비중 | `weight`, `current_weight`, `weight_in_equity` 등 — **% 단위(0~100), 소수 둘째 자리 반올림** |
-| 차이 | `diff_pp` = 현재 − 목표 (%p), `gap_value` = 목표 금액 − 현재 금액 (**양수면 부족, 음수면 초과**) |
+| 비중 | % 단위. 일반 현황은 소수 둘째 자리로 반올림하며 `sectors[].positions[].weight`와 ETF 비교값은 계산 정밀도를 유지 |
+| 차이 | 일반 현황의 `diff_pp` = 현재 − 목표 (%p), `gap_value` = 목표 금액 − 현재 금액 (**양수면 부족, 음수면 초과**) |
 | 상태 `status` | `ok` · `over` · `under` · `over_max` ([README](../README.md#데이터-규칙)) |
 | 경고 `level` | `critical` · `warning` · `info` (이 순서로 정렬) |
 | 경고 `scope` | `asset_class` · `sector` · `sector_group` · `holding` · `config` |
@@ -214,7 +233,7 @@ kubectl -n stock logs deployment/stock -c server --since=24h | rg -F '[mcp-auth]
 | 도구 | 종류 | annotations | 요약 |
 |---|---|---|---|
 | [`query_kb`](#query_kb) | 읽기 | readOnly, openWorld | KB증권의 시세·기업개요·잔고·환율 조회 |
-| [`list_etf_benchmarks`](#list_etf_benchmarks) | 읽기 | readOnly | 비교 ETF 목록과 투자 목적 |
+| [`list_etf_benchmarks`](#list_etf_benchmarks) | 읽기 | readOnly, openWorld | 국내·미국 상장 ETF 검색 |
 | [`compare_sector_etf`](#compare_sector_etf) | 읽기 | readOnly, openWorld | 운용사 보유내역과 섹터 내 현재·목표 비중 비교 |
 | [`preview_sector_allocation`](#preview_sector_allocation) | 읽기 | readOnly | 섹터 내부 % 변경안과 전체 자산 기준 환산값 |
 | [`apply_sector_allocation`](#apply_sector_allocation) | 쓰기 | | 승인한 변경안을 재검증 후 일괄 저장 |
@@ -228,12 +247,12 @@ kubectl -n stock logs deployment/stock -c server --since=24h | rg -F '[mcp-auth]
 | [`delete_stocks`](#delete_stocks) | 쓰기 | destructive, idempotent | 모니터링 종목 삭제 (**보유 주식 0일 때만 성공**) |
 | [`import_holdings_xlsx`](#import_holdings_xlsx) | 쓰기 | destructive, idempotent | stdio에서 증권사 엑셀(`.xlsx`)로 등록 계좌 잔고 자동 동기화 (`dry_run` 지원) |
 | [`upsert_asset_classes`](#upsert_asset_classes) | 쓰기 | idempotent | 자산군 목표 |
-| [`upsert_sectors`](#upsert_sectors) | 쓰기 | idempotent | 섹터 목표 |
+| [`upsert_sectors`](#upsert_sectors) | 쓰기 | idempotent | 섹터 목표·설명·벤치마크 |
 | [`upsert_sector_groups`](#upsert_sector_groups) | 쓰기 | idempotent | 섹터 합산 점검 그룹 |
 | [`delete_strategy_items`](#delete_strategy_items) | 쓰기 | destructive, idempotent | 자산군·섹터·그룹 삭제 |
 | [`update_settings`](#update_settings) | 쓰기 | idempotent | 제목, 전략 개정일, 한도 규칙, 메모 (`valuation_date` 제외) |
 
-`query_kb`와 `compare_sector_etf`는 서버에서 외부 HTTPS 요청을 보내므로 `openWorldHint: true`입니다. 두 도구 모두 포트폴리오 데이터를 읽기만 합니다.
+`query_kb`, `list_etf_benchmarks`, `compare_sector_etf`는 외부 HTTPS 요청을 사용할 수 있어 `openWorldHint: true`입니다. 세 도구 모두 포트폴리오 데이터를 읽기만 합니다.
 
 > **MCP에서 제공하지 않는 작업 (REST API 전용)**: 계좌 등록·삭제(`/api/accounts`), 시세·환율·평가 기준일 갱신(`/api/market-data`), 보유 잔고 직접 추가·수정·삭제(`/api/holdings`)는 사실(원장) 데이터 보호를 위해 REST API로만 제공합니다. 자세한 경로는 [server/README.md 5.2](../server/README.md#52-라우트)를 보세요.
 
@@ -256,15 +275,18 @@ HTTP MCP에서는 토큰을 발급한 계정의 KB 연결을 사용합니다. �
 
 ### list_etf_benchmarks
 
-인자 없이 `benchmarks[]`의 종목 코드, 투자 목적, 운용사 CSV 주소를 조회합니다. 기본 목록은 SOXX(반도체), ICLN(청정에너지), IVV(미국 대형주)입니다. 같은 보유내역 CSV를 제공하는 다른 iShares 미국 상품은 공식 상품 페이지 주소를 `compare_sector_etf.etf`로 전달할 수 있습니다. 에이전트는 섹터 설명과 후보의 투자 목적을 비교해 벤치마크 선택 근거를 제시합니다.
+`{"query":"반도체"}` 또는 `{"query":"semiconductor"}`처럼 티커·상품명·투자 목적의 키워드(1~100자)를 전달합니다. 공백으로 나눈 검색어를 모두 포함하는 국내·미국 상품을 최대 30개까지 반환합니다. `benchmarks[]`에는 `symbol`, `name`, `market`, `objective`(제공되는 경우)가 있습니다. `unavailable[]`에는 조회 실패한 시장이 표시됩니다. 상장 명부를 서버에 받아 검색하므로 검색어를 외부로 보내지 않습니다.
+
+인자를 생략하면 기존 기본 상품인 SOXX, ICLN, IVV의 종목코드, 투자 목적, 운용사 CSV 주소를 반환합니다.
 
 ### compare_sector_etf
 
-예시 입력은 `{"sector":"AI Infrastructure","etf":"SOXX","limit":50,"offset":0}`입니다. `sector`, `etf`는 필수입니다. 매 호출 시 서버가 운용사 공개 보유내역을 읽습니다. `as_of`는 ETF 기준일, `valuation_date`는 포트폴리오 평가 기준일입니다. `rows[]`에 종목별 `current_sector_weight`, `target_sector_weight`, `etf_weight`, `diff_pp`(섹터 내부 목표 − ETF 편입 비중)를 반환합니다. 분모가 0이거나 목표가 없으면 해당 값은 null입니다. 운용사가 비중을 미공시한 종목은 비중과 차이를 null로 표시하며, 전체 미공시 행 수는 `missing_weight_count`에 담습니다. 주식 이외 자산의 공시 비중 합계는 `non_equity_weight`로 표시합니다. 비교 비중은 ETF 전체를 분모로 유지합니다. [운용사 보유내역 예시](https://www.ishares.com/us/products/239705/ishares-semiconductor-etf/latest-holdings.csv)
+예시 입력은 `{"sector":"AI Infrastructure","etf":"SOXX","limit":10,"offset":0}`입니다. `sector`와 `etf`가 필수이며 아직 설정에 추가하지 않은 ETF도 비교할 수 있습니다. 기본 상품과 지원하는 iShares 미국 공식 상품 페이지 URL은 [운용사 보유내역 CSV](https://www.ishares.com/us/products/239705/ishares-semiconductor-etf/latest-holdings.csv)를 사용합니다. 다른 국내·미국 상장 ETF는 네이버 증권의 공개 상위 10개 구성종목을 사용합니다.
 
-`match_status`는 `matched`, `portfolio_only`, `etf_only`, `unresolved` 중 하나입니다. 식별할 수 없는 거래소·티커의 비중은 미확인 상태로 남깁니다. ETF에만 포함된 종목은 새 후보로 검토하고, `tracked_stock_id`가 있으면 다른 섹터에 이미 등록된 종목인지 확인하세요. `limit` 기본 50, 최대 200이며 `next_offset`이 null이면 마지막 페이지입니다.
-
-포트폴리오의 현재 비중은 해당 섹터에 배정한 종목 평가액을 섹터 평가액 합계로 나눕니다. 목표 비중은 종목의 전체 기준 목표에 섹터 기여 비중을 곱한 값의 섹터 예산 대비 비율입니다.
+- `source`, `benchmark`에 출처와 상품 정보가 있습니다. `as_of`는 ETF 기준일(미제공 시 null), `valuation_date`는 내 포트폴리오 평가일입니다.
+- `rows[]`의 `current_sector_weight`와 `target_sector_weight`에는 섹터 기여율이 반영됩니다. `etf_weight`는 ETF 전체 대비 비중입니다. `current_diff_pp`는 실제 보유 비중 − ETF 비중, `diff_pp`는 섹터 내부 목표 − ETF 비중입니다. 분모가 0이거나 비중을 알 수 없으면 해당 값과 차이는 null입니다.
+- `match_status`는 `matched`(일치), `etf_only`(이 섹터에 없음), `unresolved`(식별 불가), `portfolio_only`(전체 내역에 없음), `outside_top_10`(공개 상위 목록에 없음)입니다. `top_10_only: true`이면 목록 밖의 편입 여부는 확인할 수 없습니다. `tracked_stock_id`가 있는 종목은 원장의 다른 곳에 이미 등록되어 있습니다.
+- `missing_weight_count`는 공개 내역 중 비중 미공시 행 수입니다. 주식 외 비중 합계 `non_equity_weight`는 상위 10개만 제공되는 경우 null입니다. `limit`은 기본 50, 최대 200이며 `next_offset`이 null이면 마지막 페이지입니다.
 
 ### preview_sector_allocation
 
@@ -572,6 +594,7 @@ Level 2 섹터의 목표(주식 위험자산 내부 %)·점검 상한·설명을
 | `name` | string | **필수**. 찾을 섹터 이름 (없으면 이 이름으로 생성) |
 | `new_name` | string | 이름 변경 (다른 섹터와 겹치면 오류) |
 | `description` | string | 설명 (분류 기준 등) |
+| `benchmark_etfs` | string[] | 웹 비교 탭 순서대로 ETF 코드 목록을 교체. 생략하면 유지, `[]`로 전체 해제. 예시 `["SOXX","091160"]` |
 | `target_weight` | number | 위험자산 내 목표 (0~100, 새 섹터 기본 0) |
 | `max_weight` | number \| null | 위험자산 내 점검 상한. 넘으면 `over_max` + `critical` 경고 |
 | `tolerance_pp` | number \| null | 허용 범위(%p). `null`이면 기본값 |
@@ -666,6 +689,7 @@ stdio에서 사용할 수 있습니다. 웹에서는 보유 종목 화면의 엑
 
 | 요청 예 | 도구 호출 |
 |---|---|
+| "전력망 섹터의 투자 철학에 맞는 ETF를 찾아줘" | `prompts/get`으로 `find_sector_etfs`에 `{"sector":"전력망"}` 전달 |
 | "전력망 섹터에 편입할 후보를 찾아줘" | `get_strategy` → `list_etf_benchmarks` 및 `query_kb` → 후보별 근거 확인 → 관심 등록 승인 후 `upsert_stocks` |
 | "반도체 ETF와 비교해서 조정안을 보여줘" | `compare_sector_etf` → `preview_sector_allocation` → 사용자가 승인한 경우 `apply_sector_allocation` |
 | "TSMC를 AI Infrastructure에 목표 비중 4%로 관심 종목에 추가해줘" | `upsert_stocks` (새 미보유 모니터링 종목) |
@@ -686,12 +710,13 @@ stdio에서 사용할 수 있습니다. 웹에서는 보유 종목 화면의 엑
 
 | 파일 | 역할 |
 |---|---|
+| [server/src/mcp/prompts.rs](../server/src/mcp/prompts.rs) | 프롬프트 목록과 원장별 ETF 탐색 메시지 생성 |
 | [server/src/mcp.rs](../server/src/mcp.rs) | JSON-RPC 처리, `tools/list` 정의(`tool_definitions`), 도구 실행, stdio 전송 |
 | [server/src/web.rs](../server/src/web.rs) | `/mcp` 라우트, Origin·토큰 검사(`McpAccess`) |
 | [server/src/ops.rs](../server/src/ops.rs) | 쓰기 작업과 입력 검증 (트랜잭션 단위) |
 | [server/src/summary.rs](../server/src/summary.rs) | 비중·상태·경고 계산 (GraphQL과 공유) |
 
-- MCP SDK 없이 직접 구현했습니다. 도구만 쓰는 stateless 서버라 프로토콜 범위가 작고, Rocket 라우트에 바로 붙일 수 있기 때문입니다.
+- MCP SDK 없이 직접 구현했습니다. 도구와 프롬프트를 제공하는 stateless 서버로, Rocket 라우트에 바로 붙일 수 있기 때문입니다.
 - **도구를 추가하려면**: `ops.rs`에 작업 함수 → `mcp.rs`의 `run_tool`에 분기와 실행 함수 → `tool_definitions`에 이름·설명·`inputSchema`·annotations
   → 이 문서의 [6장](#6-도구-레퍼런스) 순서로 고칩니다. 입력 스키마는 직접 작성하므로 `ops.rs`의 입력 구조체와 필드가 일치하는지 확인하세요.
 - 입력 구조체의 nullable 필드는 `Option<Option<T>>` + `nullable` 역직렬화기로 '생략'과 `null`을 구분합니다.

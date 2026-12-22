@@ -314,6 +314,32 @@ struct UpsertStocksRequest {
     stocks: Vec<ops::StockInput>,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WatchEtfStock {
+    etf: String,
+    symbol: String,
+}
+
+#[post("/sectors/<id>/watchlist", data = "<data>", format = "application/json")]
+async fn watch_etf_stock(db: Editable<'_>, id: i64, data: Data<'_>) -> JsonApiResult {
+    let req: WatchEtfStock = read_json_body(data).await?;
+    let portfolio = db.0.portfolio().await.map_err(auth::internal)?;
+    // 클라이언트가 보내는 이름·비중을 신뢰하지 않고, 표시한 상위 종목에서 직접 찾는다.
+    let fund = crate::research::comparison::top_holdings(&portfolio, id, &req.etf)
+        .await.map_err(|e| (Status::BadRequest, e.to_string()))?;
+    let symbol = req.symbol.trim().to_ascii_uppercase();
+    let row = fund.rows.iter().find(|row| {
+        row.symbol.as_deref() == Some(symbol.as_str()) && row.match_status != "unresolved"
+    }).ok_or_else(|| (Status::BadRequest, "추가할 수 있는 ETF 상위 종목을 선택하세요".into()))?;
+    if row.id.is_some() || row.tracked_stock_id.is_some() {
+        return Err((Status::Conflict, "보유 또는 관심종목에 이미 등록되어 있습니다".into()));
+    }
+    let stock_id = ops::watch_etf_stock(db.inner(), id, &fund.symbol, &symbol, &row.name)
+        .await.map_err(|e| (Status::BadRequest, e.to_string()))?;
+    to_json_response(&json!({"id":stock_id}))
+}
+
 #[post("/stocks", data = "<data>", format = "application/json")]
 async fn api_upsert_stocks(db: Editable<'_>, data: Data<'_>) -> JsonApiResult {
     let req: UpsertStocksRequest = read_json_body(data).await?;
@@ -720,6 +746,7 @@ pub fn build(figment: Figment, config: AppConfig, db: DatabaseConnection) -> Roc
                 api_delete_holdings,
                 api_delete_holding_one,
                 api_upsert_stocks,
+                watch_etf_stock,
                 api_delete_stocks,
                 api_delete_stock_one,
                 save_asset_classes,
@@ -1352,17 +1379,20 @@ mod tests {
         assert_eq!(ok_del_stock.status(), Status::Ok);
     }
 
+    pub(super) fn web_query(name: &str) -> String {
+        let api_ts = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../web/src/api.ts"))
+            .expect("web/src/api.ts 읽기");
+        let operation = format!("query {name}(");
+        api_ts.split("/* GraphQL */ `").skip(1)
+            .filter_map(|chunk| chunk.split_once('`'))
+            .find_map(|(query, _)| query.contains(&operation).then(|| query.to_owned()))
+            .unwrap_or_else(|| panic!("web/src/api.ts에 {name} 쿼리가 없습니다"))
+    }
+
     #[tokio::test]
     async fn web_dashboard_graphql_query_matches_server_schema() {
         let (client, _dir, session) = test_client(true).await;
-        let api_ts = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../web/src/api.ts"))
-            .expect("web/src/api.ts 읽기");
-        let start = api_ts
-            .find("const DASHBOARD_QUERY = /* GraphQL */ `")
-            .expect("DASHBOARD_QUERY 시작")
-            + "const DASHBOARD_QUERY = /* GraphQL */ `".len();
-        let end = api_ts[start..].find('`').expect("DASHBOARD_QUERY 끝") + start;
-        let query = &api_ts[start..end];
+        let query = web_query("Dashboard");
 
         for include_holdings in [false, true] {
             let res = client

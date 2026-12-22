@@ -1,5 +1,5 @@
 import { useState, type ReactNode } from 'react'
-import type { SectorChange, StockView, Summary } from '../api'
+import type { PortfolioView, SectorChange, StockView, Summary } from '../api'
 import { fmtKrw, fmtKrwSigned, fmtNum, fmtPct, fmtPp, fmtSectorAllocations } from '../format'
 import { MeterLegend, RankedBars, SegmentLegend, SegmentedBar, TargetMeterList, type MeterRow } from './Charts'
 import { LevelBadge, StatusBadge } from './StatusBadge'
@@ -179,12 +179,14 @@ export function AlertsCard({ s }: { s: Summary }) {
 
 /* ───────────── Level 2: 섹터 ───────────── */
 
-export function SectorCard({ s }: { s: Summary }) {
+export function SectorCard({ s, view }: { s: Summary; view: PortfolioView }) {
   const [table, setTable] = useState(false)
+  const href = (id: number) => `#sectors?view=${view}&sector=${id}`
   const unclassifiedWeight = s.equityValue > 0 ? (s.unclassifiedEquityValue / s.equityValue) * 100 : 0
   const rows: MeterRow[] = s.sectors.map((x) => ({
     key: String(x.id),
     name: x.name,
+    href: href(x.id),
     sub: x.holdings.length ? x.holdings.join(', ') : '보유 없음',
     value: x.weightInEquity,
     target: x.targetWeight,
@@ -253,7 +255,7 @@ export function SectorCard({ s }: { s: Summary }) {
             <tbody>
               {s.sectors.map((x) => (
                 <tr key={x.id}>
-                  <td title={x.description}>{x.name}</td>
+                  <td title={x.description}><a className="text-link" href={href(x.id)}>{x.name}</a></td>
                   <td className="num">{fmtKrw(x.currentValue)}</td>
                   <td className="num">{fmtPct(x.weightInEquity)}</td>
                   <td className="num">{fmtPct(x.targetWeight)}</td>

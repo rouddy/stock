@@ -1,0 +1,156 @@
+import { useEffect } from 'react'
+import type { Dashboard, PortfolioView, SectorView, StockView } from '../api'
+import { fmtKrw, fmtPct, fmtPp, fmtWeight } from '../format'
+import { Card } from './Cards'
+import { EtfComparison } from './EtfComparison'
+import { MarketCapComparison } from './MarketCapComparison'
+import { StatusBadge } from './StatusBadge'
+
+interface Props {
+  data: Dashboard
+  view: PortfolioView
+  editable: boolean
+  sectorId: string | null
+  onSaved: () => Promise<void>
+}
+
+function allocation(stock: StockView, sector: SectorView) {
+  return stock.sectorAllocations.find((a) => a.sector === sector.name)?.weight
+}
+
+function StockName({ stock }: { stock: StockView }) {
+  return <span className="sector-stock-name">
+    <strong>{stock.name}</strong>
+    {stock.symbol && <small>{stock.symbol}</small>}
+  </span>
+}
+
+function SectorStocks({ sector, stocks, watched }: {
+  sector: SectorView
+  stocks: Map<number, StockView>
+  watched: StockView[]
+}) {
+  return <div className="grid two sector-stocks">
+    <Card title={`보유 종목 ${sector.positions.length}개`} sub="여러 계좌의 보유액을 합산하고 이 섹터의 기여 비율을 적용했습니다.">
+      {sector.positions.length === 0 ? <p className="empty">보유 종목이 없습니다.</p> :
+        <div className="table-wrap">
+          <table className="data">
+            <thead><tr><th>종목</th><th className="num">기여 비율</th><th className="num">배정액</th><th className="num">섹터 내 비중</th></tr></thead>
+            <tbody>
+              {sector.positions.map(({ stockId, valueKrw, weight }) => {
+                const stock = stocks.get(stockId)
+                if (!stock) return null
+                const portion = allocation(stock, sector)
+                return <tr key={stock.id}>
+                  <td><StockName stock={stock} /></td>
+                  <td className="num">{portion == null ? '—' : fmtPct(portion, portion % 1 ? 2 : 0)}</td>
+                  <td className="num">{fmtKrw(valueKrw)}</td>
+                  <td className="num strong">{weight == null ? '—' : fmtWeight(weight)}</td>
+                </tr>
+              })}
+            </tbody>
+          </table>
+        </div>}
+    </Card>
+    <Card title={`관심종목 ${watched.length}개`} sub="이 섹터에 등록한 미보유 종목입니다.">
+      {watched.length === 0 ? <p className="empty">등록한 관심종목이 없습니다.</p> :
+        <div className="table-wrap">
+          <table className="data">
+            <thead><tr><th>종목</th><th className="num">전체 자산 내 목표</th><th>메모</th></tr></thead>
+            <tbody>{watched.map((stock) => <tr key={stock.id}>
+              <td><StockName stock={stock} /></td>
+              <td className="num">{stock.targetWeight == null ? '—' : fmtPct(stock.targetWeight)}</td>
+              <td className="sector-note">{stock.note || '—'}</td>
+            </tr>)}</tbody>
+          </table>
+        </div>}
+    </Card>
+  </div>
+}
+
+function SectorHeading({ sector }: { sector: SectorView }) {
+  return <section className="card sector-heading">
+    <div>
+      <div className="sector-title"><h2>{sector.name}</h2><StatusBadge status={sector.status} /></div>
+      {sector.description && <p className="card-sub">{sector.description}</p>}
+    </div>
+    <dl className="sector-stats">
+      <div><dt>섹터 평가액</dt><dd>{fmtKrw(sector.currentValue)}</dd></div>
+      <div><dt>전체 자산 내 비중</dt><dd>{fmtPct(sector.weightInTotal)}</dd></div>
+      <div><dt>위험자산 내 비중</dt><dd>{fmtPct(sector.weightInEquity)}</dd></div>
+      <div><dt>위험자산 내 목표</dt><dd>{fmtPct(sector.targetWeight)} <small>({fmtPp(sector.diffPp)})</small></dd></div>
+    </dl>
+  </section>
+}
+
+export function SectorsPage({ data, sectorId, view, editable, onSaved }: Props) {
+  const { summary, strategy, stocks } = data
+  const watched = new Map<string, StockView[]>()
+  for (const stock of stocks) {
+    if (stock.held) continue
+    for (const { sector } of stock.sectorAllocations) {
+      const items = watched.get(sector) ?? []
+      items.push(stock)
+      watched.set(sector, items)
+    }
+  }
+  const benchmarkCodes = new Map(strategy.sectors.map((s) => [s.id, s.benchmarkEtfs]))
+  useEffect(() => { if (sectorId) window.scrollTo(0, 0) }, [sectorId])
+
+  if (sectorId != null) {
+    const sector = summary.sectors.find((s) => String(s.id) === sectorId)
+    const back = <a className="text-link sector-back" href="#sectors">← 섹터 목록</a>
+    if (!sector) return <>{back}<p role="status">이 포트폴리오에서 섹터를 찾을 수 없습니다.</p></>
+    const byId = new Map(stocks.map((stock) => [stock.id, stock]))
+    return <>
+      {back}
+      <SectorHeading sector={sector} />
+      <MarketCapComparison sector={sector} stocks={byId} view={view} />
+      <SectorStocks sector={sector} stocks={byId} watched={watched.get(sector.name) ?? []} />
+      <EtfComparison key={sector.id} view={view} sector={sector} stocks={byId} symbols={benchmarkCodes.get(sector.id) ?? []}
+        valuationDate={summary.settings.valuationDate} editable={editable} onSaved={onSaved} />
+    </>
+  }
+
+  if (summary.sectors.length === 0) return <section className="card empty-state">
+    <h2>등록된 섹터가 없습니다</h2>
+    {editable && <p><a className="text-link" href="#settings?tab=allocation&sector=all">설정에서 섹터 추가하기</a></p>}
+  </section>
+
+  return <section aria-labelledby="sectors-heading">
+    <header className="card-head">
+      <div>
+        <h2 id="sectors-heading">섹터별 현황</h2>
+        <p className="card-sub">주식 위험자산 {fmtKrw(summary.equityValue)} 기준 · 막대는 현재 비중, 세로선은 목표 비중입니다.</p>
+      </div>
+      {editable && <a className="text-link" href="#settings?tab=allocation&sector=all">섹터 설정</a>}
+    </header>
+    <div className="sector-grid">
+      {summary.sectors.map((sector) => {
+        const etfs = benchmarkCodes.get(sector.id) ?? []
+        return <a key={sector.id} className="card sector-tile" href={`#sectors?view=${view}&sector=${sector.id}`}>
+          <div className="sector-title">
+            <h3>{sector.name}</h3>
+            <StatusBadge status={sector.status} />
+            <span aria-hidden="true" className="sector-arrow">›</span>
+          </div>
+          <p className="sector-description">{sector.description}</p>
+          <div className="sector-amount">
+            <strong>{fmtKrw(sector.currentValue)}</strong>
+            <span>{fmtPct(sector.weightInEquity)} <small> / 목표 {fmtPct(sector.targetWeight, sector.targetWeight % 1 ? 2 : 0)}</small></span>
+          </div>
+          <div className="sector-meter" aria-hidden="true">
+            <span style={{ width: `${Math.min(100, Math.max(0, sector.weightInEquity))}%` }} />
+            <i style={{ left: `${sector.targetWeight}%` }} />
+          </div>
+          <div className="sector-counts">
+            <span>보유 {sector.positions.length}개</span>
+            <span>관심 {watched.get(sector.name)?.length ?? 0}개</span>
+            <span>비교 ETF {etfs.length}개</span>
+          </div>
+        </a>
+      })}
+    </div>
+    {summary.unclassifiedEquityValue > 0 && <p className="card-sub">섹터 미분류 금액 {fmtKrw(summary.unclassifiedEquityValue)}</p>}
+  </section>
+}

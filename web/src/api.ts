@@ -55,6 +55,44 @@ export interface SectorView {
   tolerancePp: number
   status: Status
   holdings: string[]
+  positions: { stockId: number; valueKrw: number; weight: number | null }[]
+}
+
+export interface EtfSearch {
+  benchmarks: { symbol: string; name: string; market: string; objective: string | null }[]
+  unavailable: string[]
+}
+
+export interface SectorEtf {
+  symbol: string
+  name: string
+  source: string
+  sourceUrl: string
+  asOf: string | null
+  rows: {
+    name: string
+    symbol: string | null
+    etfWeight: number
+    currentSectorWeight: number | null
+    currentDiffPp: number | null
+    matchStatus: 'matched' | 'etf_only' | 'unresolved'
+    held: boolean | null
+    trackedStockId: number | null
+  }[]
+}
+
+export interface SectorMarketCaps {
+  coverage: number
+  incomplete: boolean
+  rows: {
+    stockIds: number[]
+    marketCapKrw: number
+    asOf: string
+    marketCapWeight: number
+    holdingWeight: number
+    diffPp: number
+    multiple: number
+  }[]
 }
 
 export interface SectorGroupView {
@@ -221,6 +259,7 @@ export interface SectorConfig {
   id: number
   name: string
   description: string
+  benchmarkEtfs: string[]
   targetWeight: number
   maxWeight: number | null
   tolerancePp: number | null
@@ -303,6 +342,7 @@ const DASHBOARD_QUERY = /* GraphQL */ `
         tolerancePp
         status
         holdings
+        positions { stockId valueKrw weight }
       }
       sectorTargetSum
       unclassifiedEquityValue
@@ -435,6 +475,7 @@ const DASHBOARD_QUERY = /* GraphQL */ `
         id
         name
         description
+        benchmarkEtfs
         targetWeight
         maxWeight
         tolerancePp
@@ -466,9 +507,10 @@ export async function portfolioFetch(url: string, init?: RequestInit) {
   return res
 }
 
-async function graphql<T>(view: PortfolioView, query: string, variables?: Record<string, unknown>): Promise<T> {
+async function graphql<T>(view: PortfolioView, query: string, variables?: Record<string, unknown>, signal?: AbortSignal): Promise<T> {
   const res = await portfolioFetch('/api/graphql', {
     method: 'POST',
+    signal,
     headers: { 'Content-Type': 'application/json', Accept: 'application/json', 'X-Portfolio-View': view },
     body: JSON.stringify({ query, variables }),
   })
@@ -491,6 +533,7 @@ export interface SectorSavePayload {
   id: number | null
   name: string
   description: string
+  benchmark_etfs?: string[]
   target_weight: number
   max_weight: number | null
   tolerance_pp: number | null
@@ -542,10 +585,10 @@ export interface DeleteResult {
   deleted: string[]
 }
 
-async function requestJson<T>(method: 'POST' | 'DELETE', url: string, body: unknown): Promise<T> {
+async function requestJson<T>(method: 'POST' | 'DELETE', url: string, body: unknown, view?: PortfolioView): Promise<T> {
   const res = await portfolioFetch(url, {
     method,
-    headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+    headers: { 'Content-Type': 'application/json', Accept: 'application/json', ...(view && { 'X-Portfolio-View': view }) },
     body: JSON.stringify(body),
   })
   if (!res.ok) {
@@ -558,6 +601,45 @@ async function requestJson<T>(method: 'POST' | 'DELETE', url: string, body: unkn
 export const api = {
   dashboard: (view: PortfolioView, includeHoldings: boolean) =>
     graphql<Dashboard>(view, DASHBOARD_QUERY, { changeLimit: 20, includeHoldings }),
+  searchEtfs: async (view: PortfolioView, query: string, signal: AbortSignal) => {
+    const data = await graphql<{ etfBenchmarks: EtfSearch }>(view, /* GraphQL */ `
+      query FindEtfs($query: String!) {
+        etfBenchmarks(query: $query) {
+          benchmarks { symbol name market objective }
+          unavailable
+        }
+      }`, { query }, signal)
+    return data.etfBenchmarks
+  },
+  etfListings: async (view: PortfolioView, symbols: string[], signal: AbortSignal) => {
+    const data = await graphql<{ etfListings: { symbol: string; name: string }[] }>(view, /* GraphQL */ `
+      query EtfListings($symbols: [String!]!) {
+        etfListings(symbols: $symbols) { symbol name }
+      }`, { symbols }, signal)
+    return data.etfListings
+  },
+  sectorMarketCaps: async (view: PortfolioView, sectorId: number, signal: AbortSignal) => {
+    const data = await graphql<{ sectorMarketCaps: SectorMarketCaps }>(view, /* GraphQL */ `
+      query MarketCaps($sectorId: Int!) {
+        sectorMarketCaps(sectorId: $sectorId) {
+          coverage incomplete
+          rows { stockIds marketCapKrw asOf marketCapWeight holdingWeight diffPp multiple }
+        }
+      }`, { sectorId }, signal)
+    return data.sectorMarketCaps
+  },
+  sectorEtf: async (view: PortfolioView, sectorId: number, symbol: string, signal: AbortSignal) => {
+    const data = await graphql<{ sectorEtf: SectorEtf }>(view, /* GraphQL */ `
+      query CompareEtf($sectorId: Int!, $symbol: String!) {
+        sectorEtf(sectorId: $sectorId, symbol: $symbol) {
+          symbol name source sourceUrl asOf
+          rows { name symbol etfWeight currentSectorWeight currentDiffPp matchStatus held trackedStockId }
+        }
+      }`, { sectorId, symbol }, signal)
+    return data.sectorEtf
+  },
+  watchEtfStock: (view: PortfolioView, sectorId: number, etf: string, symbol: string) =>
+    requestJson<{ id: number }>('POST', `/api/sectors/${sectorId}/watchlist`, { etf, symbol }, view),
   createAccount: (account: AccountCreatePayload) =>
     requestJson<unknown>('POST', '/api/accounts', { accounts: [{ ...account, create_only: true }] }),
   deleteAccount: (id: number) => requestJson<DeleteResult>('DELETE', '/api/accounts', { ids: [id] }),

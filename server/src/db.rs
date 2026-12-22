@@ -152,6 +152,16 @@ async fn mysql_version(db: &impl ConnectionTrait) -> Result<i32> {
     Ok(version.try_get_by_index(0)?)
 }
 
+// MySQL은 DDL을 별도로 커밋한다. 버전 기록 전 중단되면 이미 추가된 컬럼을 허용한다.
+async fn mysql_add_column(db: &DatabaseConnection, sql: &str) -> Result<()> {
+    match db.execute_unprepared(sql).await {
+        Ok(_) => Ok(()),
+        Err(DbErr::Exec(RuntimeErr::SqlxError(err)))
+            if err.as_database_error().and_then(|err| err.code()).as_deref() == Some("42S21") => Ok(()),
+        Err(err) => Err(err.into()),
+    }
+}
+
 async fn migrate_mysql(db: &DatabaseConnection, target: &DatabaseTarget) -> Result<()> {
     db.execute_unprepared(
         "CREATE TABLE IF NOT EXISTS schema_migrations (version INT PRIMARY KEY) ENGINE=InnoDB",
@@ -166,29 +176,11 @@ async fn migrate_mysql(db: &DatabaseConnection, target: &DatabaseTarget) -> Resu
         db.execute_unprepared("INSERT IGNORE INTO schema_migrations VALUES (4)").await?;
     }
     if version < 5 {
-        match db
-            .execute_unprepared(include_str!("../migrations/mysql/005_account_sync.sql"))
-            .await
-        {
-            Ok(_) => {}
-            // MySQL은 DDL을 별도로 커밋하므로 재시도 시 이미 추가된 컬럼을 허용한다.
-            Err(DbErr::Exec(RuntimeErr::SqlxError(err)))
-                if err.as_database_error().and_then(|err| err.code()).as_deref() == Some("42S21") => {}
-            Err(err) => return Err(err.into()),
-        }
+        mysql_add_column(db, include_str!("../migrations/mysql/005_account_sync.sql")).await?;
         db.execute_unprepared("INSERT IGNORE INTO schema_migrations VALUES (5)").await?;
     }
     if version < 6 {
-        match db
-            .execute_unprepared(include_str!("../migrations/mysql/006_stock_sector_allocations.sql"))
-            .await
-        {
-            Ok(_) => {}
-            // DDL이 커밋된 뒤 중단되었거나 다른 프로세스에서 먼저 완료한 경우다.
-            Err(DbErr::Exec(RuntimeErr::SqlxError(err)))
-                if err.as_database_error().and_then(|err| err.code()).as_deref() == Some("42S21") => {}
-            Err(err) => return Err(err.into()),
-        }
+        mysql_add_column(db, include_str!("../migrations/mysql/006_stock_sector_allocations.sql")).await?;
         let txn = db.begin().await?;
         if txn.execute_unprepared("INSERT IGNORE INTO schema_migrations VALUES (6)").await?.rows_affected() > 0 {
             migrate_stock_sector_allocations(&txn).await?;
@@ -199,6 +191,10 @@ async fn migrate_mysql(db: &DatabaseConnection, target: &DatabaseTarget) -> Resu
         db.execute_unprepared(include_str!("../migrations/mysql/007_integration_lease.sql"))
             .await?;
         db.execute_unprepared("INSERT IGNORE INTO schema_migrations VALUES (7)").await?;
+    }
+    if version < 8 {
+        mysql_add_column(db, include_str!("../migrations/mysql/008_sector_benchmarks.sql")).await?;
+        db.execute_unprepared("INSERT IGNORE INTO schema_migrations VALUES (8)").await?;
     }
     Ok(())
 }
@@ -270,7 +266,7 @@ async fn sqlite_version(db: &impl ConnectionTrait) -> Result<i64> {
 }
 
 async fn migrate_sqlite(db: &DatabaseConnection, target: &DatabaseTarget) -> Result<()> {
-    if sqlite_version(db).await? >= 13 {
+    if sqlite_version(db).await? >= 14 {
         return Ok(());
     }
     let txn = db
@@ -311,6 +307,10 @@ async fn migrate_sqlite(db: &DatabaseConnection, target: &DatabaseTarget) -> Res
         txn.execute_unprepared(include_str!("../migrations/013_integration_lease.sql"))
             .await?;
         txn.execute_unprepared("PRAGMA user_version = 13").await?;
+    }
+    if version < 14 {
+        txn.execute_unprepared(include_str!("../migrations/014_sector_benchmarks.sql")).await?;
+        txn.execute_unprepared("PRAGMA user_version = 14").await?;
     }
     txn.commit().await?;
     Ok(())
@@ -389,6 +389,7 @@ mod tests {
         let db = target.connect().await.unwrap();
         let default = PortfolioDb::default_portfolio(db.clone());
         let personal = PortfolioDb::new(db.clone(), 2);
+        assert!(model::load_sectors(&personal).await.unwrap()[0].benchmark_etfs.is_empty());
         assert_eq!(
             model::load_settings(&default).await.unwrap().title,
             "Default"
