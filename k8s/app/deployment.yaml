@@ -4,6 +4,7 @@ metadata:
   name: stock
 spec:
   replicas: 1
+  revisionHistoryLimit: 1
   # 기존 Pod를 먼저 종료한 뒤 새 Pod가 같은 SQLite 원장을 연다.
   strategy:
     type: Recreate
