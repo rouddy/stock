@@ -1,6 +1,6 @@
 //! 임시 원장과 서로 다른 로그인 세션으로 실제 HTTP 진입점을 검증한다.
 use super::{
-    tests::{login, test_client},
+    tests::{login, test_client, web_query},
     *,
 };
 use rocket::http::{Cookie, Header};
@@ -34,6 +34,31 @@ async fn dashboard(client: &Client, who: &Session, view: &str) -> Value {
     assert_eq!(status, Status::Ok, "{value}");
     assert!(value.get("errors").is_none(), "{value}");
     value["data"].clone()
+}
+
+#[tokio::test]
+async fn sector_page_queries_match_server_schema_without_external_requests() {
+    let (client, _dir, session) = test_client(false).await;
+    save(&client, &session, "/api/allocation/sectors", json!({"upsert":[
+        {"name":"기술","benchmark_etfs":["XTAB"]}
+    ]}), "combined").await;
+    crate::research::cache_test_fund("XTAB", b"Fund Holdings as of,\"Nov 27, 2026\"\nTicker,Name,Asset Class,Exchange,Weight (%)\nAA,Stock,Equity,NASDAQ,20\n").await;
+    for (name, variables) in [
+        ("MarketCaps", json!({"sectorId":1})),
+        ("CompareEtf", json!({"sectorId":1,"symbol":"XTAB"})),
+        ("EtfListings", json!({"symbols":[]})),
+        ("FindEtfs", json!({"query":" "})),
+    ] {
+        let request = json!({"query":web_query(name),"variables":variables});
+        let (status, body) = post(&client, &session, "/api/graphql", request, "combined").await;
+        assert_eq!(status, Status::Ok);
+        // 검색어 오류는 외부 접속 전에 발생한다. 스키마 검증까지 통과해야 이 메시지를 받는다.
+        if name == "FindEtfs" {
+            assert_eq!(body["errors"][0]["message"], "ETF 검색어를 1~100자로 입력하세요");
+        } else {
+            assert!(body.get("errors").is_none(), "{name} 스키마 불일치: {body}");
+        }
+    }
 }
 
 #[tokio::test]

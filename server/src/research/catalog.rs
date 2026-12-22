@@ -225,6 +225,9 @@ pub async fn search(query: &str) -> Result<EtfSearch> {
 }
 
 pub async fn listings(symbols: Vec<String>) -> Vec<ListedEtf> {
+    if symbols.is_empty() {
+        return Vec::new();
+    }
     catalog().await.listings(symbols)
 }
 

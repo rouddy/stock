@@ -1379,17 +1379,20 @@ mod tests {
         assert_eq!(ok_del_stock.status(), Status::Ok);
     }
 
+    pub(super) fn web_query(name: &str) -> String {
+        let api_ts = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../web/src/api.ts"))
+            .expect("web/src/api.ts 읽기");
+        let operation = format!("query {name}(");
+        api_ts.split("/* GraphQL */ `").skip(1)
+            .filter_map(|chunk| chunk.split_once('`'))
+            .find_map(|(query, _)| query.contains(&operation).then(|| query.to_owned()))
+            .unwrap_or_else(|| panic!("web/src/api.ts에 {name} 쿼리가 없습니다"))
+    }
+
     #[tokio::test]
     async fn web_dashboard_graphql_query_matches_server_schema() {
         let (client, _dir, session) = test_client(true).await;
-        let api_ts = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../web/src/api.ts"))
-            .expect("web/src/api.ts 읽기");
-        let start = api_ts
-            .find("const DASHBOARD_QUERY = /* GraphQL */ `")
-            .expect("DASHBOARD_QUERY 시작")
-            + "const DASHBOARD_QUERY = /* GraphQL */ `".len();
-        let end = api_ts[start..].find('`').expect("DASHBOARD_QUERY 끝") + start;
-        let query = &api_ts[start..end];
+        let query = web_query("Dashboard");
 
         for include_holdings in [false, true] {
             let res = client
