@@ -140,26 +140,31 @@ impl Catalog {
             .by_symbol
             .values()
             .filter_map(|etf| {
+                let name = etf.name.to_uppercase();
+                let objective = etf.objective.as_deref().unwrap_or("").to_uppercase();
                 let priority = if etf.symbol == query {
                     0
-                } else if etf.symbol.starts_with(&query) {
+                } else if name == query {
                     1
+                } else if etf.symbol.starts_with(&query) {
+                    2
+                } else if name.split_whitespace().any(|word| word == query) {
+                    3
+                } else if name.contains(&query) || objective.contains(&query) {
+                    4
                 } else {
-                    let text = format!(
-                        "{} {} {}",
-                        etf.symbol,
-                        etf.name.to_uppercase(),
-                        etf.objective.as_deref().unwrap_or("")
-                    );
+                    let text = format!("{} {name} {objective}", etf.symbol);
                     if !words.iter().all(|word| text.contains(word)) {
                         return None;
                     }
-                    2
+                    5
                 };
                 Some((priority, etf))
             })
             .collect();
-        matches.sort_by_key(|(priority, etf)| (*priority, etf.objective.is_none(), &etf.symbol));
+        matches.sort_by_key(|(priority, etf)| {
+            (*priority, etf.objective.is_none(), etf.name.len(), &etf.symbol)
+        });
         EtfSearch {
             benchmarks: matches
                 .into_iter()
@@ -207,6 +212,26 @@ pub async fn search(query: &str) -> Result<EtfSearch> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn exact_names_and_whole_terms_survive_the_result_limit() {
+        let mut catalog = Catalog::default();
+        for i in 0..40 {
+            let code = format!("{i:06}");
+            catalog.by_symbol.insert(
+                code.clone(),
+                ListedEtf::new(&code, "KODEX 미국AI반도체TOP10", "KRX"),
+            );
+        }
+        catalog.by_symbol.insert(
+            "091160".into(),
+            ListedEtf::new("091160", "KODEX 반도체", "KRX"),
+        );
+        let matches = catalog.search("반도체").benchmarks;
+        assert_eq!(matches.len(), 30);
+        assert_eq!(matches[0].symbol, "091160");
+        assert_eq!(catalog.search("kodex 반도체").benchmarks[0].symbol, "091160");
+    }
 
     #[test]
     fn searches_listed_etfs_only_with_exact_tickers_first() {
