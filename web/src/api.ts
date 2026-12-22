@@ -58,6 +58,11 @@ export interface SectorView {
   positions: { stockId: number; valueKrw: number; weight: number | null }[]
 }
 
+export interface EtfSearch {
+  benchmarks: { symbol: string; name: string; market: string; objective: string | null }[]
+  unavailable: string[]
+}
+
 export interface SectorMarketCaps {
   coverage: number
   incomplete: boolean
@@ -578,6 +583,16 @@ async function requestJson<T>(method: 'POST' | 'DELETE', url: string, body: unkn
 export const api = {
   dashboard: (view: PortfolioView, includeHoldings: boolean) =>
     graphql<Dashboard>(view, DASHBOARD_QUERY, { changeLimit: 20, includeHoldings }),
+  searchEtfs: async (view: PortfolioView, query: string, signal: AbortSignal) => {
+    const data = await graphql<{ etfBenchmarks: EtfSearch }>(view, /* GraphQL */ `
+      query FindEtfs($query: String!) {
+        etfBenchmarks(query: $query) {
+          benchmarks { symbol name market objective }
+          unavailable
+        }
+      }`, { query }, signal)
+    return data.etfBenchmarks
+  },
   sectorMarketCaps: async (view: PortfolioView, sectorId: number, signal: AbortSignal) => {
     const data = await graphql<{ sectorMarketCaps: SectorMarketCaps }>(view, /* GraphQL */ `
       query MarketCaps($sectorId: Int!) {

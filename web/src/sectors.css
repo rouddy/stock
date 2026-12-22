@@ -140,3 +140,47 @@
   .comparison-diff { font-size: 12px; }
   .weight-comparison .button { padding-inline: 8px; }
 }
+
+/* 설정의 종목 검색과 섹터별 비교 목록 */
+.benchmark-jump { display: block; margin: 5px 0 0; }
+.benchmark-anchor { scroll-margin-top: 16px; }
+.benchmark-editor {
+  margin: 16px 0;
+  padding-top: 16px;
+  border-top: 1px solid var(--axis);
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+.benchmark-editor h3 { font-size: 14px; }
+.benchmark-fields { display: grid; grid-template-columns: 1fr 2fr; gap: 12px; margin: 14px 0 8px; }
+.benchmark-fields label { display: flex; flex-direction: column; min-width: 0; gap: 4px; }
+.benchmark-fields input, .benchmark-fields select { min-width: 0; width: 100%; height: 36px; }
+.benchmark-selection { display: flex; flex-wrap: wrap; align-items: center; margin: 12px 0; gap: 6px; }
+.benchmark-chip {
+  display: inline-flex;
+  align-items: center;
+  background: var(--page);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+}
+.benchmark-chip button {
+  padding: 5px 8px;
+  border: none;
+  border-radius: inherit;
+  background: none;
+  font: inherit;
+  font-weight: 600;
+  color: var(--text-primary);
+  cursor: pointer;
+}
+.benchmark-chip button:last-child { padding: 2px 9px; font-size: 16px; color: var(--text-secondary); }
+.benchmark-chip button:hover { background: var(--hover); }
+.etf-results { max-height: 290px; margin: 6px 0; list-style: none; padding: 0; overflow-y: auto; }
+.etf-results li { display: flex; align-items: center; justify-content: space-between; padding: 9px 4px; border-top: 1px solid var(--grid); gap: 8px; }
+.etf-results button { flex: none; }
+@media (max-width: 760px) {
+  .benchmark-anchor ~ .save-bar .save-bar-info { flex-basis: auto; }
+}
+@media (max-width: 680px) {
+  .benchmark-fields { grid-template-columns: minmax(0, 1fr); }
+}

@@ -3,6 +3,7 @@ import {
   api,
   type AssetClassConfig,
   type Dashboard,
+  type PortfolioView,
   type SectorAllocation,
   type SectorConfig,
   type StockAllocationPayload,
@@ -13,6 +14,7 @@ import { HoldingsImport } from './HoldingsImport'
 import { Integrations } from './Integrations'
 import { McpToken } from './McpToken'
 import { Card } from './Cards'
+import { BenchmarkEditor } from './BenchmarkEditor'
 import { SegmentedBar } from './Charts'
 import { LevelBadge, StatusBadge } from './StatusBadge'
 import { TipRows } from './Tooltip'
@@ -501,6 +503,7 @@ interface SectorDraft {
   id: number | null
   name: string
   description: string
+  benchmarkEtfs: string[]
   targetWeight: string
   maxWeight: string
   tolerancePp: string
@@ -512,6 +515,7 @@ function toSectorDrafts(items: SectorConfig[]): SectorDraft[] {
     id: s.id,
     name: s.name,
     description: s.description,
+    benchmarkEtfs: s.benchmarkEtfs,
     targetWeight: String(s.targetWeight),
     maxWeight: numToStr(s.maxWeight),
     tolerancePp: numToStr(s.tolerancePp),
@@ -520,11 +524,15 @@ function toSectorDrafts(items: SectorConfig[]): SectorDraft[] {
 
 function SectorEditor({
   data,
+  view,
+  initialSectorId,
   onSaved,
   onDirtyChange,
   onFilterHoldingsBySector,
 }: {
   data: Dashboard
+  view: PortfolioView
+  initialSectorId: string | null
   onSaved: () => Promise<void>
   onDirtyChange: (dirty: boolean) => void
   onFilterHoldingsBySector: (sectorId: number) => void
@@ -536,6 +544,19 @@ function SectorEditor({
   const equityName = equityClass?.name ?? '주식 위험자산'
 
   const [rows, setRows] = useState<SectorDraft[]>(() => toSectorDrafts(serverItems))
+  const [benchmarkKey, setBenchmarkKey] = useState(`id-${initialSectorId}`)
+  const selected = rows.find((r) => r.key === benchmarkKey) ?? rows[0]
+  const savedNewSectorName = useRef<string | null>(null)
+  const benchmarkRef = useRef<HTMLDivElement>(null)
+  useEffect(() => {
+    if (!initialSectorId) return
+    setBenchmarkKey(`id-${initialSectorId}`)
+    const frame = requestAnimationFrame(() => {
+      const target = initialSectorId === 'all' ? benchmarkRef.current?.closest('.card') : benchmarkRef.current
+      target?.scrollIntoView({ block: 'start' })
+    })
+    return () => cancelAnimationFrame(frame)
+  }, [initialSectorId])
   const [deletedItems, setDeletedItems] = useState<{ id: number; name: string }[]>([])
   const [saving, setSaving] = useState(false)
   const [error, setError] = useState<string | null>(null)
@@ -550,6 +571,7 @@ function SectorEditor({
       if (!s || r.id !== s.id) return true
       if (r.name.trim() !== s.name) return true
       if (r.description.trim() !== s.description) return true
+      if (r.benchmarkEtfs.join() !== s.benchmarkEtfs.join()) return true
       if (Number(r.targetWeight) !== s.targetWeight) return true
       const max = r.maxWeight.trim() === '' ? null : Number(r.maxWeight)
       if (max !== s.maxWeight) return true
@@ -564,15 +586,19 @@ function SectorEditor({
   }, [isDirty, onDirtyChange])
 
   const dirtyRef = useRef(isDirty)
-  dirtyRef.current = isDirty
   const forceSyncRef = useRef(false)
   useEffect(() => {
     if (forceSyncRef.current || !dirtyRef.current) {
       forceSyncRef.current = false
-      setRows(toSectorDrafts(serverItems))
+      const drafts = toSectorDrafts(serverItems)
+      const created = drafts.find((r) => r.name === savedNewSectorName.current)
+      if (created) setBenchmarkKey(created.key)
+      savedNewSectorName.current = null
+      setRows(drafts)
       setDeletedItems([])
     }
   }, [serverItems])
+  useEffect(() => { dirtyRef.current = isDirty }, [isDirty])
 
   const viewById = useMemo(() => new Map(data.summary.sectors.map((s) => [s.id, s])), [data.summary.sectors])
 
@@ -620,7 +646,7 @@ function SectorEditor({
     const seq = newSeq.current++
     setRows((prev) => [
       ...prev,
-      { key: `new-${seq}`, id: null, name: '', description: '', targetWeight: '0', maxWeight: '', tolerancePp: '' },
+      { key: `new-${seq}`, id: null, name: '', description: '', benchmarkEtfs: [], targetWeight: '0', maxWeight: '', tolerancePp: '' },
     ])
     setError(null)
     setNotice(null)
@@ -679,10 +705,12 @@ function SectorEditor({
         setError(`'${name}'의 허용 범위는 0~100 사이의 숫자이거나 비워 두어야 합니다`)
         return
       }
+      const previous = serverItems.find((s) => s.id === r.id)?.benchmarkEtfs
       upsert.push({
         id: r.id,
         name,
         description: r.description.trim(),
+        benchmark_etfs: previous?.join() === r.benchmarkEtfs.join() ? undefined : r.benchmarkEtfs,
         target_weight: tw,
         max_weight: maxW,
         tolerance_pp: tol,
@@ -693,6 +721,7 @@ function SectorEditor({
     setSaving(true)
     try {
       const res = await api.saveSectors({ upsert, delete_ids: deletedItems.map((d) => d.id) })
+      savedNewSectorName.current = selected?.id === null ? selected.name.trim() : null
       forceSyncRef.current = true
       await onSaved()
       setNotice({ text: '위험자산 섹터 설정을 저장했습니다.', warnings: res.warnings })
@@ -778,6 +807,15 @@ function SectorEditor({
                         placeholder="예: AI Infrastructure"
                         aria-label="섹터명"
                       />
+                      <button type="button" className="link-btn benchmark-jump"
+                        aria-label={`${r.name || '새 섹터'} 벤치마크 ETF 설정`}
+                        onClick={() => {
+                          setBenchmarkKey(r.key)
+                          benchmarkRef.current?.scrollIntoView({ block: 'start' })
+                          benchmarkRef.current?.querySelector('input')?.focus({ preventScroll: true })
+                        }}>
+                        {r.benchmarkEtfs.length ? `벤치마크 ETF ${r.benchmarkEtfs.length}개` : '+ 벤치마크 ETF'}
+                      </button>
                     </td>
                     <td>
                       <input
@@ -876,6 +914,11 @@ function SectorEditor({
           </table>
         </div>
       )}
+
+      <div ref={benchmarkRef} className="benchmark-anchor">
+        {selected && <BenchmarkEditor view={view} rows={rows} selected={selected} saving={saving}
+          onSelect={setBenchmarkKey} onChange={(benchmarkEtfs) => updateRow(selected.key, { benchmarkEtfs })} />}
+      </div>
 
       {error && (
         <div className="error-banner inline-banner" role="alert">
@@ -1837,11 +1880,15 @@ function StockAllocationEditor({
 
 export function SettingsPage({
   data,
+  view,
+  initialSectorId,
   onSaved,
   onDirtyChange,
   initialTab = 'allocation',
 }: {
   data: Dashboard
+  view: PortfolioView
+  initialSectorId: string | null
   onSaved: () => Promise<void>
   onDirtyChange: (dirty: boolean) => void
   initialTab?: 'allocation' | 'import'
@@ -1917,6 +1964,8 @@ export function SettingsPage({
           />
           <SectorEditor
             data={data}
+            view={view}
+            initialSectorId={initialSectorId}
             onSaved={onSaved}
             onDirtyChange={setDirtySec}
             onFilterHoldingsBySector={jumpToSector}

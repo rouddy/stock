@@ -214,7 +214,7 @@ function PortfolioScreen({ session, view, setView, refresh }: {
         {s && data && (
           <main className={loading && page === '#dashboard' ? 'dim' : undefined} aria-busy={loading}>
             {page === '#settings' ? (
-              <SettingsPage data={data} onSaved={load} onDirtyChange={setSettingsDirty}
+              <SettingsPage data={data} view={view} initialSectorId={sectorId} onSaved={load} onDirtyChange={setSettingsDirty}
                 initialTab={params.get('tab') === 'import' ? 'import' : 'allocation'} />
             ) : page === '#accounts' ? (
               <AccountsPage accounts={s.accounts} unassignedValue={s.unassignedAccountValue} view={view} editable={editable} onSaved={load} />

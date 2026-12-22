@@ -110,7 +110,7 @@ export function SectorsPage({ data, sectorId, view, editable }: Props) {
 
   if (summary.sectors.length === 0) return <section className="card empty-state">
     <h2>등록된 섹터가 없습니다</h2>
-    {editable && <p><a className="text-link" href="#settings?tab=allocation">설정에서 섹터 추가하기</a></p>}
+    {editable && <p><a className="text-link" href="#settings?tab=allocation&sector=all">설정에서 섹터 추가하기</a></p>}
   </section>
 
   return <section aria-labelledby="sectors-heading">
@@ -119,7 +119,7 @@ export function SectorsPage({ data, sectorId, view, editable }: Props) {
         <h2 id="sectors-heading">섹터별 현황</h2>
         <p className="card-sub">주식 위험자산 {fmtKrw(summary.equityValue)} 기준 · 막대는 현재 비중, 세로선은 목표 비중입니다.</p>
       </div>
-      {editable && <a className="text-link" href="#settings?tab=allocation">섹터 설정</a>}
+      {editable && <a className="text-link" href="#settings?tab=allocation&sector=all">섹터 설정</a>}
     </header>
     <div className="sector-grid">
       {summary.sectors.map((sector) => {
