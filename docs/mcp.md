@@ -139,6 +139,7 @@ kubectl -n stock logs deployment/stock -c server --since=24h | rg -F '[mcp-auth]
 `client_ref`는 같은 OAuth 클라이언트 등록을, `grant_ref`는 최초 승인과 그 뒤의 갱신을 연결하는 해시 식별값입니다. `callback_kind`는 콜백 호스트의 분류입니다. 갱신 시에는 토큰에 연결된 클라이언트의 등록 정보를 사용하며 여러 종류의 콜백을 등록했으면 `mixed`로 표시합니다. `user_agent_kind`는 요청의 User-Agent에서 추정한 분류입니다. 로그에는 토큰, 인가 코드, 쿠키, 이메일, 원본 콜백 URL을 넣지 않습니다.
 
 - `/mcp`의 `missing_authorization`은 첫 인증 탐색에서도 발생합니다. `access_token_expired`가 보이면 같은 `grant_ref`의 `/oauth/token` 기록을 확인합니다. `rotated`는 갱신 성공이며, `access_expires_at`과 `refresh_expires_at`은 Unix 초 단위의 만료 시각입니다.
+- 같은 서버에서 같은 클라이언트의 갱신 요청이 동일한 토큰으로 겹치면 한 요청만 새 토큰을 받습니다. 대기했던 요청은 HTTP `400`과 `refresh_conflict`를 받습니다. 클라이언트는 성공한 요청에서 받은 토큰을 사용합니다. 갱신이 끝난 뒤 이전 토큰을 다시 보내면 `invalid_grant`가 반환되고 연결이 폐기됩니다.
 - `issued_without_refresh`는 갱신 토큰 없이 발급된 연결입니다. 갱신 실패의 `reason`은 토큰 만료(`refresh_token_expired`), 클라이언트 불일치(`refresh_client_mismatch`), 이전 토큰 재사용에 따른 연결 폐기(`refresh_reused_grant_revoked`) 등을 구분합니다. 이미 삭제된 토큰은 `refresh_token_unknown`으로 기록될 수 있습니다.
 
 ### 3.3 stdio

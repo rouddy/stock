@@ -2,7 +2,7 @@ use crate::{auth, mcp_oauth::PENDING_COOKIE};
 use reqwest::Url;
 use rocket::http::{ContentType, Cookie, Header, Status};
 use rocket::local::asynchronous::{Client, LocalResponse};
-use sea_orm::{ConnectionTrait, DatabaseConnection};
+use sea_orm::{ConnectionTrait, DatabaseConnection, TransactionTrait};
 use serde_json::{Value, json};
 use std::sync::{Arc, Mutex};
 
@@ -24,6 +24,28 @@ async fn post<'a>(client: &'a Client, path: &'a str, fields: &[(&str, &str)]) ->
         .body(form(fields))
         .dispatch()
         .await
+}
+
+async fn refresh_concurrently(
+    client: &Client,
+    db: &DatabaseConnection,
+    fields: &[(&str, &str)],
+) -> Value {
+    // 두 요청이 같은 DB 연결을 기다리게 해 갱신이 겹치도록 한다.
+    let blocker = db.begin().await.unwrap();
+    let (rotated, duplicate, ()) = tokio::join!(
+        biased;
+        post(client, "/oauth/token", fields),
+        post(client, "/oauth/token", fields),
+        async { blocker.rollback().await.unwrap() },
+    );
+    assert_eq!(rotated.status(), Status::Ok);
+    assert_eq!(duplicate.status(), Status::BadRequest);
+    assert_eq!(
+        duplicate.into_json::<Value>().await.unwrap(),
+        json!({"error": "refresh_conflict"})
+    );
+    rotated.into_json().await.unwrap()
 }
 
 async fn rpc<'a>(
@@ -326,9 +348,8 @@ pub(super) async fn check_oauth(client: &Client, owner: Cookie<'static>) {
         ("refresh_token", refresh),
         ("resource", RESOURCE),
     ];
-    let rotated = post(client, "/oauth/token", &refresh_fields).await;
-    assert_eq!(rotated.status(), Status::Ok);
-    let rotated: Value = rotated.into_json().await.unwrap();
+    let db = client.rocket().state::<DatabaseConnection>().unwrap();
+    let rotated = refresh_concurrently(client, db, &refresh_fields).await;
     let rotated_access = rotated["access_token"].as_str().unwrap();
     assert_ne!(rotated_access, access);
     assert_eq!(
@@ -343,10 +364,9 @@ pub(super) async fn check_oauth(client: &Client, owner: Cookie<'static>) {
             .status(),
         Status::Ok
     );
-    assert_eq!(
-        post(client, "/oauth/token", &refresh_fields).await.status(),
-        Status::BadRequest
-    );
+    let replay = post(client, "/oauth/token", &refresh_fields).await;
+    assert_eq!(replay.status(), Status::BadRequest);
+    assert_eq!(replay.into_json::<Value>().await.unwrap(), json!({"error": "invalid_grant"}));
     assert_eq!(
         rpc(client, Some(rotated_access), "tools/list", json!({}))
             .await
@@ -602,9 +622,7 @@ async fn verify_refresh_diagnostics(
         wrong.into_json::<Value>().await.unwrap(),
         json!({"error":"invalid_grant"})
     );
-    let rotated = post(client, "/oauth/token", &renew(id, refresh)).await;
-    assert_eq!(rotated.status(), Status::Ok);
-    let rotated = rotated.into_json::<Value>().await.unwrap();
+    let rotated = refresh_concurrently(client, db, &renew(id, refresh)).await;
     let replacement = rotated["refresh_token"].as_str().unwrap();
     db.execute_raw(auth::sql(
         db,
@@ -631,6 +649,7 @@ async fn verify_refresh_diagnostics(
         "access_token_expired",
         "refresh_client_mismatch",
         "rotated",
+        "refresh_conflict",
         "refresh_token_expired",
     ] {
         assert_eq!(event(reason)["grant_ref"], issued["grant_ref"]);
@@ -641,6 +660,10 @@ async fn verify_refresh_diagnostics(
         event("refresh_client_mismatch")["client_ref"],
         issued["client_ref"]
     );
+    let conflict = event("refresh_conflict");
+    assert_eq!(conflict["client_ref"], issued["client_ref"]);
+    assert_eq!(conflict["oauth_error"], "refresh_conflict");
+    assert_eq!(conflict["status"], 400);
     let expired = event("refresh_token_expired");
     assert_eq!(expired["client_ref"], issued["client_ref"]);
     assert_eq!(expired["refresh_expires_at"], 1);

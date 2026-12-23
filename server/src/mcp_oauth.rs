@@ -1,5 +1,8 @@
 //! Streamable HTTP MCP용 OAuth 인가 서버. 웹 세션은 동의 화면에서만 사용한다.
 
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, Weak};
+
 use anyhow::Result;
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use reqwest::Url;
@@ -10,6 +13,7 @@ use rocket::serde::json::{Json, Value, json};
 use rocket::{Request, Route, State, get, post, routes};
 use sea_orm::{ConnectionTrait, DatabaseConnection, TransactionTrait};
 use serde::Deserialize;
+use tokio::sync::Mutex as AsyncMutex;
 
 use crate::auth::{self, HttpError, User, hash, random, sql};
 use crate::mcp_auth_log::AuthLog;
@@ -567,6 +571,52 @@ struct TokenRequest<'r> {
     scope: Option<&'r str>,
 }
 
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct RefreshKey {
+    token_hash: String,
+    client_id: String,
+}
+
+#[derive(Clone, Default)]
+pub(crate) struct RefreshRequests(Arc<Mutex<HashMap<RefreshKey, Weak<PendingRefresh>>>>);
+
+struct PendingRefresh {
+    requests: RefreshRequests,
+    key: RefreshKey,
+    grant: AsyncMutex<Option<String>>,
+}
+
+impl RefreshRequests {
+    fn join(&self, key: RefreshKey) -> Arc<PendingRefresh> {
+        let mut requests = self.0.lock().unwrap();
+        if let Some(pending) = requests.get(&key).and_then(Weak::upgrade) {
+            return pending;
+        }
+        let pending = Arc::new(PendingRefresh {
+            requests: self.clone(),
+            key,
+            grant: AsyncMutex::default(),
+        });
+        requests.insert(pending.key.clone(), Arc::downgrade(&pending));
+        pending
+    }
+}
+
+impl PendingRefresh {
+    fn unregister(&self) {
+        let mut requests = self.requests.0.lock().unwrap();
+        if requests.get(&self.key).is_some_and(|pending| std::ptr::eq(pending.as_ptr(), self)) {
+            requests.remove(&self.key);
+        }
+    }
+}
+
+impl Drop for PendingRefresh {
+    fn drop(&mut self) {
+        self.unregister();
+    }
+}
+
 struct Tokens {
     access: String,
     refresh: String,
@@ -611,6 +661,7 @@ fn valid_verifier(verifier: &str) -> bool {
 async fn token(
     cfg: &State<AppConfig>,
     db: &State<DatabaseConnection>,
+    refresh_requests: &State<RefreshRequests>,
     log: &AuthLog,
     input: Result<Form<TokenRequest<'_>>, form::Errors<'_>>,
 ) -> OAuthResult<Json<Value>> {
@@ -634,7 +685,7 @@ async fn token(
             exchange_code(cfg, db, &resource, &input, log).await
         }
         "refresh_token" if input.resource.is_empty() || input.resource == [resource.as_str()] => {
-            refresh(db, &resource, &input, log).await
+            refresh(db, refresh_requests, &resource, &input, log).await
         }
         "authorization_code" | "refresh_token" => {
             Err(oauth_error(Status::BadRequest, "invalid_target"))
@@ -739,6 +790,7 @@ async fn exchange_code(
 
 async fn refresh(
     db: &DatabaseConnection,
+    requests: &RefreshRequests,
     resource: &str,
     input: &TokenRequest<'_>,
     log: &AuthLog,
@@ -747,6 +799,29 @@ async fn refresh(
         log.reason("missing_refresh_token");
         oauth_error(Status::BadRequest, "invalid_request")
     })?);
+    // 범위와 리소스를 확인한 요청을 DB 대기 전에 등록한다. 대기 요청에는 연결 ID만 전달한다.
+    let pending = requests.join(RefreshKey { token_hash: old, client_id: input.client_id.to_owned() });
+    let mut grant = pending.grant.lock().await;
+    if let Some(grant_id) = grant.as_deref() {
+        log.grant(grant_id);
+        log.reason("refresh_conflict");
+        return Err(oauth_error(Status::BadRequest, "refresh_conflict"));
+    }
+    let (tokens, grant_id) = rotate_refresh(db, resource, &pending.key, log).await?;
+    // 이미 등록한 요청만 갱신 결과를 확인한다. 이후 요청은 DB에서 재사용 여부를 확인한다.
+    pending.unregister();
+    *grant = Some(grant_id);
+    Ok(tokens)
+}
+
+async fn rotate_refresh(
+    db: &DatabaseConnection,
+    resource: &str,
+    key: &RefreshKey,
+    log: &AuthLog,
+) -> OAuthResult<(Json<Value>, String)> {
+    let old = key.token_hash.as_str();
+    let client_id = key.client_id.as_str();
     let at = now();
     let tokens = Tokens::new()?;
     let txn = db.begin().await.map_err(internal)?;
@@ -756,8 +831,8 @@ async fn refresh(
             "UPDATE mcp_oauth_tokens SET used=TRUE
          WHERE refresh_hash=? AND client_id=? AND resource=? AND refresh_expires>? AND used=FALSE",
             [
-                old.clone().into(),
-                input.client_id.into(),
+                old.into(),
+                client_id.into(),
                 resource.into(),
                 at.into(),
             ],
@@ -770,7 +845,7 @@ async fn refresh(
             "SELECT t.grant_id,t.refresh_expires,t.used,t.client_id=? AS client_matches,
                     t.resource=? AS resource_matches,c.redirect_uris
              FROM mcp_oauth_tokens t JOIN mcp_oauth_clients c ON c.id=t.client_id WHERE t.refresh_hash=?",
-            [input.client_id.into(), resource.into(), old.clone().into()],
+            [client_id.into(), resource.into(), old.into()],
         ))
         .await
         .map_err(internal)?
@@ -831,7 +906,7 @@ async fn refresh(
     txn.commit().await.map_err(internal)?;
     log.access_expires.get_or_init(|| access_expires);
     log.reason("rotated");
-    Ok(tokens.response(access_expires - at, true))
+    Ok((tokens.response(access_expires - at, true), grant))
 }
 
 #[derive(FromForm)]
