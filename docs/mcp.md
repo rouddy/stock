@@ -285,7 +285,8 @@ HTTP MCP에서는 토큰을 발급한 계정의 KB 연결을 사용합니다. �
 예시 입력은 `{"sector":"AI Infrastructure","etf":"SOXX","limit":10,"offset":0}`입니다. `sector`와 `etf`가 필수이며 아직 설정에 추가하지 않은 ETF도 비교할 수 있습니다. 기본 상품과 지원하는 iShares 미국 공식 상품 페이지 URL은 [운용사 보유내역 CSV](https://www.ishares.com/us/products/239705/ishares-semiconductor-etf/latest-holdings.csv)를 사용합니다. 다른 국내·미국 상장 ETF는 네이버 증권의 공개 상위 10개 구성종목을 사용합니다.
 
 - `source`, `benchmark`에 출처와 상품 정보가 있습니다. `as_of`는 ETF 기준일(미제공 시 null), `valuation_date`는 내 포트폴리오 평가일입니다.
-- `rows[]`의 `current_sector_weight`와 `target_sector_weight`에는 섹터 기여율이 반영됩니다. `etf_weight`는 ETF 전체 대비 비중입니다. `current_diff_pp`는 실제 보유 비중 − ETF 비중, `diff_pp`는 섹터 내부 목표 − ETF 비중입니다. 분모가 0이거나 비중을 알 수 없으면 해당 값과 차이는 null입니다.
+- `rows[].holding`은 이 섹터에 속한 종목의 전체 보유액(`full_value_krw`), 섹터 기여율(`allocation_pct`), 배정액(`allocated_value_krw`)과 배정 전 비중(`full_weight`)입니다. 배정 전 비중은 이 섹터에 속한 모든 종목의 전체 보유액 합계가 기준입니다. 식별할 수 없는 ETF 구성종목의 `holding`은 null입니다.
+- `rows[]`의 `current_sector_weight`와 `target_sector_weight`에는 섹터 기여율이 반영됩니다. `etf_weight`는 ETF 전체 대비 비중입니다. `current_diff_pp`는 배정 후 비중에서, `full_diff_pp`는 배정 전 비중에서, `diff_pp`는 섹터 내부 목표 비중에서 ETF 비중을 뺀 값입니다. 분모가 0이거나 비중을 알 수 없으면 해당 값과 차이는 null입니다.
 - `match_status`는 `matched`(일치), `etf_only`(이 섹터에 없음), `unresolved`(식별 불가), `portfolio_only`(전체 내역에 없음), `outside_top_10`(공개 상위 목록에 없음)입니다. `top_10_only: true`이면 목록 밖의 편입 여부는 확인할 수 없습니다. `tracked_stock_id`가 있는 종목은 원장의 다른 곳에 이미 등록되어 있습니다.
 - `missing_weight_count`는 공개 내역 중 비중 미공시 행 수입니다. 주식 외 비중 합계 `non_equity_weight`는 상위 10개만 제공되는 경우 null입니다. `limit`은 기본 50, 최대 200이며 `next_offset`이 null이면 마지막 페이지입니다.
 
