@@ -522,6 +522,7 @@ export interface FamilySession {
   user: User
   members: User[]
   invitations: { id: number; from: string }[]
+  sent_invitations: { id: number; email: string }[]
 }
 export type Session = FamilySession | { user: null; configured: boolean; login_url: string }
 

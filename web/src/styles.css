@@ -1392,11 +1392,41 @@ tr.row-unclassified td:first-child {
 .login-card a { display: inline-block; text-decoration: none; }
 .portfolio-bar { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; flex-wrap: wrap; margin-bottom: 20px; }
 .account-menu { max-width: min(100%, 460px); overflow-wrap: anywhere; }
-.account-menu summary { cursor: pointer; color: var(--text-secondary); }
-.account-panel { padding: 16px; margin-top: 8px; border: 1px solid var(--border); background: var(--surface-1); border-radius: var(--radius); }
-.account-panel ul { margin: 6px 0 16px; padding-left: 20px; }
-.invite-form { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 8px; margin: 12px 0; }
-.invite-form label { display: grid; gap: 4px; }
+.account-trigger {
+  cursor: pointer;
+  font: inherit;
+  padding: 8px 0;
+  color: var(--text-secondary);
+  border: none;
+  background: transparent;
+  overflow-wrap: anywhere;
+  text-align: start;
+}
+.account-trigger:hover { color: var(--text-primary); }
+.account-trigger strong { color: var(--series-1); }
+.account-panel {
+  width: min(540px, 94vw);
+  max-height: 88dvh;
+  padding: clamp(16px, 4vw, 26px);
+  color: var(--text-primary);
+  background: var(--surface-1);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+}
+.account-panel::backdrop { background: color-mix(in srgb, var(--text-primary) 24%, transparent); }
+.account-panel header, .account-panel footer, .account-panel li, .family-actions {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 8px; justify-content: space-between;
+}
+.account-panel footer { border-top: 1px solid var(--grid); padding-top: 16px; margin-top: 20px; }
+.account-panel ul { list-style: none; margin: 12px 0; padding: 0; }
+.account-panel li { padding: 12px 0; border-bottom: 1px solid var(--grid); }
+.account-panel small { display: block; color: var(--text-secondary); margin-top: 4px; }
+.family-actions { justify-content: flex-start; }
+.family-invitation { padding: 12px; background: var(--hover); border-radius: 8px; margin-block: 12px; }
+.family-invitation p { margin: 0 0 12px; }
+.invite-form { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 8px; margin: 18px 0; }
+.invite-form label { display: grid; gap: 6px; flex: 1 1 210px; }
+.invite-form input { min-width: 0; border: 1px solid var(--axis); border-radius: 8px; padding: 7px 10px; font: inherit; background: var(--page); color: inherit; }
 
 .integration-form { display: grid; gap: 1rem; max-width: 42rem; }
 .integration-form p, .integration-report p { margin: 0; }
@@ -1436,7 +1466,6 @@ tr.row-unclassified td:first-child {
   cursor: pointer;
 }
 .portfolio-choice select:hover { border-color: var(--series-1); }
-.portfolio-bar .account-menu summary { padding-block: 8px; }
 .view-context, .settings-scope { font-size: 13px; color: var(--text-secondary); }
 .settings-scope { margin: 0; line-height: 1.65; }
 .classification-status {

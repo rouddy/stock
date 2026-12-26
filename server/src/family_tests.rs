@@ -171,6 +171,7 @@ async fn mysql_family_and_tokens() {
     // Reconnect to verify migration replay and persistent member routing.
     let (client, owner) = super::tests::client_for(target, dir.path(), false).await;
     super::tests::check_token_lifecycle(&client, owner.clone()).await;
+    check_management(&client).await;
     super::mcp_oauth_tests::check_oauth(&client, owner).await;
 }
 
@@ -583,4 +584,67 @@ async fn mcp_family_reads_are_opt_in_and_omit_accounts_and_private_strategy() {
         }
     }
     assert_eq!(mcp_data(&client, &token, "get_portfolio_summary").await["total_value"], 240.0);
+}
+
+async fn remove(client: &Client, who: &Session, url: &str) -> Status {
+    client.delete(url).cookie(who.clone()).dispatch().await.status()
+}
+
+#[tokio::test]
+async fn family_management_controls_membership_without_moving_ledgers() {
+    let (client, _dir, _) = test_client(false).await;
+    check_management(&client).await;
+}
+
+async fn check_management(client: &Client) {
+    let admin = login(client, "admin", "admin@example.com").await;
+    let next = login(client, "next", "next@example.com").await;
+    let reader = login(client, "reader", "reader@example.com").await;
+    let outsider = login(client, "outsider", "outsider@example.com").await;
+    let id = |u: Value| u["user"]["id"].as_i64().unwrap();
+    let admin_id = id(session_info(client, &admin).await);
+    let next_id = id(session_info(client, &next).await);
+    let reader_id = id(session_info(client, &reader).await);
+    let outsider_id = id(session_info(client, &outsider).await);
+    for who in [&admin, &next, &reader] {
+        save(client, who, "/api/holdings",
+            json!({"holdings":[{"name":"자산","asset_class":"cash","market_value":100}]}), "personal").await;
+    }
+    for who in [&admin, &next] {
+        let invitation = json!({"email":"next@example.com"});
+        assert_eq!(post(client, &admin, "/api/family/invitations", invitation, "personal").await.0, Status::Created);
+        let pending = session_info(client, &admin).await;
+        let url = format!("/api/family/invitations/{}", pending["sent_invitations"][0]["id"]);
+        assert_eq!(remove(client, &outsider, &url).await, Status::NotFound);
+        assert_eq!(remove(client, who, &url).await, Status::NoContent);
+        assert_eq!(session_info(client, &next).await["invitations"], json!([]));
+    }
+    join(client, &admin, &next).await;
+    join(client, &admin, &reader).await;
+    let token = issue_mcp(client, &reader, true).await;
+    assert_eq!(mcp_data(client, &token, "get_family_portfolio_summary").await["total_value"], 300.0);
+    let transfer = format!("/api/family/transfer/{next_id}");
+    let leave = "/api/family/leave";
+    let kick = format!("/api/family/members/{reader_id}");
+    assert_eq!(post(client, &admin, leave, json!({}), "personal").await.0, Status::Conflict);
+    assert_eq!(post(client, &reader, &transfer, json!({}), "personal").await.0, Status::Forbidden);
+    assert_eq!(post(client, &admin, &format!("/api/family/transfer/{outsider_id}"), json!({}), "personal").await.0, Status::Conflict);
+    assert_eq!(remove(client, &next, &kick).await, Status::Forbidden);
+    assert_eq!(remove(client, &outsider, &kick).await, Status::Conflict);
+    assert_eq!(post(client, &admin, "/api/family/invitations", json!({"email":"outsider@example.com"}), "personal").await.0, Status::Created);
+    assert_eq!(post(client, &admin, &transfer, json!({}), "personal").await.0, Status::NoContent);
+    assert_eq!(session_info(client, &outsider).await["invitations"], json!([]));
+    assert_eq!(session_info(client, &reader).await["user"]["parent_id"], next_id);
+    assert_eq!(session_info(client, &next).await["user"]["parent_id"], Value::Null);
+    assert_eq!(session_info(client, &admin).await["user"]["parent_id"], next_id);
+    assert_eq!(dashboard(client, &reader, "combined").await["summary"]["totalValue"], 300.0);
+    assert_eq!(remove(client, &admin, &kick).await, Status::Forbidden);
+    assert_eq!(remove(client, &next, &kick).await, Status::NoContent);
+    assert_eq!(dashboard(client, &reader, "combined").await["summary"]["totalValue"], 100.0);
+    assert_eq!(mcp_request(client, &token, "tools/call", json!({"name":"list_family_positions"})).await["isError"], true);
+    assert_eq!(mcp_data(client, &token, "get_portfolio_summary").await["total_value"], 100.0);
+    assert_eq!(post(client, &admin, leave, json!({}), "personal").await.0, Status::NoContent);
+    assert_eq!(dashboard(client, &next, "combined").await["summary"]["totalValue"], 100.0);
+    assert_eq!(id(session_info(client, &admin).await), admin_id);
+    assert_eq!(session_info(client, &admin).await["user"]["parent_id"], Value::Null);
 }

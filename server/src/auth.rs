@@ -393,7 +393,18 @@ async fn session(
     let members = crate::family::members(&crate::portfolio_db::PortfolioDb::new(db.inner().clone(), user.portfolio_id))
         .await
         .map_err(internal)?;
-    Ok(json!({"user":user, "members":members, "invitations":invitations}))
+    let mut sent = Vec::new();
+    if user.parent_id.is_none() {
+        let rows = db.query_all_raw(sql(db,
+            "SELECT id,email FROM family_invitations WHERE parent_id=? AND expires>? ORDER BY id",
+            [user.id.into(), chrono::Utc::now().timestamp().into()],
+        )).await.map_err(internal)?;
+        for row in rows {
+            sent.push(json!({"id":row.try_get::<i64>("","id").map_err(internal)?,
+                             "email":row.try_get::<String>("","email").map_err(internal)?}));
+        }
+    }
+    Ok(json!({"user":user, "members":members, "invitations":invitations, "sent_invitations":sent}))
 }
 
 #[derive(Deserialize)]
@@ -465,8 +476,82 @@ async fn accept(user: User, db: &State<DatabaseConnection>, id: i64) -> Result<S
     Ok(Status::NoContent)
 }
 
+/// 초대한 관리자는 취소할 수 있고, 받은 사람은 거절할 수 있다.
+#[delete("/family/invitations/<id>")]
+async fn cancel_invitation(user: User, db: &State<DatabaseConnection>, id: i64) -> Result<Status, HttpError> {
+    let result = db.execute_raw(sql(db,
+        "DELETE FROM family_invitations WHERE id=? AND (parent_id=? OR email=?)",
+        [id.into(), user.id.into(), user.email.into()],
+    )).await.map_err(internal)?;
+    if result.rows_affected() != 1 {
+        return Err((Status::NotFound, "처리할 수 있는 초대가 없습니다".into()));
+    }
+    Ok(Status::NoContent)
+}
+
+#[post("/family/leave")]
+async fn leave(user: User, db: &State<DatabaseConnection>) -> Result<Status, HttpError> {
+    let admin = user.parent_id.ok_or((Status::Conflict, "관리자는 먼저 다른 구성원에게 관리 권한을 이전하세요".into()))?;
+    detach(db, admin, user.id).await
+}
+
+#[delete("/family/members/<id>")]
+async fn remove_member(user: User, db: &State<DatabaseConnection>, id: i64) -> Result<Status, HttpError> {
+    if user.parent_id.is_some() {
+        return Err((Status::Forbidden, "가족 관리자만 구성원을 해제할 수 있습니다".into()));
+    }
+    detach(db, user.id, id).await
+}
+
+/// 잔고와 투자 전략은 보존한다. 소속이 끝난 연결에서 새 가족을 자동 조회하지 않도록 한다.
+async fn detach(db: &DatabaseConnection, admin: i64, member: i64) -> Result<Status, HttpError> {
+    let txn = db.begin().await.map_err(internal)?;
+    let result = txn.execute_raw(sql(db,
+        "UPDATE users SET parent_id=NULL WHERE id=? AND parent_id=?",
+        [member.into(), admin.into()],
+    )).await.map_err(internal)?;
+    if result.rows_affected() != 1 {
+        return Err((Status::Conflict, "가족 구성이 변경되었습니다. 다시 확인하세요".into()));
+    }
+    let last = txn.query_one_raw(sql(db, "SELECT id FROM users WHERE parent_id=? LIMIT 1", [admin.into()]))
+        .await.map_err(internal)?.is_none();
+    for id in [Some(member), last.then_some(admin)].into_iter().flatten() {
+        for table in ["mcp_tokens", "mcp_oauth_requests", "mcp_oauth_tokens"] {
+            let update = format!("UPDATE {table} SET family_read=FALSE WHERE user_id=? AND family_read=TRUE");
+            txn.execute_raw(sql(db, &update, [id.into()])).await.map_err(internal)?;
+        }
+    }
+    txn.commit().await.map_err(internal)?;
+    Ok(Status::NoContent)
+}
+
+#[post("/family/transfer/<id>")]
+async fn transfer(user: User, db: &State<DatabaseConnection>, id: i64) -> Result<Status, HttpError> {
+    if user.parent_id.is_some() {
+        return Err((Status::Forbidden, "가족 관리자만 관리 권한을 이전할 수 있습니다".into()));
+    }
+    let txn = db.begin().await.map_err(internal)?;
+    // 먼저 새 관리자를 최상위로 옮겨 순환 관계와 자기 참조가 생기지 않게 한다.
+    let result = txn.execute_raw(sql(db,
+        "UPDATE users SET parent_id=NULL WHERE id=? AND parent_id=?",
+        [id.into(), user.id.into()],
+    )).await.map_err(internal)?;
+    if result.rows_affected() != 1 {
+        return Err((Status::Conflict, "현재 가족 구성원에게만 이전할 수 있습니다".into()));
+    }
+    txn.execute_raw(sql(db, "UPDATE users SET parent_id=? WHERE id=? OR parent_id=?",
+        [id.into(), user.id.into(), user.id.into()])).await.map_err(internal)?;
+    txn.execute_raw(sql(db, "DELETE FROM family_invitations WHERE parent_id=?", [user.id.into()]))
+        .await.map_err(internal)?;
+    txn.commit().await.map_err(internal)?;
+    Ok(Status::NoContent)
+}
+
 pub fn routes() -> Vec<Route> {
-    routes![google, google_callback, session, logout, invite, accept, mcp_token_status, issue_mcp_token, revoke_mcp_token]
+    routes![
+        google, google_callback, session, logout, invite, accept, cancel_invitation, leave, remove_member, transfer,
+        mcp_token_status, issue_mcp_token, revoke_mcp_token,
+    ]
 }
 
 #[cfg(test)]
