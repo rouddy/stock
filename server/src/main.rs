@@ -54,6 +54,7 @@ stock-portfolio — 가족 포트폴리오 비중/목표 관리 서버
 옵션:
   --db <path>       SQLite 파일 경로 또는 MySQL URL (기본: Rocket.toml의 database_path)
   --user <email>    mcp·seed·import에 사용할 개인 원장 (생략 시 기본 원장)
+  --family-read     mcp --user 연결에서 가족 전체 수량과 요약 조회 허용
   --force           seed 시 기존 데이터를 지우고 다시 입력
   --account <num>   계좌번호 지정 (엑셀 내에 계좌번호가 없을 때 사용)
   --company <name>  증권회사 이름 지정 (자동 인식 대신 지정할 때 사용)
@@ -63,6 +64,7 @@ struct Cli {
     command: String,
     db: Option<PathBuf>,
     user: Option<String>,
+    family_read: bool,
     force: bool,
     paths: Vec<PathBuf>,
     account: Option<String>,
@@ -73,6 +75,7 @@ fn parse_cli() -> Result<Cli> {
     let mut command = None;
     let mut db = None;
     let mut user = None;
+    let mut family_read = false;
     let mut force = false;
     let mut paths = Vec::new();
     let mut account = None;
@@ -82,6 +85,7 @@ fn parse_cli() -> Result<Cli> {
         match arg.as_str() {
             "--db" => db = Some(PathBuf::from(args.next().ok_or_else(|| anyhow!("--db 뒤에 경로가 필요합니다"))?)),
             "--user" => user = Some(args.next().ok_or_else(|| anyhow!("--user 뒤에 이메일이 필요합니다"))?),
+            "--family-read" => family_read = true,
             "--force" => force = true,
             "--account" => account = Some(args.next().ok_or_else(|| anyhow!("--account 뒤에 계좌번호가 필요합니다"))?),
             "--company" => company = Some(args.next().ok_or_else(|| anyhow!("--company 뒤에 회사명이 필요합니다"))?),
@@ -95,6 +99,7 @@ fn parse_cli() -> Result<Cli> {
         command: command.unwrap_or_else(|| "serve".into()),
         db,
         user,
+        family_read,
         force,
         paths,
         account,
@@ -118,6 +123,9 @@ async fn holding_count(db: &PortfolioDb) -> Result<u64> {
 async fn run(cli: Cli) -> Result<()> {
     if cli.user.is_some() && !matches!(cli.command.as_str(), "mcp" | "seed" | "import" | "import-xlsx") {
         bail!("--user는 mcp, seed, import에서 사용할 수 있습니다");
+    }
+    if cli.family_read && (cli.command != "mcp" || cli.user.is_none()) {
+        bail!("--family-read는 mcp --user <email>과 함께 사용하세요");
     }
     match cli.command.as_str() {
         "help" => {
@@ -148,7 +156,7 @@ async fn run(cli: Cli) -> Result<()> {
             let db = config.database_path.connect().await?;
             eprintln!("[db] {}", config.database_path);
             let store = family::open_cli(&config, db, cli.user.as_deref()).await?;
-            mcp::run_stdio(&store.db, &store.kb).await
+            mcp::run_stdio(&store.db, &store.kb, cli.family_read).await
         }
         "seed" => {
             let (_, config) = load_config(cli.db)?;

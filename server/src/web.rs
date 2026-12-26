@@ -432,7 +432,7 @@ async fn save_stocks_allocation(db: Scope, data: Data<'_>) -> JsonApiResult {
 
 // ───────────────────────── MCP (Streamable HTTP) ─────────────────────────
 
-struct McpAccess(auth::User);
+struct McpAccess(auth::McpIdentity);
 
 struct ServerFileAccess;
 
@@ -659,8 +659,11 @@ async fn mcp_post(
         Ok(_) => return McpResponse::Error(Status::PayloadTooLarge, "request body too large".into()),
         Err(e) => return McpResponse::Error(Status::BadRequest, e.to_string()),
     };
-    let store = stores.open(&access.0).await;
-    let transport = mcp::Transport::Http { oauth: mcp_oauth::issuer(cfg).is_some() };
+    let store = stores.open(&access.0.user).await;
+    let transport = mcp::Transport::Http {
+        oauth: mcp_oauth::issuer(cfg).is_some(),
+        family_read: access.0.family_read,
+    };
     match mcp::handle_raw(&store.db, Some(&store.kb), &body, transport).await {
         Some(json) => McpResponse::Json(json),
         None => McpResponse::Accepted,

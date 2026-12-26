@@ -503,3 +503,84 @@ async fn login_state_logout_and_anonymous_access() {
         Status::Unauthorized
     );
 }
+
+async fn issue_mcp(client: &Client, who: &Session, family_read: bool) -> String {
+    let path = if family_read { "/api/auth/mcp-token?family_read=true" } else { "/api/auth/mcp-token" };
+    let res = client.post(path).cookie(who.clone()).dispatch().await;
+    assert_eq!(res.status(), Status::Ok);
+    let body = res.into_json::<Value>().await.unwrap();
+    assert_eq!(body["family_read"], family_read);
+    body["token"].as_str().unwrap().to_owned()
+}
+
+async fn mcp_request(client: &Client, token: &str, method: &str, params: Value) -> Value {
+    let res = client.post("/mcp")
+        .header(Header::new("Authorization", format!("Bearer {token}")))
+        .body(json!({"jsonrpc":"2.0","id":1,"method":method,"params":params}).to_string())
+        .dispatch().await;
+    assert_eq!(res.status(), Status::Ok);
+    res.into_json::<Value>().await.unwrap()["result"].clone()
+}
+
+async fn mcp_data(client: &Client, token: &str, name: &str) -> Value {
+    let result = mcp_request(client, token, "tools/call", json!({"name":name})).await;
+    assert_eq!(result["isError"], false, "{result}");
+    serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap()
+}
+
+#[tokio::test]
+async fn mcp_family_reads_are_opt_in_and_omit_accounts_and_private_strategy() {
+    let (client, _dir, admin) = test_client(false).await;
+    let member = login(&client, "member", "member@example.com").await;
+    join(&client, &admin, &member).await;
+    for (who, units, theme) in [(&admin, 1.5, "관리자 분류"), (&member, 2.25, "구성원 분류")] {
+        save(&client, who, "/api/accounts", json!({"accounts":[
+            {"company":"개인 증권사","account_number":"private-account","account_type":"isa"}
+        ]}), "personal").await;
+        save(&client, who, "/api/allocation/sectors", json!({"upsert":[{"name":theme,"target_weight":100}]}), "personal").await;
+        save(&client, who, "/api/holdings", json!({"holdings":[
+            {"name":"공통","symbol":"AAA","quantity":units,"price":100,"asset_class":"equity","sector":theme,
+             "account_id":1,"note":"개인 종목 메모"}
+        ]}), "personal").await;
+    }
+    save(&client, &admin, "/api/holdings", json!({"holdings":[
+        {"name":"독자 보유","symbol":"BBB","quantity":2,"price":100,"asset_class":"equity","sector":"관리자 분류"},
+        {"name":"수량 미상","symbol":"CCC","market_value":50,"asset_class":"equity"}
+    ]}), "personal").await;
+    save(&client, &member, "/api/holdings", json!({"holdings":[
+        {"name":"수량 미상","symbol":"CCC","quantity":3,"price":5,"asset_class":"equity"}
+    ]}), "personal").await;
+    let token = issue_mcp(&client, &member, false).await;
+    let tools = mcp_request(&client, &token, "tools/list", json!({})).await;
+    for name in ["list_family_positions", "get_family_portfolio_summary"] {
+        assert!(!tools["tools"].as_array().unwrap().iter().any(|tool| tool["name"] == name));
+        let blocked = mcp_request(&client, &token, "tools/call", json!({"name":name})).await;
+        assert_eq!(blocked["isError"], true);
+    }
+    let token = issue_mcp(&client, &member, true).await;
+    let mine = mcp_data(&client, &token, "list_my_positions").await;
+    assert_eq!(mine["count"], 2);
+    assert_eq!(mine["positions"][0]["quantity"], 2.25);
+    let family = mcp_data(&client, &token, "list_family_positions").await;
+    assert_eq!(family["scope"], "family");
+    assert_eq!(family["member_count"], 2);
+    assert_eq!(family["count"], 3);
+    let rows = &family["positions"];
+    assert_eq!(rows[0]["quantity"], 3.75);
+    assert_eq!(rows[0]["my_quantity"], 2.25);
+    assert_eq!(rows[1]["my_quantity"], 0.0);
+    assert_eq!(rows[2]["quantity"], Value::Null);
+    assert_eq!(rows[2]["known_quantity"], 3.0);
+    assert_eq!(rows[2]["quantity_complete"], false);
+    assert_eq!(rows[2]["my_quantity"], 3.0);
+    let summary = mcp_data(&client, &token, "get_family_portfolio_summary").await;
+    assert_eq!(summary["total_value"], 640.0);
+    assert_eq!(summary["sectors"][0]["name"], "구성원 분류");
+    assert_eq!(summary["sectors"][0]["current_value"], 375.0);
+    for data in [family, summary] {
+        for forbidden in ["@example.com", "private-account", "개인 증권사", "개인 종목 메모", "관리자 분류"] {
+            assert!(!data.to_string().contains(forbidden), "{data}");
+        }
+    }
+    assert_eq!(mcp_data(&client, &token, "get_portfolio_summary").await["total_value"], 240.0);
+}

@@ -2266,7 +2266,7 @@ mod tests {
             .unwrap()
             .try_get_by_index(0)
             .unwrap();
-        assert_eq!(ver, 15);
+        assert_eq!(ver, 16);
 
         let accounts = model::load_accounts(&db).await.unwrap();
         assert_eq!(accounts.len(), 2);

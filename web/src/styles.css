@@ -1485,3 +1485,7 @@ tr.row-unclassified td:first-child {
 }
 .notes-preview { min-width: 0; overflow-wrap: anywhere; }
 .philosophy-editor .integration-fields { grid-template-columns: repeat(auto-fit, minmax(min(100%, 14rem), 1fr)); }
+
+.kb-connection .token-permission { display: flex; align-items: start; }
+.kb-connection .token-permission input { width: auto; margin: 4px 0 0; }
+.token-permission + .card-sub { margin: 6px 0 14px; }

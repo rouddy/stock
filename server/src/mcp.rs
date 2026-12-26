@@ -45,8 +45,16 @@ fn error_response(id: Value, code: i64, message: &str) -> Value {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Transport {
-    Http { oauth: bool },
-    Stdio,
+    Http { oauth: bool, family_read: bool },
+    Stdio { family_read: bool },
+}
+
+impl Transport {
+    fn family_read(self) -> bool {
+        match self {
+            Self::Http { family_read, .. } | Self::Stdio { family_read } => family_read,
+        }
+    }
 }
 
 const LOCAL_XLSX_TOOL: &str = "import_holdings_xlsx";
@@ -112,6 +120,13 @@ fn initialize(params: &Value, transport: Transport) -> Value {
     let version = requested
         .filter(|v| SUPPORTED_PROTOCOL_VERSIONS.contains(v))
         .unwrap_or(SUPPORTED_PROTOCOL_VERSIONS[0]);
+    let mut instructions = INSTRUCTIONS.to_owned();
+    if matches!(transport, Transport::Stdio { .. }) {
+        instructions.push_str("\n- 등록된 계좌의 잔고는 import_holdings_xlsx로 동기화할 수 있습니다. 먼저 dry_run: true로 확인하세요.");
+    }
+    if transport.family_read() {
+        instructions.push_str("\n- 본인을 포함한 가족 전체 수량은 list_family_positions, 내 전략 기준 가족 현황은 get_family_portfolio_summary를 사용하세요. 가족 도구는 읽기 전용입니다.");
+    }
     json!({
         "protocolVersion": version,
         "capabilities": { "tools": { "listChanged": false }, "prompts": { "listChanged": false } },
@@ -120,11 +135,7 @@ fn initialize(params: &Value, transport: Transport) -> Value {
             "title": "가족 포트폴리오",
             "version": env!("CARGO_PKG_VERSION"),
         },
-        "instructions": if transport == Transport::Stdio {
-            format!("{INSTRUCTIONS}\n- 등록된 계좌의 잔고는 import_holdings_xlsx로 동기화할 수 있습니다. 먼저 dry_run: true로 확인하세요.")
-        } else {
-            INSTRUCTIONS.to_owned()
-        },
+        "instructions": instructions,
     })
 }
 
@@ -221,6 +232,20 @@ async fn run_tool(db: &PortfolioDb, kb: Option<&Kb>, name: &str, args: Value, tr
         }
         "get_portfolio_summary" => get_portfolio_summary(db).await,
         "list_stocks" => list_stocks(db, args).await,
+        "list_family_positions" | "get_family_portfolio_summary" => async {
+            if !transport.family_read() {
+                bail!("이 연결에는 가족 조회 권한이 없습니다. 가족 조회를 허용해 다시 연결하세요");
+            }
+            let (portfolio, count) = crate::family::snapshot(db).await?;
+            if name == "list_family_positions" {
+                positions(&portfolio, args, "family", count)
+            } else {
+                if args != json!({}) {
+                    bail!("가족 요약에는 인자를 지정할 수 없습니다");
+                }
+                Ok(family_summary(&portfolio, count))
+            }
+        }.await,
         "list_my_positions" => async {
             positions(&model::load_snapshot(db).await?, args, "personal", 1)
         }.await,
@@ -230,7 +255,7 @@ async fn run_tool(db: &PortfolioDb, kb: Option<&Kb>, name: &str, args: Value, tr
         "list_accounts" => list_accounts(db).await,
         "upsert_stocks" => upsert_stocks(db, args).await,
         "delete_stocks" => delete_stocks(db, args).await,
-        LOCAL_XLSX_TOOL if transport == Transport::Stdio => import_holdings_xlsx(db, args).await,
+        LOCAL_XLSX_TOOL if matches!(transport, Transport::Stdio { .. }) => import_holdings_xlsx(db, args).await,
         "upsert_asset_classes" => upsert_asset_classes(db, args).await,
         "upsert_sectors" => upsert_sectors(db, args).await,
         "upsert_sector_groups" => upsert_sector_groups(db, args).await,
@@ -258,6 +283,25 @@ async fn list_stocks(db: &PortfolioDb, args: Value) -> Result<Value> {
         "total_value_krw": total,
         "stocks": views
     }))
+}
+
+/// 가족 도구에 허용한 합산 필드만 내보낸다. 특히 계좌, 소유자, 개별 잔고 ID는 제외한다.
+fn family_summary(portfolio: &model::Portfolio, member_count: usize) -> Value {
+    let s = summary::compute(portfolio);
+    let top: Vec<_> = s.top_holdings.iter().map(|item| json!({
+        "name":item.name, "sector_allocations":item.sector_allocations,
+        "weight":item.weight, "value_krw":item.value_krw,
+    })).collect();
+    json!({
+        "scope":"family", "strategy_basis":"personal", "member_count":member_count,
+        "total_value":s.total_value, "equity_value":s.equity_value,
+        "holding_count":s.holding_count, "held_stock_count":s.stock_count - s.unheld_stock_count,
+        "asset_classes":s.asset_classes, "asset_class_target_sum":s.asset_class_target_sum,
+        "sectors":s.sectors, "sector_groups":s.sector_groups, "sector_target_sum":s.sector_target_sum,
+        "unclassified_equity_value":s.unclassified_equity_value, "unclassified_value":s.unclassified_value,
+        "sector_coverage":s.sector_coverage, "unclassified_stock_count":s.unclassified_stock_count,
+        "top_holdings":top, "alerts":s.alerts,
+    })
 }
 
 fn positions(p: &model::Portfolio, args: Value, scope: &str, member_count: usize) -> Result<Value> {
@@ -672,7 +716,17 @@ fn tool_definitions(transport: Transport) -> Vec<Value> {
             "annotations": write(false, true),
         }),
     ];
-    if let Transport::Http { oauth } = transport {
+    if transport.family_read() {
+        tools.push(positions_tool("list_family_positions", "본인을 포함한 가족 전체 보유 종목별 합산 수량 조회"));
+        tools.push(json!({
+            "name":"get_family_portfolio_summary",
+            "title":"내 전략 기준 가족 전체 현황 요약",
+            "description":"본인을 포함한 가족 잔고를 원장별 환율로 환산하고 내 자산군·섹터·목표 기준으로 요약한다. 계좌번호, 이메일, 타인의 전략과 메모는 제공하지 않는다.",
+            "inputSchema":{"type":"object","additionalProperties":false,"properties":{}},
+            "annotations":read_only(),
+        }));
+    }
+    if let Transport::Http { oauth, .. } = transport {
         tools.retain(|tool| tool["name"] != LOCAL_XLSX_TOOL);
         if oauth {
             let schemes = json!([{ "type": "oauth2", "scopes": [crate::mcp_oauth::SCOPE] }]);
@@ -689,7 +743,7 @@ fn tool_definitions(transport: Transport) -> Vec<Value> {
 
 /// 표준 입력에서 줄 단위 JSON-RPC 메시지를 읽고 표준 출력으로 응답한다.
 /// stdout에는 MCP 메시지만 써야 하므로 로그는 stderr로 보낸다.
-pub async fn run_stdio(db: &PortfolioDb, kb: &Kb) -> Result<()> {
+pub async fn run_stdio(db: &PortfolioDb, kb: &Kb, family_read: bool) -> Result<()> {
     eprintln!("[stock-portfolio] MCP stdio 서버 시작");
     let mut lines = BufReader::new(tokio::io::stdin()).lines();
     let mut stdout = tokio::io::stdout();
@@ -697,7 +751,7 @@ pub async fn run_stdio(db: &PortfolioDb, kb: &Kb) -> Result<()> {
         if line.trim().is_empty() {
             continue;
         }
-        if let Some(response) = handle_raw(db, Some(kb), &line, Transport::Stdio).await {
+        if let Some(response) = handle_raw(db, Some(kb), &line, Transport::Stdio { family_read }).await {
             stdout.write_all(response.as_bytes()).await?;
             stdout.write_all(b"\n").await?;
             stdout.flush().await?;
@@ -712,7 +766,7 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     async fn rpc(db: &PortfolioDb, req: Value) -> Value {
-        let raw = handle_raw(db, None, &req.to_string(), Transport::Stdio).await.expect("응답 필요");
+        let raw = handle_raw(db, None, &req.to_string(), Transport::Stdio { family_read: false }).await.expect("응답 필요");
         serde_json::from_str(&raw).unwrap()
     }
 
@@ -732,7 +786,7 @@ mod tests {
 
         let params = json!({"name":"find_sector_etfs","arguments":{"sector":" ai "}});
         let request = |params: Value| json!({"jsonrpc":"2.0","id":3,"method":"prompts/get","params":params});
-        for transport in [Transport::Stdio, Transport::Http { oauth: false }, Transport::Http { oauth: true }] {
+        for transport in [Transport::Stdio { family_read: false }, Transport::Http { oauth: false, family_read: false }, Transport::Http { oauth: true, family_read: true }] {
             let messages = json!([
                 {"jsonrpc":"2.0","id":1,"method":"initialize"},
                 {"jsonrpc":"2.0","id":2,"method":"prompts/list"},

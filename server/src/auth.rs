@@ -94,37 +94,54 @@ pub(crate) fn hash(value: &str) -> String {
     URL_SAFE_NO_PAD.encode(digest::digest(&digest::SHA256, value.as_bytes()))
 }
 
-pub async fn mcp_user(db: &DatabaseConnection, token: &str) -> Result<Option<User>> {
+/// 로그인 세션과 별도로 각 MCP 연결 승인 시 선택한 권한을 사용한다.
+pub struct McpIdentity {
+    pub user: User,
+    pub family_read: bool,
+}
+
+impl McpIdentity {
+    pub fn from_row(row: QueryResult) -> Result<Self> {
+        Ok(Self {
+            family_read: row.try_get("", "family_read")?,
+            user: User::from_row(row)?,
+        })
+    }
+}
+
+pub async fn mcp_user(db: &DatabaseConnection, token: &str) -> Result<Option<McpIdentity>> {
     db.query_one_raw(sql(db,
-        "SELECT u.*,p.id AS portfolio_id FROM mcp_tokens t JOIN users u ON u.id=t.user_id
+        "SELECT u.*,p.id AS portfolio_id,t.family_read FROM mcp_tokens t JOIN users u ON u.id=t.user_id
          JOIN portfolios p ON p.user_id=u.id WHERE t.token_hash=?",
         [hash(token).into()],
     ))
     .await?
-    .map(User::from_row)
+    .map(McpIdentity::from_row)
     .transpose()
 }
 
 #[get("/auth/mcp-token")]
 async fn mcp_token_status(user: User, db: &State<DatabaseConnection>) -> Result<Json<Value>, HttpError> {
     let row = db.query_one_raw(sql(db,
-        "SELECT created_at FROM mcp_tokens WHERE user_id=?",
+        "SELECT created_at, family_read FROM mcp_tokens WHERE user_id=?",
         [user.id.into()],
     )).await.map_err(internal)?;
-    let created_at = row.map(|row| row.try_get_by_index::<String>(0)).transpose().map_err(internal)?;
-    Ok(Json(json!({ "created_at": created_at })))
+    let created_at = row.as_ref().map(|r| r.try_get::<String>("", "created_at")).transpose().map_err(internal)?;
+    let family_read = row.map(|r| r.try_get::<bool>("", "family_read")).transpose().map_err(internal)?.unwrap_or(false);
+    Ok(Json(json!({ "created_at": created_at, "family_read": family_read })))
 }
 
-#[post("/auth/mcp-token")]
-async fn issue_mcp_token(user: User, db: &State<DatabaseConnection>) -> Result<Json<Value>, HttpError> {
+#[post("/auth/mcp-token?<family_read>")]
+async fn issue_mcp_token(user: User, db: &State<DatabaseConnection>, family_read: Option<bool>) -> Result<Json<Value>, HttpError> {
+    let family_read = family_read.unwrap_or(false);
     let token = format!("stock_{}", random().map_err(internal)?);
     let created_at = crate::ops::now();
     let txn = db.begin().await.map_err(internal)?;
     txn.execute_raw(sql(db, "DELETE FROM mcp_tokens WHERE user_id=?", [user.id.into()])).await.map_err(internal)?;
-    txn.execute_raw(sql(db, "INSERT INTO mcp_tokens (user_id,token_hash,created_at) VALUES (?,?,?)",
-        [user.id.into(), hash(&token).into(), created_at.clone().into()])).await.map_err(internal)?;
+    txn.execute_raw(sql(db, "INSERT INTO mcp_tokens (user_id,token_hash,created_at,family_read) VALUES (?,?,?,?)",
+        [user.id.into(), hash(&token).into(), created_at.clone().into(), family_read.into()])).await.map_err(internal)?;
     txn.commit().await.map_err(internal)?;
-    Ok(Json(json!({ "token": token, "created_at": created_at })))
+    Ok(Json(json!({ "token": token, "created_at": created_at, "family_read": family_read })))
 }
 
 #[delete("/auth/mcp-token")]
