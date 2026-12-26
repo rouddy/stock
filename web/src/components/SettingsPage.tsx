@@ -1169,9 +1169,10 @@ function StockAllocationEditor({
   }, [stocks, edits, sectorIdByName, validAssetClassCodes])
 
   const isDirty = changedRows.length > 0
+  const newStockDirty = !!(newName || newSymbol || newNote || newTargetWeight || newAllocations.length || newAssetClass !== EQUITY)
   useEffect(() => {
-    onDirtyChange(isDirty)
-  }, [isDirty, onDirtyChange])
+    onDirtyChange(isDirty || newStockDirty)
+  }, [isDirty, newStockDirty, onDirtyChange])
 
   const sectorChangedRows = useMemo(() => changedRows.filter((r) => r.sectorChanged), [changedRows])
   const hasExistingSectorChange = useMemo(
@@ -1341,6 +1342,16 @@ function StockAllocationEditor({
     }
   }
 
+  function resetNewStock() {
+    setNewName('')
+    setNewSymbol('')
+    setNewAssetClass(EQUITY)
+    setNewAllocations([])
+    setNewTargetWeight('')
+    setNewNote('')
+    setShowAddForm(false)
+  }
+
   const handleAddMonitoredStock = async (e: React.FormEvent) => {
     e.preventDefault()
     setError(null)
@@ -1374,13 +1385,7 @@ function StockAllocationEditor({
           note: newNote.trim() || null,
         },
       ])
-      setNewName('')
-      setNewSymbol('')
-      setNewAssetClass(EQUITY)
-      setNewAllocations([])
-      setNewTargetWeight('')
-      setNewNote('')
-      setShowAddForm(false)
+      resetNewStock()
       await onSaved()
       setNotice({ text: `모니터링 종목 '${trimmedName}'을(를) 등록했습니다.`, warnings: res.warnings })
     } catch (err) {
@@ -1466,9 +1471,13 @@ function StockAllocationEditor({
             <button
               type="button"
               className={`button sm ${showAddForm ? 'primary' : ''}`}
-              onClick={() => setShowAddForm((v) => !v)}
+              disabled={adding}
+              onClick={() => {
+                if (!showAddForm) setShowAddForm(true)
+                else if (!newStockDirty || window.confirm('입력 중인 종목 정보를 지울까요?')) resetNewStock()
+              }}
             >
-              {showAddForm ? '추가 닫기' : '+ 모니터링 종목 추가'}
+              {showAddForm ? '추가 취소' : '+ 모니터링 종목 추가'}
             </button>
             {isDirty && <span className="chip strategy">{changedRows.length}건 변경됨</span>}
           </div>
@@ -2025,7 +2034,7 @@ export function SettingsPage({
         <Integrations onDirtyChange={setDirtyIntegrations} onSaved={onSaved} />
       </div>}
       {activeTab === 'mcp' && <div role="tabpanel" id="panel-mcp" aria-labelledby="tab-mcp">
-        <McpToken />
+        <McpToken key={memberIds.join(',')} />
       </div>}
     </div>
   )

@@ -11,11 +11,12 @@ const ACCOUNT_TYPES: Record<AccountCreatePayload['account_type'], string> = {
   gold: '금거래',
 }
 
-export function AccountsPage({ accounts, unassignedValue, view, onSaved }: {
+export function AccountsPage({ accounts, unassignedValue, view, onSaved, onDirtyChange }: {
   accounts: AccountView[]
   unassignedValue: number
   view: PortfolioView
   onSaved: () => Promise<void>
+  onDirtyChange: (dirty: boolean) => void
 }) {
   const [companyFilter, setCompanyFilter] = useState('')
   const [showForm, setShowForm] = useState(false)
@@ -45,6 +46,7 @@ export function AccountsPage({ accounts, unassignedValue, view, onSaved }: {
     try {
       await api.createAccount({ company, account_number: accountNumber, account_type: accountType })
       setShowForm(false)
+      onDirtyChange(false)
       setCompanyFilter('')
       setMessage('계좌를 추가했습니다.')
       await onSaved()
@@ -81,7 +83,11 @@ export function AccountsPage({ accounts, unassignedValue, view, onSaved }: {
       <button type="button" className="button primary" disabled={busy} onClick={() => setShowForm(true)}>계좌 추가</button>
     )}>
       {showForm && (
-        <form className="filters account-form" aria-label="새 계좌" onSubmit={addAccount}>
+        <form className="filters account-form" aria-label="새 계좌" onSubmit={addAccount}
+          onChange={event => {
+            const form = new FormData(event.currentTarget)
+            onDirtyChange(!!form.get('company') || !!form.get('account_number') || form.get('account_type') !== 'general')
+          }}>
           <label>증권회사
             <input name="company" list="account-companies" required disabled={busy} autoFocus />
             <datalist id="account-companies">
@@ -95,7 +101,7 @@ export function AccountsPage({ accounts, unassignedValue, view, onSaved }: {
             </select>
           </label>
           <button type="submit" className="button primary" disabled={busy}>{busy ? '저장 중…' : '추가'}</button>
-          <button type="button" className="button" disabled={busy} onClick={() => { setShowForm(false); setError('') }}>취소</button>
+          <button type="button" className="button" disabled={busy} onClick={() => { setShowForm(false); onDirtyChange(false); setError('') }}>취소</button>
         </form>
       )}
       {error && <p className="error-banner" role="alert">{error}</p>}
