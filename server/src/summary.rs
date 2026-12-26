@@ -2,7 +2,7 @@
 //!
 //! 모든 금액은 KRW(원 단위 반올림), 비중은 %(소수 둘째 자리 반올림)로 내보낸다.
 //! 섹터 목표 금액은 문서의 공식을 따른다:
-//!   가족 전체 평가액 × 위험자산 목표 비중 × 해당 섹터 목표 비중
+//!   조회 범위 전체 평가액 × 위험자산 목표 비중 × 해당 섹터 목표 비중
 
 use std::collections::{BTreeMap, HashMap};
 
@@ -123,13 +123,13 @@ pub struct StockView {
     pub accounts: Vec<String>,
     /// 합산 원화 평가액 (미보유면 0)
     pub value_krw: f64,
-    /// 가족 전체 대비 현재 비중(%)
+    /// 조회 범위 전체 대비 현재 비중(%)
     pub weight: f64,
     /// 주식 위험자산 내 비중(%) — equity 자산군만
     pub weight_in_equity: Option<f64>,
-    /// Level 3 종목 목표 비중 (가족 전체 대비 %)
+    /// Level 3 종목 목표 비중 (조회 범위 전체 대비 %)
     pub target_weight: Option<f64>,
-    /// 종목 목표 금액 (= 가족 전체 × 종목 목표 비중)
+    /// 종목 목표 금액 (= 조회 범위 전체 × 종목 목표 비중)
     pub target_value: Option<f64>,
     /// 목표 금액 − 현재 평가액 (양수면 부족/매수 여력, 음수면 초과)
     pub gap_value: Option<f64>,
@@ -168,11 +168,11 @@ pub struct HoldingView {
     pub market_value: f64,
     pub fx_rate: f64,
     pub value_krw: f64,
-    /// 가족 전체 대비 비중(%)
+    /// 조회 범위 전체 대비 비중(%)
     pub weight: f64,
     /// 주식 위험자산 내 비중(%) — equity 자산군만
     pub weight_in_equity: Option<f64>,
-    /// 소속 종목의 목표 비중 (가족 전체 대비 %)
+    /// 소속 종목의 목표 비중 (조회 범위 전체 대비 %)
     pub target_weight: Option<f64>,
     /// 소속 종목 합산 비중 − 종목 목표 비중 (%p)
     pub diff_pp: Option<f64>,
@@ -252,7 +252,7 @@ pub struct SectorView {
     pub weight_in_total: f64,
     /// 위험자산 내 목표(%)
     pub target_weight: f64,
-    /// 가족 전체 기준 목표(%) = 위험자산 목표 × 섹터 목표
+    /// 조회 범위 전체 기준 목표(%) = 위험자산 목표 × 섹터 목표
     pub target_weight_in_total: f64,
     pub target_value: f64,
     pub gap_value: f64,
@@ -291,7 +291,7 @@ pub struct AccountView {
     pub account: Account,
     pub holding_count: i64,
     pub value: f64,
-    /// 가족 전체 대비 비중(%)
+    /// 조회 범위 전체 대비 비중(%)
     pub weight: f64,
 }
 
@@ -376,7 +376,7 @@ pub(crate) fn value_krw(p: &Portfolio, h: &Holding) -> f64 {
     h.market_value * h.member_fx.or_else(|| p.fx(&h.currency)).unwrap_or(0.0)
 }
 
-fn holding_is_nonzero(h: &Holding) -> bool {
+pub(crate) fn holding_is_nonzero(h: &Holding) -> bool {
     h.market_value.abs() > EPS || h.quantity.is_some_and(|q| q.abs() > EPS)
 }
 

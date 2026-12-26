@@ -28,7 +28,7 @@ pub struct Settings {
     pub valuation_date: Option<String>,
     /// 자산배분 전략 개정일 (YYYY-MM-DD)
     pub strategy_revised_at: Option<String>,
-    /// 단일 종목 가족 전체 비중 상한(%)
+    /// 조회 범위 전체 대비 단일 종목 비중 상한(%)
     pub single_holding_max_weight: f64,
     /// 종목 목표 대비 초과 시 신규 매수 중단 검토(%p)
     pub holding_buy_stop_pp: f64,
@@ -77,7 +77,7 @@ impl From<fx_rate::Model> for FxRate {
 pub struct AssetClass {
     pub code: String,
     pub name: String,
-    /// 가족 전체 대비 목표(%)
+    /// 조회 범위 전체 대비 목표(%)
     pub target_weight: f64,
     /// 허용 범위(%p). 없으면 settings.rebalance_band_pp
     pub tolerance_pp: Option<f64>,

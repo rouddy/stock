@@ -506,6 +506,11 @@ async fn remove_member(user: User, db: &State<DatabaseConnection>, id: i64) -> R
 /// 잔고와 투자 전략은 보존한다. 소속이 끝난 연결에서 새 가족을 자동 조회하지 않도록 한다.
 async fn detach(db: &DatabaseConnection, admin: i64, member: i64) -> Result<Status, HttpError> {
     let txn = db.begin().await.map_err(internal)?;
+    // 같은 가족의 동시 탈퇴와 공유본 저장을 직렬화한다. 공유 시 begin_write도 같은 원장 행을 잠근다.
+    for id in [admin, member] {
+        txn.execute_raw(sql(db, "UPDATE portfolios SET id=id WHERE user_id=?", [id.into()]))
+            .await.map_err(internal)?;
+    }
     let result = txn.execute_raw(sql(db,
         "UPDATE users SET parent_id=NULL WHERE id=? AND parent_id=?",
         [member.into(), admin.into()],

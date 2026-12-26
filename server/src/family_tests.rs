@@ -390,7 +390,7 @@ async fn classification_is_private_and_keeps_the_full_equity_denominator() {
             {"name":"비공개 관심종목","symbol":"WATCH","asset_class":"equity"}
         ]}), "personal").await;
         save(&client, who, "/api/holdings",
-            json!({"holdings":[{"stock_id":1,"market_value":100}]}), "personal").await;
+            json!({"holdings":[{"stock_id":1,"market_value":100},{"stock_id":2,"market_value":0,"quantity":0}]}), "personal").await;
     }
     let combined = dashboard(&client, &viewer, "combined").await;
     let stocks = combined["stocks"].as_array().unwrap();

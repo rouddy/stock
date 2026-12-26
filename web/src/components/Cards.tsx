@@ -259,7 +259,7 @@ export function SectorCard({ s, view }: { s: Summary; view: PortfolioView }) {
                 <th className="num">목표</th>
                 <th className="num">상한</th>
                 <th className="num">포트폴리오 전체</th>
-                <th className="num">가족 목표</th>
+                <th className="num">전체 기준 목표</th>
                 <th className="num">목표 금액</th>
                 <th className="num">목표까지</th>
                 <th>상태</th>

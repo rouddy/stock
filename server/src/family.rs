@@ -176,6 +176,7 @@ pub async fn combined_in_txn(db: &PortfolioDb<DatabaseTransaction>) -> Result<(P
     let me = family.iter().find(|u| u.portfolio_id == db.id).context("사용자와 연결된 원장이 필요합니다")?;
     let mut combined = model::load_with_classifications(db).await?;
     if family.len() > 1 {
+        combined.holdings.retain(crate::summary::holding_is_nonzero);
         for account in &mut combined.accounts {
             account.portfolio_owner = Some(me.email.clone());
         }
@@ -239,6 +240,10 @@ async fn append_member(combined: &mut Portfolio, user: &User, conn: &DatabaseTra
     let mut ids = HashMap::new();
     for row in holdings {
         let mut h = model::Holding::from(row);
+        // 잔고가 0인 과거 행을 가족의 미보유 관심 종목으로 노출하지 않는다.
+        if !crate::summary::holding_is_nonzero(&h) {
+            continue;
+        }
         let id = if let Some(&id) = ids.get(&h.stock_id) {
             id
         } else {
