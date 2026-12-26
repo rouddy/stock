@@ -333,6 +333,7 @@ async fn check_family(client: Client, parent: Session) {
     );
     save(&client, &parent, "/api/allocation/stocks", allocation, "combined").await;
     let combined = dashboard(&client, &parent, "combined").await;
+    assert_eq!(dashboard(&client, &parent, "personal").await["stocks"].as_array().unwrap().len(), 1);
     assert_eq!(combined["stocks"][1]["targetWeight"], 18.0);
     assert_eq!(combined["stocks"][1]["sector"], "통합 기술");
     let private = dashboard(&client, &child, "personal").await;
@@ -354,6 +355,68 @@ async fn check_family(client: Client, parent: Session) {
     let private = dashboard(&client, &child, "personal").await;
     let again = login(&client, "child", "child@example.com").await;
     assert_eq!(private, dashboard(&client, &again, "personal").await);
+}
+
+async fn session_info(client: &Client, who: &Session) -> Value {
+    client.get("/api/auth/session").cookie(who.clone()).dispatch().await.into_json().await.unwrap()
+}
+
+async fn join(client: &Client, admin: &Session, member: &Session) {
+    let email = session_info(client, member).await["user"]["email"].clone();
+    let (status, body) = post(client, admin, "/api/family/invitations", json!({"email":email}), "personal").await;
+    assert_eq!(status, Status::Created, "{body}");
+    let id = session_info(client, member).await["invitations"][0]["id"].as_i64().unwrap();
+    let url = format!("/api/family/invitations/{id}/accept");
+    assert_eq!(post(client, member, &url, json!({}), "personal").await.0, Status::NoContent);
+}
+
+#[tokio::test]
+async fn classification_is_private_and_keeps_the_full_equity_denominator() {
+    let (client, _dir, admin) = test_client(false).await;
+    let viewer = login(&client, "viewer", "viewer@example.com").await;
+    let sibling = login(&client, "sibling", "sibling@example.com").await;
+    join(&client, &admin, &viewer).await;
+    join(&client, &admin, &sibling).await;
+    for who in [&viewer, &admin, &sibling] {
+        save(&client, who, "/api/allocation/sectors",
+            json!({"upsert":[{"name":"기술","target_weight":100}]}), "personal").await;
+    }
+    for who in [&admin, &sibling] {
+        save(&client, who, "/api/stocks", json!({"stocks":[
+            {"name":"공통","symbol":"XYZ","asset_class":"equity","sector":"기술","target_weight":15,
+             "note":"비공개 메모","strategy_tags":["비공개"]},
+            {"name":"비공개 관심종목","symbol":"WATCH","asset_class":"equity"}
+        ]}), "personal").await;
+        save(&client, who, "/api/holdings",
+            json!({"holdings":[{"stock_id":1,"market_value":100}]}), "personal").await;
+    }
+    let combined = dashboard(&client, &viewer, "combined").await;
+    let stocks = combined["stocks"].as_array().unwrap();
+    assert_eq!(stocks.len(), 1);
+    assert_eq!(stocks[0]["valueKrw"], 200.0);
+    for field in ["note","sector","targetWeight"] {
+        assert!(stocks[0][field].is_null());
+    }
+    assert_eq!(stocks[0]["strategyTags"], json!([]));
+    let id = &stocks[0]["id"];
+    let classify = json!({"stocks":[{"id":id,"asset_class":"equity","target_weight":45,
+        "sector_allocations":[{"sector":"기술","weight":75}],"sector_change_reason":"내 기준으로 분류"}]});
+    assert_eq!(post(&client, &viewer, "/api/allocation/stocks", classify.clone(), "personal").await.0, Status::BadRequest);
+    save(&client, &viewer, "/api/allocation/stocks", classify.clone(), "combined").await;
+    assert_eq!(post(&client, &viewer, "/api/allocation/stocks", classify, "combined").await.0, Status::BadRequest);
+    let q = json!({"query":"{ summary { sectorCoverage unclassifiedValue unclassifiedStockCount equityValue sectors { weightInEquity } } }"});
+    let (_, body) = post(&client, &viewer, "/api/graphql", q, "combined").await;
+    assert_eq!(body["data"]["summary"], json!({"sectorCoverage":75.0,"unclassifiedValue":50.0,
+        "unclassifiedStockCount":1,"equityValue":200.0,"sectors":[{"weightInEquity":75.0}]}));
+    assert_eq!(dashboard(&client, &viewer, "personal").await["stocks"], json!([]));
+    assert_eq!(dashboard(&client, &admin, "combined").await["stocks"][0]["targetWeight"], 15.0);
+    // 본인이 나중에 매수하면 분류를 그대로 활용하고, 한 종목으로 합산한다.
+    save(&client, &viewer, "/api/holdings", json!({"holdings":[
+        {"name":"공통","symbol":"XYZ","market_value":50}]}), "personal").await;
+    let private = dashboard(&client, &viewer, "personal").await;
+    assert_eq!(private["stocks"][0]["sector"], "기술");
+    assert_eq!(private["stocks"][0]["valueKrw"], 50.0);
+    assert_eq!(dashboard(&client, &viewer, "combined").await["stocks"][0]["valueKrw"], 250.0);
 }
 
 #[tokio::test]

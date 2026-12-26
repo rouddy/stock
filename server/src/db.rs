@@ -196,6 +196,10 @@ async fn migrate_mysql(db: &DatabaseConnection, target: &DatabaseTarget) -> Resu
         mysql_add_column(db, include_str!("../migrations/mysql/008_sector_benchmarks.sql")).await?;
         db.execute_unprepared("INSERT IGNORE INTO schema_migrations VALUES (8)").await?;
     }
+    if version < 9 {
+        mysql_add_column(db, include_str!("../migrations/mysql/009_family_classification.sql")).await?;
+        db.execute_unprepared("INSERT IGNORE INTO schema_migrations VALUES (9)").await?;
+    }
     Ok(())
 }
 
@@ -266,7 +270,7 @@ async fn sqlite_version(db: &impl ConnectionTrait) -> Result<i64> {
 }
 
 async fn migrate_sqlite(db: &DatabaseConnection, target: &DatabaseTarget) -> Result<()> {
-    if sqlite_version(db).await? >= 14 {
+    if sqlite_version(db).await? >= 15 {
         return Ok(());
     }
     let txn = db
@@ -311,6 +315,10 @@ async fn migrate_sqlite(db: &DatabaseConnection, target: &DatabaseTarget) -> Res
     if version < 14 {
         txn.execute_unprepared(include_str!("../migrations/014_sector_benchmarks.sql")).await?;
         txn.execute_unprepared("PRAGMA user_version = 14").await?;
+    }
+    if version < 15 {
+        txn.execute_unprepared(include_str!("../migrations/015_family_classification.sql")).await?;
+        txn.execute_unprepared("PRAGMA user_version = 15").await?;
     }
     txn.commit().await?;
     Ok(())

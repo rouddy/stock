@@ -1496,6 +1496,7 @@ pub async fn apply_snapshot(
                         .filter(|s| !s.is_empty())
                         .map(str::to_ascii_uppercase);
                     let active = stock::ActiveModel {
+                        family_only: Set(false),
                         portfolio_id: Set(db.id),
                         id: Set(db.next_id(LocalId::Stock).await?),
                         name: Set(h.name.trim().to_string()),
@@ -1617,6 +1618,8 @@ pub async fn apply_snapshot(
             holdings: holding_names,
         });
     }
+
+    crate::ops::promote_held_stocks(db).await?;
 
     // 평가 기준일 갱신
     settings::ActiveModel {

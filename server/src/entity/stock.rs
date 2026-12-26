@@ -10,6 +10,8 @@ pub struct Model {
     pub portfolio_id: i64,
     #[sea_orm(primary_key, auto_increment = false)]
     pub id: i64,
+    /// 가족 잔고에만 적용하고 내 관심종목에는 표시하지 않는 분류
+    pub family_only: bool,
     pub name: String,
     pub symbol: Option<String>,
     pub asset_class: String,

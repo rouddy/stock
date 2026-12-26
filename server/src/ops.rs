@@ -311,6 +311,7 @@ pub(crate) async fn upsert_stock_in_txn(db: &PortfolioDb<DatabaseTransaction>, i
     };
 
     let mut s = existing.clone().unwrap_or(Stock {
+        family_only: false,
         id: 0,
         name: String::new(),
         symbol: None,
@@ -384,6 +385,7 @@ pub(crate) async fn upsert_stock_in_txn(db: &PortfolioDb<DatabaseTransaction>, i
 
     let ts = now();
     let mut active = stock::ActiveModel {
+        family_only: Set(false),
         portfolio_id: Set(db.id),
         id: NotSet,
         name: Set(s.name.clone()),
@@ -527,6 +529,7 @@ pub async fn update_combined_allocations(
         stock::ActiveModel {
             portfolio_id: Set(txn.id),
             id: Set(id),
+            family_only: Set(true),
             name: Set(source.name.clone()),
             symbol: Set(source.symbol.clone()),
             asset_class: Set(code),
@@ -652,9 +655,20 @@ pub async fn upsert_holdings(db: &PortfolioDb, items: Vec<HoldingInput>) -> Resu
             .with_context(|| format!("holdings[{idx}] ({label}) 처리 실패"))?;
         ids.push(id);
     }
+    promote_held_stocks(&txn).await?;
     warnings.extend(same_account_holding_warnings(&txn, &ids).await?);
     txn.commit().await?;
     Ok(WriteResult { ids, warnings })
+}
+
+/// 분류만 만든 종목을 본인이 매수하면 내 관리 종목으로 전환한다. 매도 후에도 기존 전략을 보존한다.
+pub(crate) async fn promote_held_stocks(db: &PortfolioDb<DatabaseTransaction>) -> Result<()> {
+    db.conn.execute_raw(db.statement(
+        "UPDATE portfolio_stocks SET family_only=FALSE WHERE portfolio_id=? AND family_only=TRUE
+         AND EXISTS (SELECT 1 FROM portfolio_holdings h WHERE h.portfolio_id=portfolio_stocks.portfolio_id
+                     AND h.stock_id=portfolio_stocks.id)"
+    )).await?;
+    Ok(())
 }
 
 async fn upsert_holding_in_txn(db: &PortfolioDb<DatabaseTransaction>, input: HoldingInput, warnings: &mut Vec<String>) -> Result<i64> {
@@ -2047,6 +2061,7 @@ mod tests {
 
         let txn = tmp.db.begin_write().await.unwrap();
         let st = stock::ActiveModel {
+            family_only: Set(false),
             portfolio_id: Set(tmp.db.id),
             id: Set(txn.next_id(LocalId::Stock).await.unwrap()),
             name: Set("테스트종목".into()),
@@ -2254,7 +2269,7 @@ mod tests {
             .unwrap()
             .try_get_by_index(0)
             .unwrap();
-        assert_eq!(ver, 14);
+        assert_eq!(ver, 15);
 
         let accounts = model::load_accounts(&db).await.unwrap();
         assert_eq!(accounts.len(), 2);

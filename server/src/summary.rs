@@ -354,6 +354,12 @@ pub struct Summary {
     pub sector_target_sum: f64,
     /// 종목별로 섹터에 배정되지 않은 비중에 해당하는 주식 위험자산 금액
     pub unclassified_equity_value: f64,
+    /// 주식 평가액 중 내 섹터에 배정한 비율(%). 주식 평가액이 없으면 null
+    pub sector_coverage: Option<f64>,
+    /// 미분류 자산과 주식의 미배정 기여분을 합한 금액
+    pub unclassified_value: f64,
+    /// 자산군 또는 섹터 기여율을 추가로 지정할 수 있는 보유 종목 수
+    pub unclassified_stock_count: i64,
     pub sector_groups: Vec<SectorGroupView>,
     pub owners: Vec<OwnerView>,
     /// 등록된 계좌 전체 (평가액 내림차순, 종목이 없는 계좌 포함)
@@ -877,9 +883,12 @@ pub fn compute(p: &Portfolio) -> Summary {
         ));
     }
 
+    let unassigned: Vec<_> = aggs.iter()
+        .filter(|agg| agg.held && agg.stock.asset_class == crate::family::UNASSIGNED)
+        .collect();
     let unclassified: Vec<_> = aggs
         .iter()
-        .filter(|agg| agg.stock.asset_class == EQUITY)
+        .filter(|agg| agg.held && agg.stock.asset_class == EQUITY)
         .filter_map(|agg| {
             let weight = model::unclassified_sector_weight(&agg.stock.sector_weights);
             (weight > 0.0).then_some((agg, agg.value * (weight / 100.0)))
@@ -1022,6 +1031,9 @@ pub fn compute(p: &Portfolio) -> Summary {
         sectors,
         sector_target_sum,
         unclassified_equity_value: krw(unclassified_equity_value),
+        sector_coverage: (equity > EPS).then(|| pct(ratio(equity - unclassified_equity_value, equity))),
+        unclassified_value: krw(unclassified_equity_value + unassigned.iter().map(|a| a.value).sum::<f64>()),
+        unclassified_stock_count: (unclassified.len() + unassigned.len()) as i64,
         sector_groups,
         owners,
         accounts,
