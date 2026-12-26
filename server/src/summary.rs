@@ -208,6 +208,17 @@ pub struct AssetClassView {
     pub status: Status,
 }
 
+/// 시총·ETF 비교에서 같은 종목의 섹터 배정 전후 평가액
+#[derive(Serialize, SimpleObject)]
+pub struct HoldingBreakdown {
+    pub full_value_krw: f64,
+    pub allocated_value_krw: f64,
+    /// 전체 보유액 중 이 섹터에 배정한 비율(%). 같은 상장 종목은 금액을 합산한 뒤 계산한다.
+    pub allocation_pct: Option<f64>,
+    /// 비교 대상 종목의 전체 보유액 합계 대비 배정 전 비중(%)
+    pub full_weight: Option<f64>,
+}
+
 /// 계좌별 평가액을 합산한 뒤 섹터 기여 비율만큼 배정한 보유분
 #[derive(Debug, Clone, Serialize, SimpleObject)]
 pub struct SectorPosition {
@@ -215,6 +226,19 @@ pub struct SectorPosition {
     pub value_krw: f64,
     /// 섹터 평가액 대비 보유 비중(%). 평가액이 없으면 null
     pub weight: Option<f64>,
+    /// 이 섹터에 속한 종목의 전체 보유액 합계 대비 기여율 적용 전 비중(%)
+    #[serde(skip)]
+    pub full_weight: Option<f64>,
+}
+
+/// 섹터 상세에서 종목별 기여율을 적용하지 않았을 때의 평가액과 목표 대비 상태
+#[derive(Debug, Clone, SimpleObject)]
+pub struct SectorValuation {
+    pub current_value: f64,
+    pub weight_in_equity: f64,
+    pub weight_in_total: f64,
+    pub diff_pp: f64,
+    pub status: Status,
 }
 
 /// 섹터별 현재 vs 목표 (위험자산 내부)
@@ -240,6 +264,9 @@ pub struct SectorView {
     pub holdings: Vec<String>,
     /// 섹터 배정액 내림차순, 미보유 관심종목 제외
     pub positions: Vec<SectorPosition>,
+    /// 기여율을 적용하지 않은 상세 화면용 수치. 포트폴리오 합계와 경고에는 반영하지 않는다.
+    #[serde(skip)]
+    pub full_holdings: SectorValuation,
 }
 
 /// 섹터 그룹 합산 점검
@@ -395,27 +422,69 @@ fn stock_aggregates(p: &Portfolio) -> Vec<StockAggregate<'_>> {
     out
 }
 
-fn allocated_positions(aggs: &[StockAggregate<'_>], sector_id: i64) -> (f64, Vec<SectorPosition>) {
-    let mut positions: Vec<_> = aggs.iter()
+/// 종목 합산·비중 계산이 끝날 때까지 두 평가액 모두 반올림하지 않는다.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct SectorAmounts {
+    pub full: f64,
+    pub allocated: f64,
+}
+
+impl SectorAmounts {
+    pub fn add(&mut self, other: Self) {
+        self.full += other.full;
+        self.allocated += other.allocated;
+    }
+
+    pub fn allocated_weight_in(self, total: Self) -> Option<f64> {
+        (total.allocated > 0.0).then(|| ratio(self.allocated, total.allocated))
+    }
+
+    pub fn full_weight_in(self, total: Self) -> Option<f64> {
+        (total.full > 0.0).then(|| ratio(self.full, total.full))
+    }
+
+    pub fn breakdown(self, total: Self) -> HoldingBreakdown {
+        HoldingBreakdown {
+            full_value_krw: krw(self.full),
+            allocated_value_krw: krw(self.allocated),
+            allocation_pct: (self.full > 0.0).then(|| ratio(self.allocated, self.full)),
+            full_weight: self.full_weight_in(total),
+        }
+    }
+}
+
+fn allocated_holdings(aggs: &[StockAggregate<'_>], sector_id: i64) -> (SectorAmounts, Vec<(i64, SectorAmounts)>) {
+    let mut holdings: Vec<_> = aggs.iter()
         .filter(|a| a.held && a.stock.asset_class == EQUITY)
         .filter_map(|a| {
             let fraction = a.stock.sector_fraction(sector_id);
-            (fraction > 0.0).then_some((a.stock.id, a.value * fraction))
+            (fraction > 0.0).then_some((a.stock.id, SectorAmounts {
+                full: a.value,
+                allocated: a.value * fraction,
+            }))
         })
         .collect();
-    positions.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
-    let total: f64 = positions.iter().map(|(_, value)| value).sum();
-    let positions = positions.into_iter().map(|(stock_id, value)| SectorPosition {
+    holdings.sort_by(|a, b| b.1.allocated.total_cmp(&a.1.allocated).then(a.0.cmp(&b.0)));
+    let mut total = SectorAmounts::default();
+    for (_, amounts) in &holdings {
+        total.add(*amounts);
+    }
+    (total, holdings)
+}
+
+fn sector_positions(aggs: &[StockAggregate<'_>], sector_id: i64) -> (SectorAmounts, Vec<SectorPosition>) {
+    let (total, holdings) = allocated_holdings(aggs, sector_id);
+    let positions = holdings.into_iter().map(|(stock_id, amounts)| SectorPosition {
         stock_id,
-        value_krw: krw(value),
-        // 시총·ETF 비교도 같은 분모를 쓰도록 비중은 화면에서 반올림한다.
-        weight: (total > 0.0).then(|| ratio(value, total)),
+        value_krw: krw(amounts.allocated),
+        weight: amounts.allocated_weight_in(total),
+        full_weight: amounts.full_weight_in(total),
     }).collect();
     (total, positions)
 }
 
-pub fn sector_positions(p: &Portfolio, sector_id: i64) -> Vec<SectorPosition> {
-    allocated_positions(&stock_aggregates(p), sector_id).1
+pub(crate) fn sector_holdings(p: &Portfolio, sector_id: i64) -> (SectorAmounts, Vec<(i64, SectorAmounts)>) {
+    allocated_holdings(&stock_aggregates(p), sector_id)
 }
 
 /// 모니터링·목표 종목 전체 (합산 평가액 내림차순, 미보유는 목표 비중 내림차순)
@@ -720,13 +789,24 @@ pub fn compute(p: &Portfolio) -> Summary {
         .sectors
         .iter()
         .map(|sec| {
-            let (current, positions) = allocated_positions(&aggs, sec.id);
+            let (amounts, positions) = sector_positions(&aggs, sec.id);
+            let current = amounts.allocated;
             let w_eq = ratio(current, equity);
             sector_weights.insert(sec.id, (current, w_eq));
             let target_value = total * equity_target / 100.0 * sec.target_weight / 100.0;
             let tolerance = sec.tolerance_pp.unwrap_or(s.rebalance_band_pp);
-            let st = status(w_eq, Some(sec.target_weight), tolerance, sec.max_weight);
-            match st {
+            let valuation = |value| {
+                let weight = ratio(value, equity);
+                SectorValuation {
+                    current_value: krw(value),
+                    weight_in_equity: pct(weight),
+                    weight_in_total: pct(ratio(value, total)),
+                    diff_pp: pct(weight - sec.target_weight),
+                    status: status(weight, Some(sec.target_weight), tolerance, sec.max_weight),
+                }
+            };
+            let allocated = valuation(current);
+            match allocated.status {
                 Status::OverMax => alerts.push(alert(
                     AlertLevel::Critical,
                     AlertScope::Sector,
@@ -770,19 +850,20 @@ pub fn compute(p: &Portfolio) -> Summary {
                 id: sec.id,
                 name: sec.name.clone(),
                 description: sec.description.clone(),
-                current_value: krw(current),
-                weight_in_equity: pct(w_eq),
-                weight_in_total: pct(ratio(current, total)),
+                current_value: allocated.current_value,
+                weight_in_equity: allocated.weight_in_equity,
+                weight_in_total: allocated.weight_in_total,
                 target_weight: sec.target_weight,
                 target_weight_in_total: pct(equity_target * sec.target_weight / 100.0),
                 target_value: krw(target_value),
                 gap_value: krw(target_value - current),
-                diff_pp: pct(w_eq - sec.target_weight),
+                diff_pp: allocated.diff_pp,
                 max_weight: sec.max_weight,
                 tolerance_pp: tolerance,
-                status: st,
+                status: allocated.status,
                 holdings: positions.iter().filter_map(|pos| p.stock(pos.stock_id)).map(|s| s.name.clone()).collect(),
                 positions,
+                full_holdings: valuation(amounts.full),
             }
         })
         .collect();

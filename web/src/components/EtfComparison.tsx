@@ -8,13 +8,14 @@ interface Props {
   view: PortfolioView
   sector: SectorView
   stocks: Map<number, StockView>
+  applyContribution: boolean
   symbols: string[]
   valuationDate: string | null
   editable: boolean
   onSaved: () => Promise<void>
 }
 
-function EtfPanel({ view, sector, stocks, symbol, valuationDate, editable, onSaved }: Omit<Props, 'symbols'> & { symbol: string }) {
+function EtfPanel({ view, sector, stocks, symbol, valuationDate, editable, onSaved, applyContribution }: Omit<Props, 'symbols'> & { symbol: string }) {
   const read = useCallback((signal: AbortSignal) => api.sectorEtf(view, sector.id, symbol, signal), [view, sector.id, symbol])
   const { result, error, retry } = useSectorQuery(read, sector)
   const [pending, setPending] = useState<string | null>(null)
@@ -70,17 +71,19 @@ function EtfPanel({ view, sector, stocks, symbol, valuationDate, editable, onSav
     </div>
     <p className="card-sub etf-coverage">상위 {rows.length}개 편입 비중 합계 {fmtPct(sum)} · ETF 전체에서 차지하는 비중을 그대로 표시합니다.
       {withoutTicker > 0 && ` 종목코드가 없는 보유 종목 ${withoutTicker}개는 ETF와 대조할 수 없습니다.`}</p>
-    {sector.positions.every((p) => p.weight == null) && <p className="empty">섹터 평가액이 없어 보유 비중과 차이를 계산할 수 없습니다.</p>}
+    {sector.positions.every((p) => (applyContribution ? p.weight : p.fullWeight) == null) &&
+      <p className="empty">평가액이 없어 보유 비중과 차이를 계산할 수 없습니다.</p>}
     {added && <p role="status" className="watch-success">{sector.name} 관심종목에 {added.ticker} 추가 완료</p>}
-    <WeightComparison reference="ETF" rows={rows.map((row, i) => ({
+    <WeightComparison reference="ETF" applyContribution={applyContribution} rows={rows.map((row, i) => ({
       key: `${i}-${row.symbol}`,
-      stock: <div className="etf-stock">
+      stock: <>
         <span className="etf-rank">{i + 1}</span>
         <span className="sector-stock-name"><strong>{row.name}</strong>{row.symbol && <small>{row.symbol}</small>}</span>
-      </div>,
+      </>,
       reference: row.etfWeight,
-      current: row.currentSectorWeight,
-      diff: row.currentDiffPp,
+      holding: row.holding,
+      current: applyContribution ? row.currentSectorWeight : row.holding?.fullWeight ?? null,
+      diff: applyContribution ? row.currentDiffPp : row.fullDiffPp,
       detail: action(row),
     }))} />
   </>
@@ -115,7 +118,7 @@ export function EtfComparison({ symbols, ...props }: Props) {
   }
 
   return <Card className="sector-comparison etf-comparison" title="벤치마크 ETF 비교" actions={settings}
-    sub="ETF 편입 비중 상위 10개를 이 섹터의 전체 평가액 기준 보유 비중과 비교합니다.">
+    sub={`ETF 상위 10개 종목과 비교합니다. 내 비중은 이 섹터의 모든 종목에 대해 ${props.applyContribution ? '섹터 배정액' : '전체 보유액'}을 기준으로 계산합니다.`}>
     {symbols.length === 0 ? <p className="empty">등록한 벤치마크가 없습니다.{editable && ' 벤치마크 설정에서 비교할 ETF를 추가하세요.'}</p> : <>
       <div className="tabs" role="tablist" aria-label="섹터 벤치마크 ETF">
         {symbols.map((symbol, i) => <button type="button" key={symbol} role="tab" id={`etf-tab-${symbol}`}

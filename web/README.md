@@ -30,7 +30,7 @@
 | Node.js | **20.19 이상 또는 22.12 이상** | Vite 요구 사항. 개발 환경은 24 |
 
 런타임 의존성은 `react`, `react-dom`뿐입니다. UI 라이브러리, 차트 라이브러리, 상태 관리, 라우터, GraphQL 클라이언트는 쓰지 않습니다.
-차트는 HTML/CSS로 직접 그리고, GraphQL은 `fetch`로 직접 호출합니다.
+차트는 HTML, SVG와 CSS로 직접 그리고, GraphQL은 `fetch`로 직접 호출합니다.
 
 ## 2. 실행과 빌드
 
@@ -71,7 +71,8 @@ web/
     App.tsx               데이터 로딩·주기적 갱신·오류 처리, 화면 배치
     api.ts                GraphQL 쿼리(DASHBOARD_QUERY), 응답 TypeScript 타입, fetch 함수
     format.ts             원화·비중·%p·통화 표기, 축 눈금 계산
-    styles.css            색 토큰(라이트/다크), 레이아웃, 차트·표 스타일 — CSS는 이 파일 하나
+    styles.css            색 토큰(라이트/다크), 레이아웃, 차트·표 스타일
+    sectors.css           섹터 목록과 상세, 도넛과 비교표 스타일
     components/
       Cards.tsx           카드 컴포넌트 (KPI, 자산군, 알림, 섹터, 상위 종목, 그룹, 태그, 메모, 이력)
       AccountsPage.tsx    계좌 목록, 증권회사 필터, 추가 및 삭제
@@ -80,6 +81,7 @@ web/
       SettingsPage.tsx    설정 탭과 자산배분 편집
       BenchmarkEditor.tsx 섹터별 벤치마크 검색·등록·제거
       SectorsPage.tsx     섹터 목록과 상세, 보유·관심종목
+      SectorDonut.tsx     ETF와 시총 미확인 종목을 포함한 섹터 구성
       SectorComparison.tsx 비교 요청과 비중 막대 공통 컴포넌트
       MarketCapComparison.tsx 시총 비중과 섹터 배정액 비중 비교
       EtfComparison.tsx   ETF별 상위 구성종목 비교 탭과 관심종목 추가
@@ -141,8 +143,10 @@ web/
 **섹터와 벤치마크**
 
 - `#sectors` 목록과 대시보드의 섹터명을 누르면 `#sectors?view=combined&sector=1` 같은 상세 경로가 열립니다. 현재 보고 있는 원장과 링크의 `view`가 다르면 섹터 목록을 엽니다.
-- 종목별 기여 비율을 반영한 원화 배정액과 섹터 내 보유 비중은 `summary.sectors[].positions`에서 읽습니다. 관심종목은 같은 섹터에 배정된 `held: false` 종목입니다.
-- 시총 비교에는 확인 가능한 보유 기업만 포함합니다. 시총 대비 배수의 높은 순·낮은 순, 비중 차이의 절댓값, 보유 비중 순으로 볼 수 있습니다. ETF 비교에는 섹터 전체 평가액을 사용합니다. [비중 계산과 자료 누락 처리](../docs/graphql.md#sectormarketcaps)
+- 섹터 상세 상단의 **섹터 기여율 적용** 스위치는 기본적으로 켜져 있습니다. 섹터 탭 안에서는 다른 섹터나 ETF를 선택하거나 데이터를 갱신해도 선택이 유지됩니다. 다른 화면으로 나가거나 브라우저를 새로고침하면 기본값으로 돌아옵니다.
+- 켜면 `summary.sectors[].positions`의 `valueKrw`와 `weight`로 배정액과 비중을 표시합니다. 끄면 `fullHoldings`로 평가액과 목표 대비 상태를 표시하고, 보유 종목 표는 `stocks[].valueKrw`와 `positions[].fullWeight`를 사용합니다. 관심종목은 같은 섹터에 배정된 `held: false` 종목입니다.
+- **섹터 내 보유 비중** 도넛은 보유 종목 표와 같은 데이터를 사용하므로 시총 조회가 늦거나 실패해도 ETF를 포함한 전체 구성을 보여 줍니다. 시총 비교 왼쪽에 배치하고 화면 폭이 980px 이하면 위에 배치합니다.
+- 시총 비교에는 시총을 확인한 보유 기업만 포함하고 ETF 비교에는 섹터의 모든 보유 종목을 포함합니다. 두 기준의 값을 한 번에 받아 스위치를 바꾸면 추가 조회 없이 금액, 비중, 시총 반영률, 차이, 배수와 정렬을 함께 전환합니다. [비중 계산과 자료 누락 처리](../docs/graphql.md#sectormarketcaps)
 - 설정 → 자산배분에서 섹터명 아래 **벤치마크 ETF**를 누르면 해당 섹터의 검색창으로 이동합니다. 등록·제거는 섹터 초안에 반영됩니다. **섹터 저장**으로 변경을 확정하고 **되돌리기**로 취소합니다.
 - ETF 탭은 좌우 방향키와 Home·End 키로 전환할 수 있습니다. 아직 등록되지 않은 종목을 **+ 관심종목**으로 바로 저장하면 보유·관심 목록과 비교 결과를 다시 읽습니다. 자녀의 통합 화면에는 설정과 추가 버튼을 표시하지 않습니다.
 
@@ -152,13 +156,14 @@ HTML로 바꾸지 않고 React 요소로 만들기 때문에 메모에 HTML이 �
 
 ## 6. 차트 컴포넌트
 
-[Charts.tsx](src/components/Charts.tsx)와 [SectorComparison.tsx](src/components/SectorComparison.tsx)에서 HTML과 CSS로 차트를 그립니다. 차트마다 같은 값을 표나 숫자로도 볼 수 있게 해 두었습니다.
+[Charts.tsx](src/components/Charts.tsx), [SectorDonut.tsx](src/components/SectorDonut.tsx), [SectorComparison.tsx](src/components/SectorComparison.tsx)에서 HTML, SVG와 CSS로 차트를 그립니다. 차트마다 같은 값을 표나 숫자로도 볼 수 있게 해 두었습니다.
 
 | 컴포넌트 | 쓰는 곳 | 규칙 |
 |---|---|---|
 | `SegmentedBar` + `SegmentLegend` | 자산군 현재/목표 | 하나의 전체를 나눈 막대(높이 28px). 조각 사이 2px 간격, 모서리 4px. 0인 조각은 그리지 않음. 비중 라벨은 조각 안에 들어갈 때만 표시(폭 추정: 글자 수 × 7.4 + 16px) |
 | `TargetMeterList` + `MeterLegend` | 섹터, 섹터 그룹 | 행마다 현재 막대(14px, 끝만 둥글게) + 목표 눈금(검정 2px) + 점검 상한 눈금(빨강). **한 목록의 모든 행이 같은 척도**를 쓰도록 축 최댓값을 공통으로 계산(`niceMax`)하고 수치 열 폭을 236px로 고정 |
-| `WeightComparison` | 섹터 시총·ETF 비교 | 한 표에서 같은 척도로 보유 비중과 기준 비중을 표시하고 차이(%p)를 병기 |
+| `WeightComparison` | 섹터 시총·ETF 비교 | 선택한 보유 비중과 시총·ETF 비중에 같은 척도를 사용하고 차이(%p)를 표시 |
+| `SectorDonut` | 섹터 내 보유 비중 | 반올림 전 비중으로 조각을 그립니다. 조각이나 범례를 선택하면 종목별 비중과 금액이 표시되고, 같은 항목을 다시 선택하면 고정이 풀립니다. |
 | `RankedBars` | 상위 종목, 보조 노출 | 단일 색 막대, 값 라벨은 막대 끝(오른쪽 64px 확보). 선택적으로 기준선(예: 단일 종목 한도 30%) |
 
 - **툴팁**: [Tooltip.tsx](src/components/Tooltip.tsx)의 `TooltipProvider`가 화면에 툴팁 하나를 두고, `useTip()`이 마크에 붙일 props를 만듭니다.
@@ -176,7 +181,7 @@ HTML로 바꾸지 않고 React 요소로 만들기 때문에 메모에 HTML이 �
 
 ## 7. 스타일과 색
 
-[styles.css](src/styles.css) 하나에 모든 스타일이 있고, CSS 프레임워크는 쓰지 않습니다. 색은 CSS 변수(역할 토큰)로만 참조합니다.
+[styles.css](src/styles.css)와 [sectors.css](src/sectors.css)에 스타일을 정의하며, CSS 프레임워크는 쓰지 않습니다. 색은 CSS 변수(역할 토큰)로만 참조합니다.
 
 | 토큰 | 용도 |
 |---|---|

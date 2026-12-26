@@ -141,13 +141,18 @@ curl -s -G http://127.0.0.1:8000/api/graphql \
 | 응답 | 계산 |
 |---|---|
 | `coverage` | 비교에 포함한 배정액 합계 ÷ 전체 섹터 평가액 × 100 |
+| `fullCoverage` | 비교에 포함한 종목의 전체 보유액 합계 ÷ 이 섹터에 속한 모든 종목의 전체 보유액 합계 × 100 |
 | `incomplete` | 외부 시세 또는 관련 ETF 명부를 불러오는 데 실패한 경우 true |
 | `rows[].stockIds`, `marketCapKrw`, `asOf` | 원장의 종목 ID 목록, 원화 시가총액, 시장 현지 거래일 |
 | `marketCapWeight` | 기업 시총 ÷ 비교 대상 기업의 시총 합계 × 100 |
-| `holdingWeight` | 기업의 섹터 배정액 ÷ 비교 대상 기업의 배정액 합계 × 100 |
-| `diffPp`, `multiple` | 보유 비중 − 시총 비중(%p), 보유 비중 ÷ 시총 비중(배) |
+| `holding.fullValueKrw`, `holding.allocatedValueKrw` | 모든 계좌의 원화 보유액 합계, 섹터 기여율을 적용한 배정액 |
+| `holding.allocationPct` | 배정액 ÷ 전체 보유액 × 100. 같은 상장 종목의 표기가 다르면 각 종목의 기여율을 적용한 뒤 합산한 금액으로 계산 |
+| `holding.fullWeight` | 배정 전 비중. 기업의 전체 보유액 ÷ 비교 대상 기업의 전체 보유액 합계 × 100 |
+| `holdingWeight` | 배정 후 비중. 기업의 섹터 배정액 ÷ 비교 대상 기업의 배정액 합계 × 100 |
+| `diffPp`, `multiple` | 배정 후 비중 − 시총 비중(%p), 배정 후 비중 ÷ 시총 비중(배) |
+| `fullDiffPp`, `fullMultiple` | 배정 전 비중 − 시총 비중(%p), 배정 전 비중 ÷ 시총 비중(배) |
 
-행은 `diffPp` 내림차순입니다. 시총 비중 10%, 보유 비중 30%라면 차이는 +20%p, 배수는 3입니다. 시총을 확인한 기업이 한 곳뿐이면 두 비중이 모두 100%이므로 웹에서는 기업 시총만 표시합니다.
+비중은 원 단위로 반올림하기 전의 금액으로 계산합니다. 서버는 행을 `diffPp` 내림차순으로 반환하며 웹에서 선택한 표시 기준과 정렬 방식에 맞춰 다시 정렬합니다. 시총을 확인한 기업이 한 곳뿐이면 시총과 선택한 기준의 보유 금액을 표시합니다.
 
 ### etfBenchmarks / etfListings
 
@@ -157,7 +162,8 @@ curl -s -G http://127.0.0.1:8000/api/graphql \
 
 해당 섹터에 등록된 ETF 한 개의 공개 편입 비중 상위 10개를 반환합니다. `source`, `sourceUrl`은 자료 출처, `asOf`는 자료 기준일입니다. 기준일이 없으면 null입니다. ETF와 내 포트폴리오의 평가일이 다를 수 있습니다.
 
-- `etfWeight`는 ETF 전체에서 차지하는 비중이고 `currentSectorWeight`는 해당 종목의 배정액이 섹터 전체 평가액에서 차지하는 비중입니다. 두 값 모두 상위 10개 합계로 다시 나누지 않습니다. `currentDiffPp`는 보유 비중 − ETF 비중입니다.
+- `holding`은 [시총 비교](#sectormarketcaps)와 같은 필드를 사용합니다. ETF 비교에서는 이 섹터에 속한 모든 종목을 대상으로 전체 보유액 합계 대비 배정 전 비중(`holding.fullWeight`)과 배정액 합계 대비 배정 후 비중(`currentSectorWeight`)을 계산합니다. 전체 보유액이 0인 종목은 `holding.allocationPct`가 null입니다. 식별할 수 없는 ETF 구성종목은 `holding`이 null입니다.
+- `etfWeight`는 ETF 전체에서 차지하는 비중입니다. 보유 비중과 ETF 비중 모두 상위 10개 합계로 다시 나누지 않습니다. `currentDiffPp`는 배정 후 비중에서, `fullDiffPp`는 배정 전 비중에서 ETF 비중을 뺀 값입니다.
 - `matchStatus`는 `matched`(섹터 내 보유 또는 관심), `etf_only`(해당 섹터에 없음), `unresolved`(식별 불가)입니다. 등록된 다른 종목의 ID는 `trackedStockId`에 표시합니다. 섹터 평가액이 없거나 종목을 식별할 수 없으면 현재 비중과 차이가 null입니다.
 - `matchStatus`가 `etf_only`이고 `trackedStockId`가 없을 때 편집 권한이 있으면 [관심종목 추가 API](../server/README.md#52-라우트)를 사용할 수 있습니다.
 
@@ -201,7 +207,8 @@ curl -s -G http://127.0.0.1:8000/api/graphql \
 | `tolerancePp` | 적용된 허용 범위 (항목 값 또는 기본값) | 같음 |
 | `status` | `Status` | `Status` |
 | `holdings` | — | 섹터의 보유 종목 이름 (여러 계좌에 있어도 한 번만) |
-| `positions` | — | `stockId`, 섹터 배정액 `valueKrw`, 섹터 전체 평가액 대비 `weight`(분모가 없으면 null). 미보유 종목 제외 |
+| `positions` | — | `stockId`, 섹터 배정액 `valueKrw`, 배정액 기준 비중 `weight`, 전체 보유액 기준 비중 `fullWeight`. 분모가 없으면 비중은 null이며 미보유 종목은 제외 |
+| `fullHoldings` | — | 기여율 적용 전 전체 보유액 기준의 `currentValue`, `weightInEquity`, `weightInTotal`, `diffPp`, `status`. 섹터 상세에서만 사용하며 경고와 섹터 그룹 집계는 배정액 기준 유지 |
 
 섹터의 목표 금액은 **현재 위험자산 금액이 아니라 가족 전체 평가액**을 기준으로 계산합니다(전략 문서 5.2의 공식).
 그래서 섹터 목표 합계가 100%이면 섹터 `targetValue`의 합은 위험자산 현재 금액이 아니라 `totalValue × 위험자산 목표`가 됩니다.
@@ -346,12 +353,18 @@ query Dashboard($changeLimit: Int!) {
 ```graphql
 query CompareSector($sectorId: Int!, $symbol: String!) {
   sectorMarketCaps(sectorId: $sectorId) {
-    coverage incomplete
-    rows { stockIds marketCapKrw asOf marketCapWeight holdingWeight diffPp multiple }
+    coverage fullCoverage incomplete
+    rows {
+      stockIds marketCapKrw asOf marketCapWeight holdingWeight diffPp multiple fullDiffPp fullMultiple
+      holding { fullValueKrw allocatedValueKrw allocationPct fullWeight }
+    }
   }
   sectorEtf(sectorId: $sectorId, symbol: $symbol) {
     symbol name source sourceUrl asOf
-    rows { name symbol etfWeight currentSectorWeight currentDiffPp matchStatus held trackedStockId }
+    rows {
+      name symbol etfWeight currentSectorWeight currentDiffPp fullDiffPp matchStatus held trackedStockId
+      holding { fullValueKrw allocatedValueKrw allocationPct fullWeight }
+    }
   }
 }
 ```
@@ -590,11 +603,22 @@ type EtfRow {
   symbol: String
   exchange: String
   etfWeight: Float
+  """
+  식별할 수 없는 ETF 구성종목은 null
+  """
+  holding: HoldingBreakdown
+  """
+  이 섹터의 전체 배정액 대비 배정 후 비중(%)
+  """
   currentSectorWeight: Float
   """
   현재 섹터 내 보유 비중 − ETF 비중(%p)
   """
   currentDiffPp: Float
+  """
+  기여율 적용 전 비중 − ETF 비중(%p)
+  """
+  fullDiffPp: Float
   targetSectorWeight: Float
   """
   섹터 내 목표 비중 − ETF 비중(%p)
@@ -624,6 +648,22 @@ type FxRate {
   currency: String!
   rate: Float!
   updatedAt: String!
+}
+
+"""
+시총·ETF 비교에서 같은 종목의 섹터 배정 전후 평가액
+"""
+type HoldingBreakdown {
+  fullValueKrw: Float!
+  allocatedValueKrw: Float!
+  """
+  전체 보유액 중 이 섹터에 배정한 비율(%). 같은 상장 종목은 금액을 합산한 뒤 계산한다.
+  """
+  allocationPct: Float
+  """
+  비교 대상 종목의 전체 보유액 합계 대비 배정 전 비중(%)
+  """
+  fullWeight: Float
 }
 
 """
@@ -720,18 +760,27 @@ type MarketCapRow {
   marketCapKrw: Float!
   asOf: String!
   marketCapWeight: Float!
+  holding: HoldingBreakdown!
   """
   비교 가능한 종목에 배정한 금액 합계 대비 비중(%)
   """
   holdingWeight: Float!
   """
-  보유 비중 − 시총 비중(%p)
+  섹터 배정 후 비중 − 시총 비중(%p)
   """
   diffPp: Float!
   """
-  보유 비중 ÷ 시총 비중
+  섹터 배정 후 비중 ÷ 시총 비중
   """
   multiple: Float!
+  """
+  기여율 적용 전 비중 − 시총 비중(%p)
+  """
+  fullDiffPp: Float!
+  """
+  기여율 적용 전 비중 ÷ 시총 비중
+  """
+  fullMultiple: Float!
 }
 
 type OwnerView {
@@ -929,6 +978,10 @@ type SectorMarketCaps {
   시총을 확인한 종목들이 섹터 평가액에서 차지하는 비중(%)
   """
   coverage: Float!
+  """
+  시총을 확인한 종목들이 이 섹터 종목의 전체 보유액에서 차지하는 비중(%)
+  """
+  fullCoverage: Float!
   rows: [MarketCapRow!]!
   incomplete: Boolean!
 }
@@ -943,6 +996,21 @@ type SectorPosition {
   섹터 평가액 대비 보유 비중(%). 평가액이 없으면 null
   """
   weight: Float
+  """
+  이 섹터에 속한 종목의 전체 보유액 합계 대비 기여율 적용 전 비중(%)
+  """
+  fullWeight: Float
+}
+
+"""
+섹터 상세에서 종목별 기여율을 적용하지 않았을 때의 평가액과 목표 대비 상태
+"""
+type SectorValuation {
+  currentValue: Float!
+  weightInEquity: Float!
+  weightInTotal: Float!
+  diffPp: Float!
+  status: Status!
 }
 
 """
@@ -977,6 +1045,10 @@ type SectorView {
   섹터 배정액 내림차순, 미보유 관심종목 제외
   """
   positions: [SectorPosition!]!
+  """
+  기여율을 적용하지 않은 상세 화면용 수치. 포트폴리오 합계와 경고에는 반영하지 않는다.
+  """
+  fullHoldings: SectorValuation!
 }
 
 """

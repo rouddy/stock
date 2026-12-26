@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useState, type ReactNode } from 'react'
-import { api, type PortfolioView } from '../api'
-import { fmtPp, fmtWeight } from '../format'
+import { api, type HoldingBreakdown, type PortfolioView } from '../api'
+import { fmtKrw, fmtNum, fmtPp, fmtWeight } from '../format'
 
 type Read<T> = (signal: AbortSignal) => Promise<T>
 
@@ -51,9 +51,22 @@ interface ComparisonRow {
   key: string
   stock: ReactNode
   reference: number | null
+  holding: HoldingBreakdown | null
   current: number | null
   diff: number | null
   detail: ReactNode
+}
+
+export function HoldingAmount({ holding, applyContribution }: {
+  holding: HoldingBreakdown | null
+  applyContribution: boolean
+}) {
+  if (holding?.allocationPct == null) return null
+  return <small className="holding-amount">
+    {applyContribution
+      ? `${fmtNum(holding.allocationPct, 8)}% 배정 · ${fmtKrw(holding.allocatedValueKrw)}`
+      : `보유 ${fmtKrw(holding.fullValueKrw)}`}
+  </small>
 }
 
 function WeightBar({ label, weight, scale, current }: {
@@ -68,12 +81,19 @@ function WeightBar({ label, weight, scale, current }: {
   </div>
 }
 
-export function WeightComparison({ reference, rows }: { reference: string; rows: ComparisonRow[] }) {
+export function WeightComparison({ reference, applyContribution, rows }: {
+  reference: string
+  applyContribution: boolean
+  rows: ComparisonRow[]
+}) {
   const scale = Math.max(1, ...rows.flatMap((row) => [row.reference ?? 0, row.current ?? 0]))
   return <ul className="weight-comparison" aria-label={`보유 비중과 ${reference} 비중 비교`}>
     {rows.map((row) => <li key={row.key}>
-      <div className="comparison-name">{row.stock}</div>
-      <div className="weight-pair">
+      <div className="comparison-name">
+        {row.stock}
+        <HoldingAmount holding={row.holding} applyContribution={applyContribution} />
+      </div>
+      <div className="weight-bars">
         <WeightBar label="보유" weight={row.current} scale={scale} current />
         <WeightBar label={reference} weight={row.reference} scale={scale} />
       </div>

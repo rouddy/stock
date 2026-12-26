@@ -684,6 +684,7 @@ pub fn build(figment: Figment, config: AppConfig, db: DatabaseConnection) -> Roc
     let static_dir = config.static_dir.clone();
     let rocket = rocket::custom(figment)
         .manage(auth::Google::default())
+        .manage(mcp_oauth::RefreshRequests::default())
         .manage(graphql::build_schema())
         .manage(Portfolios::new(db.clone(), &config))
         .manage(db)

@@ -62,6 +62,46 @@ async fn sector_page_queries_match_server_schema_without_external_requests() {
 }
 
 #[tokio::test]
+async fn sector_detail_uses_unrounded_amounts_for_both_weight_bases() {
+    let (client, _dir, session) = test_client(false).await;
+    save(&client, &session, "/api/allocation/sectors", json!({"upsert":[
+        {"name":"기술","target_weight":62.5,"benchmark_etfs":["XMIX"]}
+    ]}), "combined").await;
+    save(&client, &session, "/api/stocks", json!({"stocks":[
+        {"name":"일부 배정","symbol":"AAA","asset_class":"equity","sector_allocations":[{"sector":"기술","weight":25}]},
+        {"name":"ETF 밖 종목","symbol":"BBB","asset_class":"equity","sector":"기술"}
+    ]}), "combined").await;
+    save(&client, &session, "/api/holdings", json!({"holdings":[
+        {"stock_id":1,"market_value":101}, {"stock_id":2,"market_value":101}
+    ]}), "combined").await;
+    let request = json!({"query":web_query("Dashboard"),"variables":{"changeLimit":20,"includeHoldings":false}});
+    let (_, body) = post(&client, &session, "/api/graphql", request, "combined").await;
+    assert!(body.get("errors").is_none(), "{body}");
+    let sector = &body["data"]["summary"]["sectors"][0];
+    assert_eq!(sector["currentValue"], 126.0);
+    assert_eq!(sector["weightInEquity"], 62.5);
+    assert_eq!(sector["status"], "OK");
+    assert_eq!(sector["fullHoldings"], json!({
+        "currentValue":202.0, "weightInEquity":100.0, "weightInTotal":100.0, "diffPp":37.5, "status":"OVER"
+    }));
+    assert_eq!(sector["positions"][1], json!({
+        "stockId":1, "valueKrw":25.0, "weight":20.0, "fullWeight":50.0
+    }));
+    crate::research::cache_test_fund("XMIX", b"Fund Holdings as of,\"Nov 27, 2026\"\nTicker,Name,Asset Class,Exchange,Weight (%)\nAAA,Stock,Equity,NASDAQ,15\n").await;
+    let request = json!({"query":web_query("CompareEtf"),"variables":{"sectorId":1,"symbol":"XMIX"}});
+    let (_, body) = post(&client, &session, "/api/graphql", request, "combined").await;
+    assert!(body.get("errors").is_none(), "{body}");
+    let row = &body["data"]["sectorEtf"]["rows"][0];
+    assert_eq!(row["holding"], json!({
+        "fullValueKrw":101.0, "allocatedValueKrw":25.0, "allocationPct":25.0, "fullWeight":50.0
+    }));
+    // ETF에 포함되지 않은 종목도 분모에 넣고, 25.25원을 그대로 사용해야 20%다.
+    assert_eq!(row["currentSectorWeight"], 20.0);
+    assert_eq!(row["currentDiffPp"], 5.0);
+    assert_eq!(row["fullDiffPp"], 35.0);
+}
+
+#[tokio::test]
 async fn sector_etf_top_ten_can_only_create_new_watch_stocks() {
     let (client, _dir, session) = test_client(false).await;
     let mut csv = String::from("Fund Holdings as of,\"Nov 27, 2026\"\nTicker,Name,Asset Class,Exchange,Weight (%)\n");

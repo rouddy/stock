@@ -276,17 +276,18 @@ mod tests {
         ops::upsert_asset_classes(&db, vec![serde_json::from_value(
             json!({"code":"equity","target_weight":100}),
         ).unwrap()]).await.unwrap();
-        ops::upsert_sectors(&db, vec![serde_json::from_value(
-            json!({"name":"AI","target_weight":40}),
-        ).unwrap()]).await.unwrap();
+        ops::upsert_sectors(&db, vec![
+            serde_json::from_value(json!({"name":"AI","target_weight":40})).unwrap(),
+            serde_json::from_value(json!({"name":"기타","target_weight":60})).unwrap(),
+        ]).await.unwrap();
         let stocks = [
             json!({"name":"혼합 종목","symbol":"AAA","asset_class":"equity","target_weight":40,
-                "sector_allocations":[{"sector":"AI","weight":25}]}),
+                "sector_allocations":[{"sector":"AI","weight":25},{"sector":"기타","weight":75}]}),
             json!({"name":"단일 섹터 종목","symbol":"BBB","asset_class":"equity","sector":"AI"}),
         ].into_iter().map(|item| serde_json::from_value(item).unwrap()).collect();
         let ids = ops::upsert_stocks(&db, stocks).await.unwrap().ids;
-        let holdings = ids.into_iter().map(|id| {
-            serde_json::from_value(json!({"stock_id":id,"market_value":400.0})).unwrap()
+        let holdings = [(ids[0], 150.0), (ids[0], 250.0), (ids[1], 400.0)].into_iter().map(|(id, value)| {
+            serde_json::from_value(json!({"stock_id":id,"market_value":value})).unwrap()
         }).collect();
         ops::upsert_holdings(&db, holdings).await.unwrap();
         let portfolio = model::load_snapshot(&db).await.unwrap();
@@ -298,11 +299,23 @@ mod tests {
         let basket = parse_csv(b"Fund Holdings as of,\"Nov 27, 2026\"\nTicker,Name,Asset Class,Exchange,Weight (%)\nAAA,Company,Equity,NASDAQ,70\nBBB,Other,Equity,NASDAQ,30\n").unwrap();
         let result = compare_basket(&portfolio, sector(&portfolio, "AI").unwrap(), &basket, Value::Null, 50, 0).unwrap();
         assert_eq!(result["rows"][0]["symbol"], "AAA");
+        assert_eq!(result["rows"][0]["holding"], json!({
+            "full_value_krw":400.0, "allocated_value_krw":100.0, "allocation_pct":25.0, "full_weight":50.0
+        }));
         assert_eq!(result["rows"][0]["current_sector_weight"], 20.0);
         assert_eq!(result["rows"][0]["target_sector_weight"], 25.0);
         assert_eq!(result["rows"][0]["current_diff_pp"], -50.0);
+        assert_eq!(result["rows"][0]["full_diff_pp"], -20.0);
         assert_eq!(result["rows"][0]["diff_pp"], -45.0);
         assert_eq!(result["rows"][1]["current_sector_weight"], 80.0);
+        assert_eq!(result["rows"][1]["holding"]["full_weight"], 50.0);
+        let other = comparison::rows(&portfolio, sector(&portfolio, "기타").unwrap(), &basket).unwrap();
+        let holding = other[0].holding.as_ref().unwrap();
+        assert_eq!(holding.allocated_value_krw, 300.0);
+        assert_eq!(holding.full_weight, Some(100.0));
+        assert_eq!(other[0].current_sector_weight, Some(100.0));
+        assert_eq!(other[1].holding.as_ref().unwrap().full_weight, Some(0.0));
+        assert_eq!(other[1].current_sector_weight, Some(0.0));
         assert!(comparison::top_holdings(&portfolio, 1, "SOXX").await.is_err());
 
         let mut combined = portfolio.clone();
@@ -313,11 +326,21 @@ mod tests {
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[0].etf_weight, Some(25.0));
         assert_eq!(rows[0].current_diff_pp, Some(75.0));
+        assert_eq!(rows[0].full_diff_pp, Some(75.0));
+        let combined_holding = rows[0].holding.as_ref().unwrap();
+        assert_eq!(combined_holding.full_value_krw, 800.0);
+        assert_eq!(combined_holding.allocated_value_krw, 500.0);
+        assert_eq!(combined_holding.allocation_pct, Some(62.5));
+        assert_eq!(combined_holding.full_weight, Some(100.0));
         assert_eq!(rows[1].match_status, "unresolved");
         assert_eq!(rows[1].current_sector_weight, None);
+        assert_eq!(rows[1].full_diff_pp, None);
+        assert!(rows[1].holding.is_none());
         combined.holdings.clear();
         let rows = comparison::rows(&combined, &combined.sectors[0], &basket).unwrap();
         assert_eq!(rows[0].current_diff_pp, None);
+        assert_eq!(rows[0].full_diff_pp, None);
+        assert_eq!(rows[0].holding.as_ref().unwrap().full_weight, None);
     }
 
     #[test]

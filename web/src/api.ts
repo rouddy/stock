@@ -39,28 +39,39 @@ export interface AssetClassView {
   status: Status
 }
 
-export interface SectorView {
-  id: number
-  name: string
-  description: string
+interface SectorValuation {
   currentValue: number
   weightInEquity: number
   weightInTotal: number
+  diffPp: number
+  status: Status
+}
+
+export interface SectorView extends SectorValuation {
+  id: number
+  name: string
+  description: string
+  fullHoldings: SectorValuation
   targetWeight: number
   targetWeightInTotal: number
   targetValue: number
   gapValue: number
-  diffPp: number
   maxWeight: number | null
   tolerancePp: number
-  status: Status
   holdings: string[]
-  positions: { stockId: number; valueKrw: number; weight: number | null }[]
+  positions: { stockId: number; valueKrw: number; weight: number | null; fullWeight: number | null }[]
 }
 
 export interface EtfSearch {
   benchmarks: { symbol: string; name: string; market: string; objective: string | null }[]
   unavailable: string[]
+}
+
+export interface HoldingBreakdown {
+  fullValueKrw: number
+  allocatedValueKrw: number
+  allocationPct: number | null
+  fullWeight: number | null
 }
 
 export interface SectorEtf {
@@ -73,8 +84,10 @@ export interface SectorEtf {
     name: string
     symbol: string | null
     etfWeight: number
+    holding: HoldingBreakdown | null
     currentSectorWeight: number | null
     currentDiffPp: number | null
+    fullDiffPp: number | null
     matchStatus: 'matched' | 'etf_only' | 'unresolved'
     held: boolean | null
     trackedStockId: number | null
@@ -83,15 +96,19 @@ export interface SectorEtf {
 
 export interface SectorMarketCaps {
   coverage: number
+  fullCoverage: number
   incomplete: boolean
   rows: {
     stockIds: number[]
     marketCapKrw: number
     asOf: string
     marketCapWeight: number
+    holding: HoldingBreakdown
     holdingWeight: number
     diffPp: number
     multiple: number
+    fullDiffPp: number
+    fullMultiple: number
   }[]
 }
 
@@ -342,7 +359,8 @@ const DASHBOARD_QUERY = /* GraphQL */ `
         tolerancePp
         status
         holdings
-        positions { stockId valueKrw weight }
+        fullHoldings { currentValue weightInEquity weightInTotal diffPp status }
+        positions { stockId valueKrw weight fullWeight }
       }
       sectorTargetSum
       unclassifiedEquityValue
@@ -622,8 +640,11 @@ export const api = {
     const data = await graphql<{ sectorMarketCaps: SectorMarketCaps }>(view, /* GraphQL */ `
       query MarketCaps($sectorId: Int!) {
         sectorMarketCaps(sectorId: $sectorId) {
-          coverage incomplete
-          rows { stockIds marketCapKrw asOf marketCapWeight holdingWeight diffPp multiple }
+          coverage fullCoverage incomplete
+          rows {
+            stockIds marketCapKrw asOf marketCapWeight holdingWeight diffPp multiple fullDiffPp fullMultiple
+            holding { fullValueKrw allocatedValueKrw allocationPct fullWeight }
+          }
         }
       }`, { sectorId }, signal)
     return data.sectorMarketCaps
@@ -633,7 +654,10 @@ export const api = {
       query CompareEtf($sectorId: Int!, $symbol: String!) {
         sectorEtf(sectorId: $sectorId, symbol: $symbol) {
           symbol name source sourceUrl asOf
-          rows { name symbol etfWeight currentSectorWeight currentDiffPp matchStatus held trackedStockId }
+          rows {
+            name symbol etfWeight currentSectorWeight currentDiffPp fullDiffPp matchStatus held trackedStockId
+            holding { fullValueKrw allocatedValueKrw allocationPct fullWeight }
+          }
         }
       }`, { sectorId, symbol }, signal)
     return data.sectorEtf

@@ -1,6 +1,9 @@
-//! 보유 기업의 원화 시가총액과 섹터 배정액을 같은 종목 집합 안에서 비교한다.
+//! 보유 기업의 원화 시가총액과 섹터 배정 전후 평가액을 같은 종목 집합 안에서 비교한다.
 use super::{catalog, download};
-use crate::{model::Portfolio, summary};
+use crate::{
+    model::Portfolio,
+    summary::{self, HoldingBreakdown, SectorAmounts},
+};
 use anyhow::{Context, Result};
 use async_graphql::SimpleObject;
 use serde_json::Value;
@@ -15,6 +18,8 @@ use tokio::sync::Mutex;
 pub struct SectorMarketCaps {
     /// 시총을 확인한 종목들이 섹터 평가액에서 차지하는 비중(%)
     pub coverage: f64,
+    /// 시총을 확인한 종목들이 이 섹터 종목의 전체 보유액에서 차지하는 비중(%)
+    pub full_coverage: f64,
     pub rows: Vec<MarketCapRow>,
     pub incomplete: bool,
 }
@@ -26,12 +31,17 @@ pub struct MarketCapRow {
     pub market_cap_krw: f64,
     pub as_of: String,
     pub market_cap_weight: f64,
+    pub holding: HoldingBreakdown,
     /// 비교 가능한 종목에 배정한 금액 합계 대비 비중(%)
     pub holding_weight: f64,
-    /// 보유 비중 − 시총 비중(%p)
+    /// 섹터 배정 후 비중 − 시총 비중(%p)
     pub diff_pp: f64,
-    /// 보유 비중 ÷ 시총 비중
+    /// 섹터 배정 후 비중 ÷ 시총 비중
     pub multiple: f64,
+    /// 기여율 적용 전 비중 − 시총 비중(%p)
+    pub full_diff_pp: f64,
+    /// 기여율 적용 전 비중 ÷ 시총 비중
+    pub full_multiple: f64,
 }
 
 #[derive(Clone)]
@@ -43,10 +53,11 @@ struct Cap {
 #[derive(Default)]
 struct Position {
     ids: Vec<i64>,
-    weight: f64,
+    amounts: SectorAmounts,
 }
 
 fn compare(
+    sector_total: SectorAmounts,
     positions: BTreeMap<String, Position>,
     caps: &BTreeMap<String, Cap>,
     incomplete: bool,
@@ -55,30 +66,49 @@ fn compare(
         .into_iter()
         .filter_map(|(key, pos)| {
             let cap = caps.get(&key)?;
-            (pos.weight > 0.0 && cap.krw > 0.0 && cap.krw.is_finite()).then_some((pos, cap))
+            (pos.amounts.allocated > 0.0 && cap.krw > 0.0 && cap.krw.is_finite())
+                .then_some((pos, cap))
         })
         .collect();
-    let coverage = covered.iter().map(|(p, _)| p.weight).sum::<f64>() + 0.0;
+    let mut covered_total = SectorAmounts::default();
+    for (position, _) in &covered {
+        covered_total.add(position.amounts);
+    }
+    let coverage = covered_total
+        .allocated_weight_in(sector_total)
+        .unwrap_or_default();
     let total: f64 = covered.iter().map(|(_, cap)| cap.krw).sum();
     let mut rows: Vec<_> = covered
         .into_iter()
         .map(|(p, cap)| {
-            let holding_weight = p.weight / coverage * 100.0;
+            let holding = p.amounts.breakdown(covered_total);
+            // 배정액이 양수인 종목만 비교하므로 배정 전후 합계가 모두 양수다.
+            let full_weight = holding.full_weight.unwrap_or_default();
+            let holding_weight = p
+                .amounts
+                .allocated_weight_in(covered_total)
+                .unwrap_or_default();
             let market_cap_weight = cap.krw / total * 100.0;
             MarketCapRow {
                 stock_ids: p.ids,
                 market_cap_krw: cap.krw,
                 as_of: cap.date.clone(),
                 market_cap_weight,
+                holding,
                 holding_weight,
                 diff_pp: holding_weight - market_cap_weight,
                 multiple: holding_weight / market_cap_weight,
+                full_diff_pp: full_weight - market_cap_weight,
+                full_multiple: full_weight / market_cap_weight,
             }
         })
         .collect();
     rows.sort_by(|a, b| b.diff_pp.total_cmp(&a.diff_pp));
     SectorMarketCaps {
         coverage,
+        full_coverage: covered_total
+            .full_weight_in(sector_total)
+            .unwrap_or_default(),
         rows,
         incomplete,
     }
@@ -213,22 +243,24 @@ fn filter_funds(positions: &mut BTreeMap<String, Position>, etfs: &catalog::Cata
 
 pub async fn analyze(p: &Portfolio, sector_id: i64) -> Result<SectorMarketCaps> {
     p.sector(sector_id).context("등록된 섹터를 지정하세요")?;
+    let (sector_total, holdings) = summary::sector_holdings(p, sector_id);
     let mut positions = BTreeMap::<String, Position>::new();
-    for position in summary::sector_positions(p, sector_id) {
-        if let Some(weight) = position.weight.filter(|w| *w > 0.0)
-            && let Some(symbol) = p.stock(position.stock_id).and_then(|s| s.symbol.as_deref())
+    for (stock_id, amounts) in holdings {
+        if sector_total.allocated > 0.0
+            && amounts.allocated > 0.0
+            && let Some(symbol) = p.stock(stock_id).and_then(|s| s.symbol.as_deref())
         {
             let key = super::canonical_symbol(symbol);
             if quote_codes(&key).is_empty() {
                 continue;
             }
             let row = positions.entry(key).or_default();
-            row.ids.push(position.stock_id);
-            row.weight += weight;
+            row.ids.push(stock_id);
+            row.amounts.add(amounts);
         }
     }
     if positions.is_empty() {
-        return Ok(compare(positions, &BTreeMap::new(), false));
+        return Ok(compare(sector_total, positions, &BTreeMap::new(), false));
     }
     // 펀드의 순자산 규모를 기업의 시가총액과 비교하지 않는다.
     let etfs = catalog::catalog().await;
@@ -241,6 +273,7 @@ pub async fn analyze(p: &Portfolio, sector_id: i64) -> Result<SectorMarketCaps> 
         tokio::join!(quotes(kr, true), quotes(overseas, false));
     caps.extend(global);
     Ok(compare(
+        sector_total,
         positions,
         &caps,
         missing_catalog || kr_error || global_error,
@@ -278,26 +311,39 @@ mod tests {
 
     #[test]
     fn ratios_use_the_same_covered_companies_and_keep_sector_coverage() {
+        let sector_total = SectorAmounts {
+            full: 300.0,
+            allocated: 100.0,
+        };
         let positions = BTreeMap::from([
             (
                 "AAA".into(),
                 Position {
                     ids: vec![1, 2],
-                    weight: 40.0,
+                    amounts: SectorAmounts {
+                        full: 160.0,
+                        allocated: 40.0,
+                    },
                 },
             ),
             (
                 "BBB".into(),
                 Position {
                     ids: vec![3],
-                    weight: 40.0,
+                    amounts: SectorAmounts {
+                        full: 40.0,
+                        allocated: 40.0,
+                    },
                 },
             ),
             (
                 "CCC".into(),
                 Position {
                     ids: vec![4],
-                    weight: 20.0,
+                    amounts: SectorAmounts {
+                        full: 100.0,
+                        allocated: 20.0,
+                    },
                 },
             ),
         ]);
@@ -311,17 +357,29 @@ mod tests {
             ("CCC".into(), cap(0.0)),
             ("관심".into(), cap(10_000.0)),
         ]);
-        let result = compare(positions, &caps, false);
+        let result = compare(sector_total, positions, &caps, false);
         assert_eq!(result.coverage, 80.0);
+        assert!((result.full_coverage - 200.0 / 3.0).abs() < 1e-9);
         assert_eq!(result.rows.len(), 2);
         let small = &result.rows[0];
         assert_eq!(small.stock_ids, [1, 2]);
         assert_eq!(small.market_cap_weight, 10.0);
+        assert_eq!(small.holding.full_value_krw, 160.0);
+        assert_eq!(small.holding.allocated_value_krw, 40.0);
+        assert_eq!(small.holding.allocation_pct, Some(25.0));
+        assert_eq!(small.holding.full_weight, Some(80.0));
         assert_eq!(small.holding_weight, 50.0);
         assert_eq!(small.multiple, 5.0);
         assert_eq!(small.diff_pp, 40.0);
+        assert_eq!(small.full_multiple, 8.0);
+        assert_eq!(small.full_diff_pp, 70.0);
         assert_eq!(result.rows[1].diff_pp, -40.0);
-        assert!(compare(BTreeMap::new(), &caps, false).rows.is_empty());
+        assert_eq!(result.rows[1].holding.full_weight, Some(20.0));
+        assert!(
+            compare(sector_total, BTreeMap::new(), &caps, false)
+                .rows
+                .is_empty()
+        );
     }
 
     #[test]
