@@ -389,7 +389,14 @@ mod tests {
                  INSERT INTO users (id,google_sub,email,legacy) VALUES (1,'owner','owner@example.com',1);
                  INSERT INTO users (id,google_sub,email,portfolio_key,parent_id) VALUES (2,'member','member@example.com','{member_key}',1);
                  INSERT INTO sessions (token_hash,user_id,expires) VALUES ('legacy-session',2,2000000000);
-                 INSERT INTO stocks (id,name,symbol,asset_class) VALUES (1,'Owner stock','SAME','equity');"
+                 INSERT INTO mcp_tokens (user_id,token_hash) VALUES (2,'{}');
+                 INSERT INTO mcp_oauth_clients VALUES ('client','[]',TRUE);
+                 INSERT INTO mcp_oauth_requests (request_hash,client_id,redirect_uri,challenge,resource,expires,user_id)
+                    VALUES ('request','client','redirect','challenge','resource',2000000000,2);
+                 INSERT INTO mcp_oauth_tokens (refresh_hash,access_hash,grant_id,client_id,user_id,resource,access_expires,refresh_expires)
+                    VALUES ('refresh','access','grant','client',2,'resource',2000000000,2000000000);
+                 INSERT INTO stocks (id,name,symbol,asset_class) VALUES (1,'Owner stock','SAME','equity');",
+                crate::auth::hash("legacy-token")
             ),
         ).await;
 
@@ -415,6 +422,25 @@ mod tests {
         let db = target.connect().await.unwrap();
         let default = PortfolioDb::default_portfolio(db.clone());
         let personal = PortfolioDb::new(db.clone(), 2);
+        // 기존 종목은 미보유여도 관심 종목으로 남기고 이전에 발급된 연결은 개인 전용으로 유지한다.
+        assert!(!model::load_stock(&default, 1).await.unwrap().unwrap().family_only);
+        assert!(!model::load_stock(&personal, 1).await.unwrap().unwrap().family_only);
+        let identity = crate::auth::mcp_user(&db, "legacy-token").await.unwrap().unwrap();
+        assert!(!identity.family_read);
+        assert_eq!(identity.user.portfolio_id, 2);
+        for table in ["mcp_oauth_requests", "mcp_oauth_tokens"] {
+            let row = db.query_one_raw(Statement::from_string(DbBackend::Sqlite,
+                format!("SELECT family_read FROM {table} WHERE user_id=2")
+            )).await.unwrap().unwrap();
+            assert!(!row.try_get_by_index::<bool>(0).unwrap());
+        }
+        let (family, n) = crate::family::snapshot(&default).await.unwrap();
+        assert_eq!(n, 2);
+        assert_eq!(family.holdings.len(), 1);
+        assert_eq!(family.stocks.len(), 1);
+        assert!(family.stocks[0].sector_weights.is_empty());
+        let personal_family = crate::family::snapshot(&personal).await.unwrap().0;
+        assert_eq!(personal_family.stocks[0].sector_weights, [(1, 100.0)].into());
         assert!(model::load_sectors(&personal).await.unwrap()[0].benchmark_etfs.is_empty());
         assert_eq!(
             model::load_settings(&default).await.unwrap().title,
