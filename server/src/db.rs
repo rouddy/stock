@@ -206,6 +206,10 @@ async fn migrate_mysql(db: &DatabaseConnection, target: &DatabaseTarget) -> Resu
         }
         db.execute_unprepared("INSERT IGNORE INTO schema_migrations VALUES (10)").await?;
     }
+    if version < 11 {
+        db.execute_unprepared(include_str!("../migrations/mysql/011_family_strategies.sql")).await?;
+        db.execute_unprepared("INSERT IGNORE INTO schema_migrations VALUES (11)").await?;
+    }
     Ok(())
 }
 
@@ -276,7 +280,7 @@ async fn sqlite_version(db: &impl ConnectionTrait) -> Result<i64> {
 }
 
 async fn migrate_sqlite(db: &DatabaseConnection, target: &DatabaseTarget) -> Result<()> {
-    if sqlite_version(db).await? >= 16 {
+    if sqlite_version(db).await? >= 17 {
         return Ok(());
     }
     let txn = db
@@ -329,6 +333,10 @@ async fn migrate_sqlite(db: &DatabaseConnection, target: &DatabaseTarget) -> Res
     if version < 16 {
         txn.execute_unprepared(include_str!("../migrations/016_mcp_family_read.sql")).await?;
         txn.execute_unprepared("PRAGMA user_version = 16").await?;
+    }
+    if version < 17 {
+        txn.execute_unprepared(include_str!("../migrations/017_family_strategies.sql")).await?;
+        txn.execute_unprepared("PRAGMA user_version = 17").await?;
     }
     txn.commit().await?;
     Ok(())

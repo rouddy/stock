@@ -208,10 +208,10 @@ fn member_id(member: i64, local: i64) -> Result<i64> {
     Ok(-((member << 32) | local))
 }
 
-pub fn same_stock(a: &Stock, b: &Stock) -> bool {
-    match (&a.symbol, &b.symbol) {
+pub fn same_stock(a: &Stock, symbol: Option<&str>, name: &str) -> bool {
+    match (&a.symbol, symbol) {
         (Some(x), Some(y)) => x.eq_ignore_ascii_case(y),
-        (None, None) => a.name.eq_ignore_ascii_case(&b.name),
+        (None, None) => a.name.eq_ignore_ascii_case(name),
         _ => false,
     }
 }
@@ -256,7 +256,7 @@ async fn append_member(combined: &mut Portfolio, user: &User, conn: &DatabaseTra
                 exposures: Vec::new(),
                 updated_at: h.updated_at.clone(),
             };
-            let id = if let Some(existing) = combined.stocks.iter().find(|x| same_stock(x, &s)) {
+            let id = if let Some(existing) = combined.stocks.iter().find(|x| same_stock(x, s.symbol.as_deref(), &s.name)) {
                 existing.id
             } else {
                 if combined.asset_class(class).is_none() {

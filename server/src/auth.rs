@@ -516,6 +516,8 @@ async fn detach(db: &DatabaseConnection, admin: i64, member: i64) -> Result<Stat
     let last = txn.query_one_raw(sql(db, "SELECT id FROM users WHERE parent_id=? LIMIT 1", [admin.into()]))
         .await.map_err(internal)?.is_none();
     for id in [Some(member), last.then_some(admin)].into_iter().flatten() {
+        txn.execute_raw(sql(db, "DELETE FROM family_strategy_templates WHERE user_id=?", [id.into()]))
+            .await.map_err(internal)?;
         for table in ["mcp_tokens", "mcp_oauth_requests", "mcp_oauth_tokens"] {
             let update = format!("UPDATE {table} SET family_read=FALSE WHERE user_id=? AND family_read=TRUE");
             txn.execute_raw(sql(db, &update, [id.into()])).await.map_err(internal)?;

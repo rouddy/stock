@@ -735,6 +735,7 @@ pub fn build(figment: Figment, config: AppConfig, db: DatabaseConnection) -> Roc
             },
         ))
         .mount("/api", auth::routes())
+        .mount("/api", crate::strategy_templates::routes())
         .mount(
             "/api",
             routes![

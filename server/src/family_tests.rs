@@ -172,6 +172,7 @@ async fn mysql_family_and_tokens() {
     let (client, owner) = super::tests::client_for(target, dir.path(), false).await;
     super::tests::check_token_lifecycle(&client, owner.clone()).await;
     check_management(&client).await;
+    check_templates(&client).await;
     super::mcp_oauth_tests::check_oauth(&client, owner).await;
 }
 
@@ -647,4 +648,100 @@ async fn check_management(client: &Client) {
     assert_eq!(dashboard(client, &next, "combined").await["summary"]["totalValue"], 100.0);
     assert_eq!(id(session_info(client, &admin).await), admin_id);
     assert_eq!(session_info(client, &admin).await["user"]["parent_id"], Value::Null);
+}
+
+async fn templates(client: &Client, who: &Session) -> Vec<Value> {
+    let res = client.get("/api/strategy/templates").cookie(who.clone()).dispatch().await;
+    assert_eq!(res.status(), Status::Ok);
+    assert_eq!(res.headers().get_one("Cache-Control"), Some("no-store"));
+    res.into_json().await.unwrap()
+}
+
+#[tokio::test]
+async fn only_explicit_snapshots_can_be_copied_by_current_family() {
+    let (client, _dir, _) = test_client(false).await;
+    check_templates(&client).await;
+}
+
+async fn check_templates(client: &Client) {
+    let a = login(client, "recipient", "recipient@example.com").await;
+    let b = login(client, "author", "author@example.com").await;
+    let other = login(client, "unrelated", "unrelated@example.com").await;
+    let share = "/api/family/strategy";
+    let copy = "/api/strategy/copy";
+    let settings = "/api/strategy/settings";
+    assert_eq!(post(client, &b, share, json!({}), "personal").await.0, Status::Conflict);
+    let examples = templates(client, &b).await;
+    assert_eq!(examples.len(), 1);
+    save(client, &b, copy, json!({"revision":examples[0]["revision"]}), "personal").await;
+    let initial = dashboard(client, &b, "personal").await;
+    assert_eq!(initial["stocks"], json!([]));
+    assert_eq!(initial["accounts"], json!([]));
+    assert_eq!(initial["strategy"]["sectors"].as_array().unwrap().len(), 13);
+    save(client, &b, settings, json!({"title":"비공개 제목","notes":"공유할 원칙","strategy_revised_at":"2026-02-03",
+        "rebalance_band_pp":2.5}), "personal").await;
+    save(client, &a, settings, json!({"title":"내 제목","notes":"기존 원칙","strategy_revised_at":"2025-01-01"}), "personal").await;
+    save(client, &a, "/api/allocation/sectors", json!({"upsert":[{"name":"기존 섹터","target_weight":20}]}), "personal").await;
+    save(client, &b, "/api/stocks", json!({"stocks":[
+        {"name":"가족 종목","symbol":"ABC","asset_class":"equity","sector":"AI Infrastructure",
+         "target_weight":18,"note":"개인 메모","strategy_tags":["내 태그"]},
+        {"name":"관심 종목","symbol":"PRIVATE","asset_class":"equity","sector":"Robotics / Physical AI"}
+    ]}), "personal").await;
+    save(client, &b, "/api/holdings", json!({"holdings":[{"stock_id":1,"quantity":42,"market_value":123456789}]}), "personal").await;
+    join(client, &a, &b).await;
+    assert_eq!(templates(client, &a).await.len(), 1);
+    assert_eq!(post(client, &b, share, json!({}), "combined").await.0, Status::NoContent);
+    let first = templates(client, &a).await.remove(0);
+    assert_eq!(first["author"], "author@example.com");
+    assert_eq!(first["mine"], false);
+    assert_eq!(first["strategy"]["stocks"], json!([]));
+    assert!(first["strategy"]["settings"].get("notes").is_none());
+    assert!(first["strategy"]["settings"].get("strategy_revised_at").is_none());
+    assert_eq!(templates(client, &other).await.len(), 1);
+    let stale = json!({"revision":first["revision"]});
+    for who in [&other, &b] {
+        assert_eq!(post(client, who, copy, stale.clone(), "combined").await.0, Status::Conflict);
+    }
+    let yes = json!({"include_notes":true,"include_stocks":true});
+    assert_eq!(post(client, &b, share, yes.clone(), "personal").await.0, Status::NoContent);
+    assert_eq!(post(client, &a, copy, stale, "combined").await.0, Status::Conflict);
+    save(client, &b, settings, json!({"notes":"다음 버전"}), "personal").await;
+    let second = templates(client, &a).await.remove(0);
+    assert_eq!(second["strategy"]["stocks"].as_array().unwrap().len(), 1);
+    assert_eq!(second["strategy"]["settings"]["notes"], "공유할 원칙");
+    for secret in ["비공개 제목","개인 메모","내 태그","PRIVATE","quantity","123456789","accounts","fx_rates","valuation_date"] {
+        assert!(!second.to_string().contains(secret), "{secret}");
+    }
+
+    // 받는 사람도 본문·종목 적용을 별도로 선택한다. 원장마다 다른 섹터 ID를 이름으로 매칭한다.
+    let query = json!({"query":"{ strategy { settings { title notes strategyRevisedAt rebalanceBandPp } sectorGroups { sectors } } }"});
+    save(client, &a, copy, json!({"revision":second["revision"]}), "personal").await;
+    let (_, saved) = post(client, &a, "/api/graphql", query.clone(), "combined").await;
+    assert_eq!(saved["data"]["strategy"]["settings"], json!({"title":"내 제목","notes":"기존 원칙","strategyRevisedAt":"2025-01-01","rebalanceBandPp":2.5}));
+    assert_eq!(saved["data"]["strategy"]["sectorGroups"].as_array().unwrap().len(), 2);
+    assert!(dashboard(client, &a, "combined").await["stocks"][0]["sector"].is_null());
+    let mut selected = yes.clone();
+    selected["revision"] = second["revision"].clone();
+    let (status, result) = post(client, &a, copy, selected.clone(), "combined").await;
+    assert_eq!(status, Status::Ok, "{result}");
+    assert_eq!(result["stocks_copied"], 1);
+    assert!(result["warnings"][0].as_str().unwrap().contains("120.00%"));
+    let personal = dashboard(client, &a, "personal").await;
+    assert_eq!(personal["stocks"], json!([]));
+    assert_eq!(personal["strategy"]["sectors"].as_array().unwrap().len(), 14);
+    let current = dashboard(client, &a, "combined").await;
+    assert_eq!(current["stocks"][0]["sector"], "AI Infrastructure");
+    assert_eq!(current["stocks"][0]["targetWeight"], 18.0);
+    assert_eq!(remove(client, &b, share).await, Status::NoContent);
+    assert_eq!(post(client, &a, copy, selected, "personal").await.0, Status::Conflict);
+    let (_, saved) = post(client, &a, "/api/graphql", query, "personal").await;
+    assert_eq!(saved["data"]["strategy"]["settings"]["notes"], "공유할 원칙");
+    assert_eq!(saved["data"]["strategy"]["settings"]["strategyRevisedAt"], "2026-02-03");
+    for who in [&a, &b] {
+        assert_eq!(post(client, who, share, yes.clone(), "personal").await.0, Status::NoContent);
+    }
+    assert_eq!(templates(client, &a).await.len(), 3);
+    assert_eq!(post(client, &b, "/api/family/leave", json!({}), "personal").await.0, Status::NoContent);
+    join(client, &a, &b).await;
+    assert_eq!(templates(client, &b).await.len(), 1);
 }

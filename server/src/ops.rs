@@ -512,17 +512,18 @@ pub async fn update_combined_allocations(
     items: Vec<StockAllocationInput>,
 ) -> Result<WriteResult> {
     let txn = db.begin_write().await?;
-    let result = update_combined_allocations_in_txn(&txn, items).await?;
+    // 음수 ID와 가족 소속을 저장 트랜잭션에서 재확인한다.
+    let (combined, _) = crate::family::combined_in_txn(&txn).await?;
+    let result = update_combined_allocations_in_txn(&txn, &combined, items).await?;
     txn.commit().await?;
     Ok(result)
 }
 
 pub(crate) async fn update_combined_allocations_in_txn(
     txn: &PortfolioDb<DatabaseTransaction>,
+    combined: &model::Portfolio,
     mut items: Vec<StockAllocationInput>,
 ) -> Result<WriteResult> {
-    // 음수 ID와 가족 소속을 저장 트랜잭션에서 재확인한다.
-    let (combined, _) = crate::family::combined_in_txn(txn).await?;
     let mut created = std::collections::HashSet::new();
     for item in items.iter_mut().filter(|item| item.id < 0) {
         let source = combined.stock(item.id).context("가족 보유 종목이 변경되었습니다. 새로고침하세요")?;
@@ -2299,7 +2300,7 @@ mod tests {
             .unwrap()
             .try_get_by_index(0)
             .unwrap();
-        assert_eq!(ver, 16);
+        assert_eq!(ver, 17);
 
         let accounts = model::load_accounts(&db).await.unwrap();
         assert_eq!(accounts.len(), 2);
