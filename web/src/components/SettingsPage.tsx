@@ -10,6 +10,7 @@ import {
   type StockView,
 } from '../api'
 import { fmtKrw, fmtNum, fmtPct, fmtPp, fmtSectorAllocations, SECTOR_WEIGHT_EPSILON } from '../format'
+import { StrategyTemplates } from './StrategyTemplates'
 import { PhilosophyEditor } from './PhilosophyEditor'
 import { HoldingsImport } from './HoldingsImport'
 import { Integrations } from './Integrations'
@@ -1881,6 +1882,7 @@ function StockAllocationEditor({
 export function SettingsPage({
   data,
   view,
+  memberIds,
   initialSectorId,
   onSaved,
   onDirtyChange,
@@ -1888,6 +1890,7 @@ export function SettingsPage({
 }: {
   data: Dashboard
   view: PortfolioView
+  memberIds: number[]
   initialSectorId: string | null
   onSaved: () => Promise<void>
   onDirtyChange: (dirty: boolean) => void
@@ -1900,6 +1903,7 @@ export function SettingsPage({
     if (tab === 'integrations') setVisitedIntegrations(true)
     window.history.replaceState(null, '', `#settings?tab=${tab}`)
   }
+  const [strategyVersion, setStrategyVersion] = useState(0)
   const [dirtyPhilosophy, setDirtyPhilosophy] = useState(false)
   const [dirtyAc, setDirtyAc] = useState(false)
   const [dirtySec, setDirtySec] = useState(false)
@@ -1948,6 +1952,11 @@ export function SettingsPage({
     stocksSectionRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' })
   }
 
+  async function afterCopy() {
+    await onSaved()
+    setStrategyVersion(version => version + 1)
+  }
+
   return (
     <div className="settings-page">
       {view === 'combined' && <p className="settings-scope">내 분류와 목표는 개인·가족 화면에 함께 적용됩니다. 가족이 보유한 종목을 분류해도 내 관심종목에는 추가되지 않습니다. 계좌 연동과 엑셀 가져오기는 내 계좌에만 적용됩니다.</p>}
@@ -1969,7 +1978,7 @@ export function SettingsPage({
       </div>
 
       <div hidden={activeTab !== 'allocation'}>
-        <div role="tabpanel" id="panel-allocation" aria-labelledby="tab-allocation" className="settings-panel">
+        <div key={strategyVersion} role="tabpanel" id="panel-allocation" aria-labelledby="tab-allocation" className="settings-panel">
           <AssetClassEditor
             data={data}
             onSaved={onSaved}
@@ -1999,7 +2008,12 @@ export function SettingsPage({
         </div>
       </div>
       <div hidden={activeTab !== 'philosophy'} role="tabpanel" id="panel-philosophy" aria-labelledby="tab-philosophy">
-        <PhilosophyEditor settings={data.summary.settings} onSaved={onSaved} onDirtyChange={setDirtyPhilosophy} />
+        <div className="settings-panel">
+          <PhilosophyEditor key={strategyVersion} settings={data.summary.settings} onSaved={onSaved} onDirtyChange={setDirtyPhilosophy} />
+          {activeTab === 'philosophy' && <StrategyTemplates key={memberIds.join(',')} hasFamily={memberIds.length > 1}
+            hasNotes={!!data.summary.settings.notes.trim()} dirty={dirtyAc || dirtySec || dirtyStocks || dirtyPhilosophy}
+            onCopied={afterCopy} />}
+        </div>
       </div>
       <div hidden={activeTab !== 'import'} role="tabpanel" id="panel-import" aria-labelledby="tab-import">
         <HoldingsImport onSaved={onSaved} />

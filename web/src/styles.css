@@ -1518,3 +1518,27 @@ tr.row-unclassified td:first-child {
 .kb-connection .token-permission { display: flex; align-items: start; }
 .kb-connection .token-permission input { width: auto; margin: 4px 0 0; }
 .token-permission + .card-sub { margin: 6px 0 14px; }
+
+/* 직접 선택한 공유본만 내 전략으로 저장한다. */
+.templates .card-head { flex-wrap: wrap; }
+.templates .settings-scope { margin: 12px 0; }
+.template-section { display: grid; align-content: start; justify-items: start; gap: 12px; min-width: 0; overflow-wrap: anywhere; }
+.template-section > * { max-width: 100%; min-width: 0; }
+.template-section h3 { margin: 0; font-size: 14px; }
+.template-section select {
+  width: 100%;
+  color: inherit;
+  background: var(--page);
+  padding: 8px;
+  border: 1px solid var(--axis);
+  border-radius: 8px;
+  font: inherit;
+}
+.template-section label { display: flex; align-items: start; gap: 8px; }
+.template-section label input { margin: 4px 0 0; }
+.template-preview { width: 100%; border-radius: 8px; background: var(--page); padding: 12px; }
+.template-preview summary { font-weight: 600; cursor: pointer; }
+.template-preview dl { margin: 12px 0 0; padding-top: 8px; border-top: 1px solid var(--border); }
+.template-preview dl div { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; padding: 3px 0; }
+.template-preview dd { margin: 0; white-space: nowrap; font-variant-numeric: tabular-nums; }
+.template-preview small { display: block; color: var(--text-secondary); }

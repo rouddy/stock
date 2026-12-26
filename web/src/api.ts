@@ -619,7 +619,32 @@ export interface DeleteResult {
   deleted: string[]
 }
 
-async function requestJson<T>(method: 'POST' | 'DELETE', url: string, body: unknown, view?: PortfolioView): Promise<T> {
+export interface StrategyTemplate {
+  revision: string
+  author: string | null
+  mine: boolean
+  shared_at: string | null
+  strategy: {
+    settings: StrategySettingsPatch
+    asset_classes: AssetClassSavePayload[]
+    sectors: { name: string; target_weight: number; description: string; benchmark_etfs: string[] | null }[]
+    sector_groups: { name: string }[]
+    stocks: { name: string; symbol: string | null; target_weight: number | null; sector_allocations: SectorAllocation[] }[]
+  }
+}
+
+export interface TemplateOptions {
+  include_notes: boolean
+  include_stocks: boolean
+}
+
+export interface StrategyCopyResult {
+  stocks_copied: number
+  stocks_skipped: number
+  warnings: string[]
+}
+
+async function requestJson<T>(method: 'GET' | 'POST' | 'DELETE', url: string, body?: unknown, view?: PortfolioView): Promise<T> {
   const res = await portfolioFetch(url, {
     method,
     headers: { 'Content-Type': 'application/json', Accept: 'application/json', ...(view && { 'X-Portfolio-View': view }) },
@@ -629,7 +654,7 @@ async function requestJson<T>(method: 'POST' | 'DELETE', url: string, body: unkn
     const text = await res.text()
     throw new Error(text || `${res.status} ${res.statusText}`)
   }
-  return (await res.json()) as T
+  return res.status === 204 ? undefined as T : await res.json() as T
 }
 
 export const api = {
@@ -683,6 +708,11 @@ export const api = {
   createAccount: (account: AccountCreatePayload) =>
     requestJson<unknown>('POST', '/api/accounts', { accounts: [{ ...account, create_only: true }] }),
   deleteAccount: (id: number) => requestJson<DeleteResult>('DELETE', '/api/accounts', { ids: [id] }),
+  strategyTemplates: () => requestJson<StrategyTemplate[]>('GET', '/api/strategy/templates'),
+  shareStrategy: (options: TemplateOptions) => requestJson<void>('POST', '/api/family/strategy', options),
+  unshareStrategy: () => requestJson<void>('DELETE', '/api/family/strategy'),
+  copyStrategy: (revision: string, options: TemplateOptions) =>
+    requestJson<StrategyCopyResult>('POST', '/api/strategy/copy', { revision, ...options }),
   saveStrategySettings: (patch: StrategySettingsPatch) =>
     requestJson<unknown>('POST', '/api/strategy/settings', patch),
   saveAssetClasses: (payload: { upsert: AssetClassSavePayload[]; delete: string[] }) =>
