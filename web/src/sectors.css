@@ -68,7 +68,7 @@
   gap: 4px 12px;
 }
 .sector-toolbar .sector-back { align-self: center; }
-.sector-toolbar ~ .card :is(a, button, select, [tabindex]) { scroll-margin-top: 52px; }
+.sector-toolbar ~ * :is(a, button, select, [tabindex]) { scroll-margin-top: 52px; }
 .contribution-switch {
   display: inline-flex;
   align-items: center;
@@ -131,9 +131,89 @@
 
 @media (max-width: 480px) {
   .page:has(.sector-grid, .sector-heading) { padding-inline: 12px; }
-  .sector-heading, .sector-tile, .sector-stocks .card { padding: 14px; }
+  .sector-heading, .sector-tile, .sector-donut, .sector-stocks .card { padding: 14px; }
   .sector-stocks table.data { font-size: 12px; }
   .sector-stocks table.data th { font-size: 11px; }
+}
+
+/* 섹터 전체 구성과 시총을 확인한 기업의 비교를 나란히 표시한다. */
+.sector-overview {
+  display: grid;
+  grid-template-columns: minmax(290px, 30%) minmax(0, 1fr);
+  align-items: start;
+  gap: 16px;
+}
+.sector-donut { word-break: keep-all; }
+.sector-donut-body { display: grid; align-items: center; gap: 14px; }
+.sector-donut-ring {
+  position: relative;
+  width: min(100%, 212px);
+  justify-self: center;
+}
+.sector-donut-ring svg { display: block; width: 100%; }
+.sector-donut-ring circle { cursor: pointer; }
+.sector-donut-center {
+  position: absolute;
+  inset: 20%;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 2px;
+  color: var(--text-secondary);
+  font-size: 12.5px;
+  pointer-events: none;
+}
+.sector-donut-center span { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.sector-donut-center strong { color: var(--text-primary); font-size: 19px; }
+.sector-donut-legend {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  max-height: 288px;
+  overflow-y: auto;
+  scrollbar-width: thin;
+  /* 스크롤할 항목이 남은 쪽에만 그림자를 표시한다. */
+  background:
+    linear-gradient(var(--surface-1) 50%, transparent) top / 100% 28px local,
+    linear-gradient(transparent, var(--surface-1) 50%) bottom / 100% 28px local,
+    linear-gradient(var(--border), transparent) top / 100% 12px scroll,
+    linear-gradient(transparent, var(--border)) bottom / 100% 12px scroll;
+  background-repeat: no-repeat;
+}
+.sector-donut-legend button {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 9px;
+  width: 100%;
+  min-height: 36px;
+  padding: 6px;
+  background: none;
+  border: 0;
+  border-radius: 6px;
+  font: inherit;
+  font-size: 13px;
+  color: var(--text-primary);
+  text-align: left;
+  cursor: pointer;
+  overflow-wrap: anywhere;
+  outline-offset: -2px;
+}
+.sector-donut-legend button.active { background: var(--hover); }
+.sector-donut-legend .swatch { margin: 0; border-radius: 50%; }
+
+@media (min-width: 981px) {
+  .sector-overview .weight-comparison li {
+    grid-template-columns: minmax(146px, 1fr) minmax(205px, 1.6fr) 88px 82px;
+    gap: 16px;
+  }
+}
+@media (max-width: 980px) {
+  .sector-overview { grid-template-columns: minmax(0, 1fr); }
+}
+@media (min-width: 580px) and (max-width: 980px) {
+  .sector-donut-body { grid-template-columns: 40% minmax(0, 1fr); }
 }
 
 /* 시총·벤치마크 공통 비교표 */
