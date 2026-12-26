@@ -504,47 +504,37 @@ pub async fn update_stock_allocations(db: &PortfolioDb, items: Vec<StockAllocati
     Ok(result)
 }
 
-/// 자녀 전용 종목의 통합 분류를 처음 저장할 때 부모 원장에 전략용 종목을 만든다.
+/// 가족에게만 있는 종목을 로그인한 사용자의 기준으로 분류한다.
 pub async fn update_combined_allocations(
     db: &PortfolioDb,
     mut items: Vec<StockAllocationInput>,
-    combined: &model::Portfolio,
 ) -> Result<WriteResult> {
     let txn = db.begin_write().await?;
-    for item in &mut items {
-        if item.id >= 0 {
-            continue;
+    // 음수 ID와 가족 소속을 저장 트랜잭션에서 재확인한다.
+    let (combined, _) = crate::family::combined_in_txn(&txn).await?;
+    let mut created = std::collections::HashSet::new();
+    for item in items.iter_mut().filter(|item| item.id < 0) {
+        let source = combined.stock(item.id).context("가족 보유 종목이 변경되었습니다. 새로고침하세요")?;
+        if !created.insert(item.id) {
+            bail!("같은 종목을 두 번 지정할 수 없습니다");
         }
-        let source = combined.stock(item.id).context("통합 종목이 변경되었습니다. 새로고침하세요")?;
-        let existing = model::load_stocks(&txn).await?;
-        if let Some(stock) = existing.iter().find(|s| crate::family::same_stock(s, source)) {
-            item.id = stock.id;
-        } else {
-            // 최초 통합 편집도 기존 섹터에서 출발해 변경 사유와 이력을 같은 트랜잭션에서 처리한다.
-            let initial_class = if source.asset_class == crate::family::UNASSIGNED {
-                let code = item.asset_class.trim().to_ascii_lowercase();
-                if code == crate::family::UNASSIGNED || combined.asset_class(&code).is_none() {
-                    bail!("{}에 적용할 통합 자산군을 선택하세요", source.name);
-                }
-                code
-            } else {
-                source.asset_class.clone()
-            };
-            let row = stock::ActiveModel {
-                portfolio_id: Set(txn.id),
-                id: Set(txn.next_id(LocalId::Stock).await?),
-                name: Set(source.name.clone()),
-                symbol: Set(source.symbol.clone()),
-                asset_class: Set(initial_class),
-                ..Default::default()
-            }
-            .insert(&txn.conn)
-            .await?;
-            if !source.sector_weights.is_empty() {
-                replace_stock_sectors(&txn, row.id, &source.sector_weights).await?;
-            }
-            item.id = row.id;
+        // 합산 시 내 종목과 매칭된 경우에는 이미 양수 ID를 갖는다.
+        let code = item.asset_class.trim().to_ascii_lowercase();
+        if code == crate::family::UNASSIGNED || combined.asset_class(&code).is_none() {
+            bail!("{}에 적용할 내 자산군을 선택하세요", source.name);
         }
+        let id = txn.next_id(LocalId::Stock).await?;
+        stock::ActiveModel {
+            portfolio_id: Set(txn.id),
+            id: Set(id),
+            name: Set(source.name.clone()),
+            symbol: Set(source.symbol.clone()),
+            asset_class: Set(code),
+            ..Default::default()
+        }
+        .insert(&txn.conn)
+        .await?;
+        item.id = id;
     }
     let result = allocations_in_txn(&txn, items).await?;
     txn.commit().await?;

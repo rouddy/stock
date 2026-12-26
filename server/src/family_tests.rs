@@ -30,7 +30,7 @@ async fn save(client: &Client, who: &Session, url: &str, body: Value, view: &str
 
 async fn dashboard(client: &Client, who: &Session, view: &str) -> Value {
     let (status, value) = post(client,who,"/api/graphql",json!({"query":
-        "{ summary { totalValue holdingCount } accounts { id accountNumber portfolioOwner value } holdings { id stockId owner accountId fxRate } stocks { id name targetWeight sector assetClass valueKrw } strategy { assetClasses { code } sectors { name } } }"}),view).await;
+        "{ summary { totalValue holdingCount } accounts { id accountNumber portfolioOwner value } holdings { id stockId owner accountId fxRate } stocks { id name targetWeight sector assetClass valueKrw note strategyTags } strategy { assetClasses { code } sectors { name } } }"}),view).await;
     assert_eq!(status, Status::Ok, "{value}");
     assert!(value.get("errors").is_none(), "{value}");
     value["data"].clone()
@@ -281,9 +281,20 @@ async fn check_family(client: Client, parent: Session) {
     );
 
     let family = dashboard(&client, &parent, "combined").await;
-    let request = json!({"etf":"SOXX","symbol":"NVDA"});
-    assert_eq!(post(&client, &child, "/api/sectors/1/watchlist", request, "combined").await.0, Status::Forbidden);
-    assert_eq!(family, dashboard(&client, &child, "combined").await);
+    let child_family = dashboard(&client, &child, "combined").await;
+    assert_eq!(family["summary"], child_family["summary"]);
+    assert_eq!(child_family["stocks"][0]["targetWeight"], 30.0);
+    assert_eq!(child_family["stocks"][0]["sector"], "개인 기술");
+    assert_eq!(child_family["strategy"]["sectors"][0]["name"], "개인 기술");
+    assert_eq!(family["stocks"][0]["sector"], Value::Null);
+    assert_eq!(family["strategy"]["sectors"][0]["name"], "통합 기술");
+    assert_eq!(dashboard(&client, &parent, "personal").await["summary"]["totalValue"], 12000.0);
+    // 두 사용자의 개인 ID가 같아도 다른 사용자의 잔고는 음수이므로 수정할 수 없다.
+    let foreign_id = child_family["holdings"].as_array().unwrap().iter()
+        .find_map(|h| h["id"].as_i64().filter(|id| *id < 0)).unwrap();
+    assert_eq!(post(&client, &child, "/api/holdings",
+        json!({"holdings":[{"id":foreign_id,"market_value":900}]}), "combined").await.0, Status::BadRequest);
+    assert_eq!(post(&client, &child, "/api/graphql", json!({"query":"{stocks{id}}"}), "unknown").await.0, Status::BadRequest);
     assert_eq!(family["summary"]["totalValue"], 27125.0);
     assert_eq!(family["accounts"].as_array().unwrap().len(), 2);
     assert_ne!(family["accounts"][0]["id"], family["accounts"][1]["id"]);
@@ -306,7 +317,7 @@ async fn check_family(client: Client, parent: Session) {
         )
         .await
         .0,
-        Status::Forbidden
+        Status::BadRequest
     );
     assert_eq!(
         post(
@@ -321,7 +332,7 @@ async fn check_family(client: Client, parent: Session) {
         Status::BadRequest
     );
     save(&client, &parent, "/api/allocation/stocks", allocation, "combined").await;
-    let combined = dashboard(&client, &child, "combined").await;
+    let combined = dashboard(&client, &parent, "combined").await;
     assert_eq!(combined["stocks"][1]["targetWeight"], 18.0);
     assert_eq!(combined["stocks"][1]["sector"], "통합 기술");
     let private = dashboard(&client, &child, "personal").await;
@@ -334,18 +345,13 @@ async fn check_family(client: Client, parent: Session) {
         dashboard(&client, &stranger, "combined").await["summary"]["holdingCount"],
         0
     );
-    assert_eq!(
-        post(
-            &client,
-            &parent,
-            "/api/graphql",
-            json!({"query":"{stocks{id}}"}),
-            "personal"
-        )
-        .await
-        .0,
-        Status::Forbidden
-    );
+    assert_eq!(child_family, dashboard(&client, &child, "combined").await);
+    // 구성원도 가족 화면에서 자신의 목표를 수정한다.
+    save(&client, &child, "/api/allocation/stocks",
+        json!({"stocks":[{"id":1,"asset_class":"equity","target_weight":41}]}), "combined").await;
+    assert_eq!(dashboard(&client, &child, "personal").await["stocks"][0]["targetWeight"], 41.0);
+    assert_eq!(dashboard(&client, &parent, "combined").await, combined);
+    let private = dashboard(&client, &child, "personal").await;
     let again = login(&client, "child", "child@example.com").await;
     assert_eq!(private, dashboard(&client, &again, "personal").await);
 }

@@ -373,7 +373,7 @@ async fn session(
         invitations.push(json!({"id": row.try_get::<i64>("","id").map_err(internal)?,
             "from": row.try_get::<String>("","email").map_err(internal)?}));
     }
-    let members = crate::family::members(db, user.parent_id.unwrap_or(user.id))
+    let members = crate::family::members(&crate::portfolio_db::PortfolioDb::new(db.inner().clone(), user.portfolio_id))
         .await
         .map_err(internal)?;
     Ok(json!({"user":user, "members":members, "invitations":invitations}))
