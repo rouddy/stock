@@ -418,7 +418,7 @@ pub(crate) async fn upsert_stock_in_txn(db: &PortfolioDb<DatabaseTransaction>, i
     }
 }
 
-/// ETF 비교표에서 미등록 종목만 신규 생성한다. 기존 분류와 목표는 덮어쓰지 않는다.
+/// ETF 비교표에서 관심 종목을 추가한다. 가족 분류가 있으면 분류와 목표를 유지하며 전환한다.
 pub async fn watch_etf_stock(
     db: &PortfolioDb,
     sector_id: i64,
@@ -432,11 +432,22 @@ pub async fn watch_etf_stock(
         .context("벤치마크 설정이 변경되었습니다. 새로고침하세요")?;
     // ETF 외부 조회와 쓰기 사이에 다른 요청이 먼저 등록했을 수 있다.
     let key = crate::research::canonical_symbol(symbol);
-    if model::load_stocks(&txn).await?.iter().any(|s| match &s.symbol {
+    if let Some(existing) = model::load_stocks(&txn).await?.into_iter().find(|s| match &s.symbol {
         Some(ticker) => crate::research::canonical_symbol(ticker) == key,
         None => s.name.eq_ignore_ascii_case(name.trim()),
     }) {
-        bail!("이미 등록된 종목입니다. 기존 분류와 목표를 유지했습니다");
+        if !existing.family_only || existing.symbol.is_none() {
+            bail!("이미 등록된 종목입니다. 기존 분류와 목표를 유지했습니다");
+        }
+        stock::ActiveModel {
+            portfolio_id: Set(txn.id),
+            id: Set(existing.id),
+            family_only: Set(false),
+            updated_at: Set(now()),
+            ..Default::default()
+        }.update(&txn.conn).await?;
+        txn.commit().await?;
+        return Ok(existing.id);
     }
     let id = upsert_stock_in_txn(&txn, StockInput {
         name: Some(name.to_owned()),
@@ -479,6 +490,45 @@ pub async fn delete_stocks(db: &PortfolioDb, ids: &[i64]) -> Result<Vec<String>>
     }
     txn.commit().await?;
     Ok(deleted)
+}
+
+/// 매도·탈퇴 등으로 화면에서 사라진 종목도 내가 저장한 분류는 정리할 수 있다.
+#[derive(Serialize)]
+pub struct FamilyClassification {
+    id: i64,
+    name: String,
+    symbol: Option<String>,
+    asset_class: String,
+    sector_allocations: Vec<SectorAllocation>,
+    target_weight: Option<f64>,
+}
+
+pub async fn family_classifications(db: &PortfolioDb) -> Result<Vec<FamilyClassification>> {
+    let txn = db.begin().await?;
+    let sectors = model::load_sectors(&txn).await?;
+    let list = model::load_stocks(&txn).await?.into_iter().filter(|s| s.family_only)
+        .map(|s| FamilyClassification {
+            id: s.id,
+            name: s.name,
+            symbol: s.symbol,
+            asset_class: s.asset_class,
+            sector_allocations: model::named_sector_allocations(&s.sector_weights, &sectors),
+            target_weight: s.target_weight,
+        }).collect();
+    txn.commit().await?;
+    Ok(list)
+}
+
+pub async fn forget_family_classification(db: &PortfolioDb, id: i64) -> Result<bool> {
+    let txn = db.begin_write().await?;
+    // 조회한 뒤 본인이 매수하거나 관심 종목으로 전환한 경우에는 삭제하지 않는다.
+    let result = stock::Entity::delete_many()
+        .filter(stock::Column::PortfolioId.eq(txn.id))
+        .filter(stock::Column::Id.eq(id))
+        .filter(stock::Column::FamilyOnly.eq(true))
+        .exec(&txn.conn).await?;
+    txn.commit().await?;
+    Ok(result.rows_affected == 1)
 }
 
 #[derive(Debug, Deserialize)]

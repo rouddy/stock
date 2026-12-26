@@ -619,6 +619,15 @@ export interface DeleteResult {
   deleted: string[]
 }
 
+export interface FamilyClassification {
+  id: number
+  name: string
+  symbol: string | null
+  asset_class: string
+  sector_allocations: SectorAllocation[]
+  target_weight: number | null
+}
+
 export interface StrategyTemplate {
   revision: string
   author: string | null
@@ -708,6 +717,8 @@ export const api = {
   createAccount: (account: AccountCreatePayload) =>
     requestJson<unknown>('POST', '/api/accounts', { accounts: [{ ...account, create_only: true }] }),
   deleteAccount: (id: number) => requestJson<DeleteResult>('DELETE', '/api/accounts', { ids: [id] }),
+  familyClassifications: () => requestJson<FamilyClassification[]>('GET', '/api/allocation/family-classifications'),
+  forgetFamilyClassification: (id: number) => requestJson<void>('DELETE', `/api/allocation/family-classifications/${id}`),
   strategyTemplates: () => requestJson<StrategyTemplate[]>('GET', '/api/strategy/templates'),
   shareStrategy: (options: TemplateOptions) => requestJson<void>('POST', '/api/family/strategy', options),
   unshareStrategy: () => requestJson<void>('DELETE', '/api/family/strategy'),

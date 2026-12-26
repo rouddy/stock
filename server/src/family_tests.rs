@@ -745,3 +745,41 @@ async fn check_templates(client: &Client) {
     join(client, &a, &b).await;
     assert_eq!(templates(client, &b).await.len(), 1);
 }
+
+#[tokio::test]
+async fn saved_family_classifications_can_be_cleared_but_not_after_watchlist_promotion() {
+    let (client, _dir, admin) = test_client(false).await;
+    let viewer = login(&client, "mapper", "mapper@example.com").await;
+    join(&client, &admin, &viewer).await;
+    save(&client, &viewer, "/api/allocation/sectors", json!({"upsert":[
+        {"name":"분류","benchmark_etfs":["XCLAS"]},{"name":"삭제 예정"}
+    ]}), "personal").await;
+    save(&client, &admin, "/api/holdings", json!({"holdings":[
+        {"name":"테스트 A","symbol":"MAPA","asset_class":"equity","market_value":300},
+        {"name":"테스트 B","symbol":"MAPB","asset_class":"equity","market_value":200}
+    ]}), "personal").await;
+    let all = dashboard(&client, &viewer, "combined").await;
+    save(&client, &viewer, "/api/allocation/stocks", json!({"stocks":[
+        {"id":all["stocks"][0]["id"],"asset_class":"equity","sector":"분류","target_weight":12,"sector_change_reason":"내 기준"},
+        {"id":all["stocks"][1]["id"],"asset_class":"equity","sector":"삭제 예정","sector_change_reason":"내 기준"}
+    ]}), "combined").await;
+    assert_eq!(post(&client, &viewer, "/api/family/leave", json!({}), "personal").await.0, Status::NoContent);
+    assert_eq!(dashboard(&client, &viewer, "combined").await["stocks"], json!([]));
+    let path = "/api/allocation/family-classifications";
+    let list = client.get(path).cookie(viewer.clone()).dispatch().await.into_json::<Vec<Value>>().await.unwrap();
+    assert_eq!(list.len(), 2);
+    assert_eq!(list[0]["symbol"], "MAPA");
+    assert_eq!(list[1]["sector_allocations"], json!([{"sector":"삭제 예정","weight":100.0}]));
+    let url = format!("{path}/{}", list[1]["id"]);
+    assert_eq!(remove(&client, &admin, &url).await, Status::Conflict);
+    assert_eq!(remove(&client, &viewer, &url).await, Status::NoContent);
+    assert_eq!(remove(&client, &viewer, &url).await, Status::Conflict);
+    save(&client, &viewer, "/api/allocation/sectors", json!({"delete_ids":[2]}), "personal").await;
+    crate::research::cache_test_fund("XCLAS", b"Fund Holdings as of,\"Nov 27, 2026\"\nTicker,Name,Asset Class,Exchange,Weight (%)\nMAPA,Example,Equity,NASDAQ,20\n").await;
+    save(&client, &viewer, "/api/sectors/1/watchlist", json!({"etf":"XCLAS","symbol":"MAPA"}), "personal").await;
+    assert_eq!(remove(&client, &viewer, &format!("{path}/{}", list[0]["id"])).await, Status::Conflict);
+    let mine = dashboard(&client, &viewer, "personal").await;
+    assert_eq!(mine["stocks"][0]["targetWeight"], 12.0);
+    assert_eq!(mine["stocks"][0]["sector"], "분류");
+    assert_eq!(dashboard(&client, &admin, "personal").await["summary"]["holdingCount"], 2);
+}

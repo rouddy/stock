@@ -10,6 +10,7 @@ import {
   type StockView,
 } from '../api'
 import { fmtKrw, fmtNum, fmtPct, fmtPp, fmtSectorAllocations, SECTOR_WEIGHT_EPSILON } from '../format'
+import { FamilyClassifications } from './FamilyClassifications'
 import { StrategyTemplates } from './StrategyTemplates'
 import { PhilosophyEditor } from './PhilosophyEditor'
 import { HoldingsImport } from './HoldingsImport'
@@ -2005,6 +2006,8 @@ export function SettingsPage({
             onDirtyChange={setDirtyStocks}
             sectionRef={stocksSectionRef}
           />
+          {activeTab === 'allocation' && <FamilyClassifications
+            data={data} dirty={dirtyAc || dirtySec || dirtyStocks} onSaved={onSaved} />}
         </div>
       </div>
       <div hidden={activeTab !== 'philosophy'} role="tabpanel" id="panel-philosophy" aria-labelledby="tab-philosophy">

@@ -392,6 +392,20 @@ async fn save_strategy_settings(db: Scope, data: Data<'_>) -> JsonApiResult {
     to_json_response(&json!({ "settings": settings }))
 }
 
+#[get("/allocation/family-classifications")]
+async fn family_classifications(db: Scope) -> JsonApiResult {
+    let list = ops::family_classifications(db.inner()).await.map_err(auth::internal)?;
+    to_json_response(&list)
+}
+
+#[delete("/allocation/family-classifications/<id>")]
+async fn forget_family_classification(db: Scope, id: i64) -> Result<Status, auth::HttpError> {
+    if !ops::forget_family_classification(db.inner(), id).await.map_err(auth::internal)? {
+        return Err((Status::Conflict, "이미 삭제되었거나 내 관리 종목으로 전환되었습니다".into()));
+    }
+    Ok(Status::NoContent)
+}
+
 #[post("/allocation/asset-classes", data = "<data>", format = "application/json")]
 async fn save_asset_classes(db: Scope, data: Data<'_>) -> JsonApiResult {
     let input: ops::SaveAssetClassesInput = read_json_body(data).await?;
@@ -766,6 +780,8 @@ pub fn build(figment: Figment, config: AppConfig, db: DatabaseConnection) -> Roc
                 api_delete_stocks,
                 api_delete_stock_one,
                 save_strategy_settings,
+                family_classifications,
+                forget_family_classification,
                 save_asset_classes,
                 save_sectors,
                 save_stocks_allocation

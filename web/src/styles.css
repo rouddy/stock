@@ -1542,3 +1542,17 @@ tr.row-unclassified td:first-child {
 .template-preview dl div { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; padding: 3px 0; }
 .template-preview dd { margin: 0; white-space: nowrap; font-variant-numeric: tabular-nums; }
 .template-preview small { display: block; color: var(--text-secondary); }
+
+.family-classifications summary { cursor: pointer; font-size: 15px; font-weight: 600; }
+.family-classifications ul { list-style: none; padding: 0; margin: 12px 0 0; }
+.family-classifications li {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 12px 0;
+  border-top: 1px solid var(--border);
+  overflow-wrap: anywhere;
+}
+.family-classifications .chip { margin-left: 8px; }
