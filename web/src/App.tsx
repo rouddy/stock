@@ -250,7 +250,7 @@ function PortfolioScreen({ session, view, setView, refresh }: {
               <div className="card empty-state">
                 <h2>보유 종목이 없습니다</h2>
                 <p><a className="text-link" href="#settings?tab=import">내 증권사 잔고 엑셀 가져오기</a></p>
-                <p><a className="text-link" href="#settings?tab=allocation">내 자산배분 설정하기</a></p>
+                <p><a className="text-link" href="#settings?tab=philosophy">투자철학 작성하기</a> · <a className="text-link" href="#settings?tab=allocation">내 자산배분 설정하기</a></p>
               </div>
             ) : (
               <>

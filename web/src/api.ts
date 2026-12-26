@@ -545,6 +545,15 @@ async function graphql<T>(view: PortfolioView, query: string, variables?: Record
   return body.data
 }
 
+export interface StrategySettingsPatch {
+  notes?: string
+  strategy_revised_at?: string | null
+  single_holding_max_weight?: number
+  rebalance_band_pp?: number
+  holding_buy_stop_pp?: number
+  holding_rebalance_pp?: number
+}
+
 export interface AssetClassSavePayload {
   code: string
   name: string
@@ -673,6 +682,8 @@ export const api = {
   createAccount: (account: AccountCreatePayload) =>
     requestJson<unknown>('POST', '/api/accounts', { accounts: [{ ...account, create_only: true }] }),
   deleteAccount: (id: number) => requestJson<DeleteResult>('DELETE', '/api/accounts', { ids: [id] }),
+  saveStrategySettings: (patch: StrategySettingsPatch) =>
+    requestJson<unknown>('POST', '/api/strategy/settings', patch),
   saveAssetClasses: (payload: { upsert: AssetClassSavePayload[]; delete: string[] }) =>
     requestJson<SaveAllocationResult>('POST', '/api/allocation/asset-classes', payload),
   saveSectors: (payload: { upsert: SectorSavePayload[]; delete_ids: number[] }) =>

@@ -468,7 +468,7 @@ function inline(text: string): ReactNode[] {
   })
 }
 
-function Markdown({ source }: { source: string }) {
+export function Markdown({ source }: { source: string }) {
   const blocks: ReactNode[] = []
   let list: { ordered: boolean; items: string[] } | null = null
   const flush = () => {
@@ -501,7 +501,7 @@ function Markdown({ source }: { source: string }) {
 export function NotesCard({ s }: { s: Summary }) {
   const st = s.settings
   return (
-    <Card title="전략 원칙 · 점검 규칙" sub="MCP update_settings(notes)로 수정">
+    <Card title="내 투자철학 · 점검 기준" actions={<a className="text-link" href="#settings?tab=philosophy">투자철학 편집</a>}>
       <dl className="rules">
         <div>
           <dt>단일 종목 한도</dt>

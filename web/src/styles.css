@@ -1460,3 +1460,28 @@ tr.row-unclassified td:first-child {
   .kpi-row .kpi:last-child:nth-child(even) { grid-column: 1 / -1; }
   .classification-status a { margin-left: 0; }
 }
+
+.philosophy-editor fieldset {
+  display: grid;
+  gap: 18px;
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  border: none;
+}
+.philosophy-editor label { display: grid; gap: 8px; font-weight: 600; }
+.philosophy-editor textarea {
+  min-width: 0;
+  width: 100%;
+  resize: vertical;
+  padding: 12px;
+  background: var(--page);
+  border: 1px solid var(--axis);
+  border-radius: 8px;
+  font: inherit;
+  font-weight: 400;
+  line-height: 1.6;
+  color: var(--text-primary);
+}
+.notes-preview { min-width: 0; overflow-wrap: anywhere; }
+.philosophy-editor .integration-fields { grid-template-columns: repeat(auto-fit, minmax(min(100%, 14rem), 1fr)); }

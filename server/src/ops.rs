@@ -1830,11 +1830,11 @@ pub async fn delete_strategy_items(db: &PortfolioDb, input: DeleteStrategyInput)
 
 // ───────────────────────── 설정 ─────────────────────────
 
+/// 웹과 MCP가 함께 쓰는 개인 투자 전략 입력. 원장의 평가 기준일은 시세 API에서만 갱신한다.
 #[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SettingsInput {
     pub title: Option<String>,
-    #[serde(default, deserialize_with = "nullable")]
-    pub valuation_date: Option<Option<String>>,
     #[serde(default, deserialize_with = "nullable")]
     pub strategy_revised_at: Option<Option<String>>,
     pub single_holding_max_weight: Option<f64>,
@@ -1849,9 +1849,6 @@ pub async fn update_settings(db: &PortfolioDb, input: SettingsInput) -> Result<S
     let mut s = model::load_settings(&txn).await?;
     if let Some(t) = &input.title {
         s.title = non_empty("title", t)?;
-    }
-    if let Some(d) = input.valuation_date {
-        s.valuation_date = opt_text(d).map(|d| check_date("valuation_date", &d)).transpose()?;
     }
     if let Some(d) = input.strategy_revised_at {
         s.strategy_revised_at = opt_text(d).map(|d| check_date("strategy_revised_at", &d)).transpose()?;

@@ -383,6 +383,15 @@ async fn delete_view_stocks(db: Scope, ids: &[i64]) -> JsonApiResult {
     to_json_response(&json!({ "deleted": deleted }))
 }
 
+#[post("/strategy/settings", data = "<data>", format = "application/json")]
+async fn save_strategy_settings(db: Scope, data: Data<'_>) -> JsonApiResult {
+    let input: ops::SettingsInput = read_json_body(data).await?;
+    let settings = ops::update_settings(db.inner(), input)
+        .await
+        .map_err(|e| (Status::BadRequest, format!("{e:#}")))?;
+    to_json_response(&json!({ "settings": settings }))
+}
+
 #[post("/allocation/asset-classes", data = "<data>", format = "application/json")]
 async fn save_asset_classes(db: Scope, data: Data<'_>) -> JsonApiResult {
     let input: ops::SaveAssetClassesInput = read_json_body(data).await?;
@@ -752,6 +761,7 @@ pub fn build(figment: Figment, config: AppConfig, db: DatabaseConnection) -> Roc
                 watch_etf_stock,
                 api_delete_stocks,
                 api_delete_stock_one,
+                save_strategy_settings,
                 save_asset_classes,
                 save_sectors,
                 save_stocks_allocation

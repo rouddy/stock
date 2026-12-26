@@ -197,19 +197,6 @@ struct ImportXlsxArgs {
     valuation_date: Option<String>,
 }
 
-/// MCP용 설정 변경 인자 (사실 데이터인 valuation_date는 제외)
-#[derive(Deserialize)]
-struct McpSettingsArgs {
-    title: Option<String>,
-    #[serde(default, deserialize_with = "ops::nullable")]
-    strategy_revised_at: Option<Option<String>>,
-    single_holding_max_weight: Option<f64>,
-    holding_buy_stop_pp: Option<f64>,
-    holding_rebalance_pp: Option<f64>,
-    rebalance_band_pp: Option<f64>,
-    notes: Option<String>,
-}
-
 /// None이면 알 수 없는 도구
 async fn run_tool(db: &PortfolioDb, kb: Option<&Kb>, name: &str, args: Value, transport: Transport) -> Option<Result<Value>> {
     Some(match name {
@@ -347,17 +334,7 @@ async fn update_settings(db: &PortfolioDb, args: Value) -> Result<Value> {
     if args.get("valuation_date").is_some() {
         bail!("valuation_date는 사실 데이터이므로 update_settings로 수정할 수 없습니다. 시세·환율 API(/api/market-data) 또는 엑셀 임포트를 사용하세요");
     }
-    let a: McpSettingsArgs = parse(args)?;
-    let input = ops::SettingsInput {
-        title: a.title,
-        valuation_date: None,
-        strategy_revised_at: a.strategy_revised_at,
-        single_holding_max_weight: a.single_holding_max_weight,
-        holding_buy_stop_pp: a.holding_buy_stop_pp,
-        holding_rebalance_pp: a.holding_rebalance_pp,
-        rebalance_band_pp: a.rebalance_band_pp,
-        notes: a.notes,
-    };
+    let input = parse(args)?;
     Ok(json!({ "settings": ops::update_settings(db, input).await? }))
 }
 

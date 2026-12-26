@@ -243,7 +243,6 @@ pub async fn seed_example(db: &PortfolioDb, force: bool) -> Result<()> {
         db,
         SettingsInput {
             title: Some("가족 포트폴리오".into()),
-            valuation_date: Some(Some("2026-11-06".into())),
             strategy_revised_at: Some(Some("2026-11-08".into())),
             single_holding_max_weight: Some(30.0),
             holding_buy_stop_pp: Some(3.0),
@@ -257,7 +256,7 @@ pub async fn seed_example(db: &PortfolioDb, force: bool) -> Result<()> {
     ops::update_market_data(
         db,
         MarketDataInput {
-            valuation_date: None,
+            valuation_date: Some("2026-11-06".into()),
             fx_rates: Some(BTreeMap::from([("USD".into(), USD_KRW), ("JPY".into(), JPY_KRW)])),
             prices: None,
         },

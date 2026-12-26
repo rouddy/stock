@@ -420,6 +420,29 @@ async fn classification_is_private_and_keeps_the_full_equity_denominator() {
 }
 
 #[tokio::test]
+async fn family_settings_edit_only_my_strategy_and_reject_ledger_fields() {
+    let (client, _dir, admin) = test_client(false).await;
+    let member = login(&client, "member", "member@example.com").await;
+    join(&client, &admin, &member).await;
+    let url = "/api/strategy/settings";
+    save(&client, &admin, url, json!({"notes":"관리자 전략"}), "personal").await;
+    save(&client, &member, url, json!({"notes":"# 장기 투자","strategy_revised_at":"2026-01-01",
+        "single_holding_max_weight":20,"rebalance_band_pp":2.5}), "combined").await;
+    for bad in [json!({"valuation_date":"2026-01-02"}), json!({"portfolio_id":0}),
+        json!({"notes":"저장 금지","rebalance_band_pp":-1}), json!({"strategy_revised_at":"2026-02-31"})] {
+        assert_eq!(post(&client, &member, url, bad, "combined").await.0, Status::BadRequest);
+    }
+    let q = json!({"query":"{summary {settings {notes strategyRevisedAt rebalanceBandPp}} strategy {settings {notes}}}"});
+    for view in ["personal","combined"] {
+        let (_, res) = post(&client, &member, "/api/graphql", q.clone(), view).await;
+        assert_eq!(res["data"]["summary"]["settings"], json!({"notes":"# 장기 투자","strategyRevisedAt":"2026-01-01","rebalanceBandPp":2.5}));
+        assert_eq!(res["data"]["strategy"]["settings"]["notes"], "# 장기 투자");
+        let (_, res) = post(&client, &admin, "/api/graphql", q.clone(), view).await;
+        assert_eq!(res["data"]["summary"]["settings"]["notes"], "관리자 전략");
+    }
+}
+
+#[tokio::test]
 async fn login_state_logout_and_anonymous_access() {
     let (client, _dir, session) = test_client(false).await;
     for url in ["/api/graphql?query=%7Bstocks%7Bid%7D%7D", "/api/integrations/kb"] {

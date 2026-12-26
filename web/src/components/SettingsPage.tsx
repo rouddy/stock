@@ -10,6 +10,7 @@ import {
   type StockView,
 } from '../api'
 import { fmtKrw, fmtNum, fmtPct, fmtPp, fmtSectorAllocations, SECTOR_WEIGHT_EPSILON } from '../format'
+import { PhilosophyEditor } from './PhilosophyEditor'
 import { HoldingsImport } from './HoldingsImport'
 import { Integrations } from './Integrations'
 import { McpToken } from './McpToken'
@@ -23,10 +24,11 @@ const EQUITY = 'equity'
 const CODE_RE = /^[a-z0-9_]+$/
 const UNCLASSIFIED_FILTER = '__unclassified__'
 
-type SettingsTabId = 'allocation' | 'import' | 'integrations' | 'mcp'
+type SettingsTabId = 'allocation' | 'philosophy' | 'import' | 'integrations' | 'mcp'
 
 const SETTINGS_TABS: { id: SettingsTabId; label: string }[] = [
   { id: 'allocation', label: '자산배분' },
+  { id: 'philosophy', label: '투자철학' },
   { id: 'import', label: '엑셀 가져오기' },
   { id: 'integrations', label: '연동' },
   { id: 'mcp', label: 'MCP 토큰' },
@@ -1898,6 +1900,7 @@ export function SettingsPage({
     if (tab === 'integrations') setVisitedIntegrations(true)
     window.history.replaceState(null, '', `#settings?tab=${tab}`)
   }
+  const [dirtyPhilosophy, setDirtyPhilosophy] = useState(false)
   const [dirtyAc, setDirtyAc] = useState(false)
   const [dirtySec, setDirtySec] = useState(false)
   const [visitedIntegrations, setVisitedIntegrations] = useState(activeTab === 'integrations')
@@ -1914,8 +1917,8 @@ export function SettingsPage({
   }, [initialSectorId])
 
   useEffect(() => {
-    onDirtyChange(dirtyAc || dirtySec || dirtyStocks || dirtyIntegrations)
-  }, [dirtyAc, dirtySec, dirtyStocks, dirtyIntegrations, onDirtyChange])
+    onDirtyChange(dirtyAc || dirtySec || dirtyStocks || dirtyIntegrations || dirtyPhilosophy)
+  }, [dirtyAc, dirtySec, dirtyStocks, dirtyIntegrations, dirtyPhilosophy, onDirtyChange])
 
   useEffect(() => {
     if (filterAssetClass && !data.strategy.assetClasses.some((a) => a.code === filterAssetClass)) {
@@ -1994,6 +1997,9 @@ export function SettingsPage({
             sectionRef={stocksSectionRef}
           />
         </div>
+      </div>
+      <div hidden={activeTab !== 'philosophy'} role="tabpanel" id="panel-philosophy" aria-labelledby="tab-philosophy">
+        <PhilosophyEditor settings={data.summary.settings} onSaved={onSaved} onDirtyChange={setDirtyPhilosophy} />
       </div>
       <div hidden={activeTab !== 'import'} role="tabpanel" id="panel-import" aria-labelledby="tab-import">
         <HoldingsImport onSaved={onSaved} />
