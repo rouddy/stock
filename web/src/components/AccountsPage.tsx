@@ -11,11 +11,10 @@ const ACCOUNT_TYPES: Record<AccountCreatePayload['account_type'], string> = {
   gold: '금거래',
 }
 
-export function AccountsPage({ accounts, unassignedValue, view, editable, onSaved }: {
+export function AccountsPage({ accounts, unassignedValue, view, onSaved }: {
   accounts: AccountView[]
   unassignedValue: number
   view: PortfolioView
-  editable: boolean
   onSaved: () => Promise<void>
 }) {
   const [companyFilter, setCompanyFilter] = useState('')
@@ -78,10 +77,10 @@ export function AccountsPage({ accounts, unassignedValue, view, editable, onSave
   }
 
   return (
-    <Card title="계좌 목록" actions={editable && !showForm && (
+    <Card title="계좌 목록" sub={view === 'combined' ? '내 계좌만 등록하거나 삭제할 수 있습니다.' : undefined} actions={!showForm && (
       <button type="button" className="button primary" disabled={busy} onClick={() => setShowForm(true)}>계좌 추가</button>
     )}>
-      {editable && showForm && (
+      {showForm && (
         <form className="filters account-form" aria-label="새 계좌" onSubmit={addAccount}>
           <label>증권회사
             <input name="company" list="account-companies" required disabled={busy} autoFocus />
@@ -122,7 +121,7 @@ export function AccountsPage({ accounts, unassignedValue, view, editable, onSave
                   <th scope="col" className="num">원화 평가액</th>
                   <th scope="col" className="num">포트폴리오 비중</th>
                   <th scope="col">마지막 동기화</th>
-                  {editable && <th scope="col">관리</th>}
+                  <th scope="col">관리</th>
                 </tr>
               </thead>
               <tbody>
@@ -142,10 +141,10 @@ export function AccountsPage({ accounts, unassignedValue, view, editable, onSave
                     <td className="nowrap">{account.lastSyncedAt ? (
                       <time dateTime={account.lastSyncedAt}>{fmtDateTimeKst(account.lastSyncedAt)}</time>
                     ) : '—'}</td>
-                    {editable && <td className="nowrap">{account.id < 0 ? '—' : (
+                    <td className="nowrap">{account.id < 0 ? <span className="muted">조회만</span> : (
                       <button type="button" className="button sm danger" aria-label={`${account.company} ${account.accountNumber} 계좌 삭제`} disabled={busy}
                         onClick={() => void deleteAccount(account)}>삭제</button>
-                    )}</td>}
+                    )}</td>
                   </tr>
                 ))}
               </tbody>

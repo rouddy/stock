@@ -46,8 +46,8 @@ export function KpiRow({ s }: { s: Summary }) {
         <span className="kpi-label">전체 평가액</span>
         <span className="hero-value">{fmtKrw(s.totalValue)}</span>
         <span className="kpi-note">
-          {s.holdingCount}개 보유 · {s.stockCount}개 종목
-          {s.unheldStockCount > 0 ? ` (미보유 ${s.unheldStockCount})` : ''} · 소유자 {s.owners.length}명
+          보유 {fmtNum(s.stockCount - s.unheldStockCount)}종목 · 잔고 {fmtNum(s.holdingCount)}건
+          {s.unheldStockCount > 0 ? ` · 관심 ${fmtNum(s.unheldStockCount)}종목` : ''}
         </span>
       </div>
       {equity && (
@@ -77,6 +77,20 @@ export function KpiRow({ s }: { s: Summary }) {
         </span>
       </div>
     </div>
+  )
+}
+
+export function ClassificationStatus({ s }: { s: Summary }) {
+  if (!s.unclassifiedStockCount) return null
+  return (
+    <section className="classification-status" aria-label="내 분류 현황">
+      {s.sectorCoverage != null && <div className="sector-coverage">
+        <span>주식 섹터 분류율 <strong>{fmtPct(s.sectorCoverage)}</strong></span>
+        <progress aria-label="주식 섹터 분류율" value={s.sectorCoverage} max={100} />
+      </div>}
+      <span>미분류 {fmtNum(s.unclassifiedStockCount)}종목 · <strong>{fmtKrw(s.unclassifiedValue)}</strong></span>
+      <a className="text-link" href="#settings?tab=allocation&sector=unclassified">내 기준으로 분류하기</a>
+    </section>
   )
 }
 
@@ -182,7 +196,7 @@ export function AlertsCard({ s }: { s: Summary }) {
 export function SectorCard({ s, view }: { s: Summary; view: PortfolioView }) {
   const [table, setTable] = useState(false)
   const href = (id: number) => `#sectors?view=${view}&sector=${id}`
-  const unclassifiedWeight = s.equityValue > 0 ? (s.unclassifiedEquityValue / s.equityValue) * 100 : 0
+  const unclassifiedWeight = s.sectorCoverage == null ? 0 : 100 - s.sectorCoverage
   const rows: MeterRow[] = s.sectors.map((x) => ({
     key: String(x.id),
     name: x.name,

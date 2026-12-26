@@ -304,8 +304,10 @@ main.dim {
   font-size: 13px;
 }
 
+.kpi.hero { container-type: inline-size; }
 .hero-value {
-  font-size: 48px;
+  font-size: clamp(20px, 9cqi, 48px);
+  overflow-wrap: anywhere;
   font-weight: 600;
   line-height: 1.1;
   letter-spacing: -0.02em;
@@ -1415,3 +1417,46 @@ tr.row-unclassified td:first-child {
 .integration-connections summary span { font-weight: 400; margin-left: .5rem; }
 .integration-connections details form { padding: .4rem 0 1rem; }
 .integration-connections details form + form { padding-top: 1rem; border-top: 1px solid var(--border); }
+
+/* 개인·가족 조회 범위와 내 분류 현황 */
+.portfolio-choice, .classification-status {
+  display: flex;
+  align-items: center;
+  gap: 8px 16px;
+  flex-wrap: wrap;
+}
+.portfolio-choice select {
+  font: inherit;
+  font-weight: 600;
+  padding: 8px 12px;
+  color: var(--text-primary);
+  border: 1px solid var(--axis);
+  border-radius: 8px;
+  background: var(--surface-1);
+  cursor: pointer;
+}
+.portfolio-choice select:hover { border-color: var(--series-1); }
+.portfolio-bar .account-menu summary { padding-block: 8px; }
+.view-context, .settings-scope { font-size: 13px; color: var(--text-secondary); }
+.settings-scope { margin: 0; line-height: 1.65; }
+.classification-status {
+  padding: 14px 18px;
+  border: 1px solid var(--border);
+  background: var(--surface-1);
+  border-radius: var(--radius);
+  color: var(--text-secondary);
+  font-variant-numeric: tabular-nums;
+}
+.classification-status strong { color: var(--text-primary); }
+.classification-status a { margin-left: auto; }
+.sector-coverage { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 12px; }
+.sector-coverage progress { width: 9rem; height: 8px; accent-color: var(--series-1); }
+@media (max-width: 760px) {
+  .portfolio-bar { gap: 4px 12px; margin-bottom: 12px; }
+  .page { padding: 16px 14px 40px; }
+  .kpi-row { gap: 10px; }
+  .kpi { padding: 14px; }
+  .kpi-value { font-size: clamp(18px, 5.8vw, 28px); }
+  .kpi-row .kpi:last-child:nth-child(even) { grid-column: 1 / -1; }
+  .classification-status a { margin-left: 0; }
+}

@@ -185,6 +185,9 @@ export interface Summary {
   sectors: SectorView[]
   sectorTargetSum: number
   unclassifiedEquityValue: number
+  sectorCoverage: number | null
+  unclassifiedValue: number
+  unclassifiedStockCount: number
   sectorGroups: SectorGroupView[]
   owners: OwnerView[]
   accounts: AccountView[]
@@ -364,6 +367,9 @@ const DASHBOARD_QUERY = /* GraphQL */ `
       }
       sectorTargetSum
       unclassifiedEquityValue
+      sectorCoverage
+      unclassifiedValue
+      unclassifiedStockCount
       sectorGroups {
         id
         name
@@ -671,10 +677,10 @@ export const api = {
     requestJson<SaveAllocationResult>('POST', '/api/allocation/asset-classes', payload),
   saveSectors: (payload: { upsert: SectorSavePayload[]; delete_ids: number[] }) =>
     requestJson<SaveAllocationResult>('POST', '/api/allocation/sectors', payload),
-  saveStocksAllocation: (stocks: StockAllocationPayload[]) =>
-    requestJson<SaveStocksAllocationResult>('POST', '/api/allocation/stocks', { stocks }),
+  saveStocksAllocation: (view: PortfolioView, stocks: StockAllocationPayload[]) =>
+    requestJson<SaveStocksAllocationResult>('POST', '/api/allocation/stocks', { stocks }, view),
   upsertStocks: (stocks: StockUpsertPayload[]) =>
     requestJson<UpsertStocksResult>('POST', '/api/stocks', { stocks }),
-  deleteStocks: (ids: number[]) =>
-    requestJson<DeleteResult>('DELETE', '/api/stocks', { ids }),
+  deleteStocks: (view: PortfolioView, ids: number[]) =>
+    requestJson<DeleteResult>('DELETE', '/api/stocks', { ids }, view),
 }
