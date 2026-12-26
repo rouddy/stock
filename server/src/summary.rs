@@ -428,6 +428,48 @@ fn stock_aggregates(p: &Portfolio) -> Vec<StockAggregate<'_>> {
     out
 }
 
+/// 계좌 식별 정보와 개인 메모를 포함하지 않는 종목별 수량이다.
+/// 일부 잔고에 수량이 없으면 합계는 null, 확인된 부분만 known_quantity로 반환한다.
+#[derive(Serialize)]
+pub struct Position<'a> {
+    name: &'a str,
+    symbol: Option<&'a str>,
+    quantity: Option<f64>,
+    quantity_complete: bool,
+    known_quantity: Option<f64>,
+    my_quantity: Option<f64>,
+    my_quantity_complete: bool,
+}
+
+pub fn positions<'a>(p: &'a Portfolio, symbol: Option<&str>) -> Vec<Position<'a>> {
+    stock_aggregates(p).into_iter()
+        .filter(|a| a.held && symbol.is_none_or(|key| a.stock.symbol.as_deref().is_some_and(|s| s.eq_ignore_ascii_case(key))))
+        .map(|a| {
+            let mut quantity = Some(0.0);
+            let mut my_quantity = Some(0.0);
+            let mut known_quantity = None;
+            for (h, _) in a.rows.into_iter().filter(|(h, _)| holding_is_nonzero(h)) {
+                if let Some(q) = h.quantity {
+                    *known_quantity.get_or_insert(0.0) += q;
+                }
+                quantity = quantity.zip(h.quantity).map(|(sum, q)| sum + q);
+                // 가족 조회에서 다른 구성원의 행은 모두 음수 ID다.
+                if h.id > 0 {
+                    my_quantity = my_quantity.zip(h.quantity).map(|(sum, q)| sum + q);
+                }
+            }
+            Position {
+                name: &a.stock.name,
+                symbol: a.stock.symbol.as_deref(),
+                quantity,
+                quantity_complete: quantity.is_some(),
+                known_quantity,
+                my_quantity,
+                my_quantity_complete: my_quantity.is_some(),
+            }
+        }).collect()
+}
+
 /// 종목 합산·비중 계산이 끝날 때까지 두 평가액 모두 반올림하지 않는다.
 #[derive(Clone, Copy, Default)]
 pub(crate) struct SectorAmounts {
