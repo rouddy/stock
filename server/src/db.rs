@@ -196,6 +196,20 @@ async fn migrate_mysql(db: &DatabaseConnection, target: &DatabaseTarget) -> Resu
         mysql_add_column(db, include_str!("../migrations/mysql/008_sector_benchmarks.sql")).await?;
         db.execute_unprepared("INSERT IGNORE INTO schema_migrations VALUES (8)").await?;
     }
+    if version < 9 {
+        mysql_add_column(db, include_str!("../migrations/mysql/009_family_classification.sql")).await?;
+        db.execute_unprepared("INSERT IGNORE INTO schema_migrations VALUES (9)").await?;
+    }
+    if version < 10 {
+        for ddl in include_str!("../migrations/mysql/010_mcp_family_read.sql").lines() {
+            mysql_add_column(db, ddl).await?;
+        }
+        db.execute_unprepared("INSERT IGNORE INTO schema_migrations VALUES (10)").await?;
+    }
+    if version < 11 {
+        db.execute_unprepared(include_str!("../migrations/mysql/011_family_strategies.sql")).await?;
+        db.execute_unprepared("INSERT IGNORE INTO schema_migrations VALUES (11)").await?;
+    }
     Ok(())
 }
 
@@ -266,7 +280,7 @@ async fn sqlite_version(db: &impl ConnectionTrait) -> Result<i64> {
 }
 
 async fn migrate_sqlite(db: &DatabaseConnection, target: &DatabaseTarget) -> Result<()> {
-    if sqlite_version(db).await? >= 14 {
+    if sqlite_version(db).await? >= 17 {
         return Ok(());
     }
     let txn = db
@@ -311,6 +325,18 @@ async fn migrate_sqlite(db: &DatabaseConnection, target: &DatabaseTarget) -> Res
     if version < 14 {
         txn.execute_unprepared(include_str!("../migrations/014_sector_benchmarks.sql")).await?;
         txn.execute_unprepared("PRAGMA user_version = 14").await?;
+    }
+    if version < 15 {
+        txn.execute_unprepared(include_str!("../migrations/015_family_classification.sql")).await?;
+        txn.execute_unprepared("PRAGMA user_version = 15").await?;
+    }
+    if version < 16 {
+        txn.execute_unprepared(include_str!("../migrations/016_mcp_family_read.sql")).await?;
+        txn.execute_unprepared("PRAGMA user_version = 16").await?;
+    }
+    if version < 17 {
+        txn.execute_unprepared(include_str!("../migrations/017_family_strategies.sql")).await?;
+        txn.execute_unprepared("PRAGMA user_version = 17").await?;
     }
     txn.commit().await?;
     Ok(())
@@ -363,7 +389,14 @@ mod tests {
                  INSERT INTO users (id,google_sub,email,legacy) VALUES (1,'owner','owner@example.com',1);
                  INSERT INTO users (id,google_sub,email,portfolio_key,parent_id) VALUES (2,'member','member@example.com','{member_key}',1);
                  INSERT INTO sessions (token_hash,user_id,expires) VALUES ('legacy-session',2,2000000000);
-                 INSERT INTO stocks (id,name,symbol,asset_class) VALUES (1,'Owner stock','SAME','equity');"
+                 INSERT INTO mcp_tokens (user_id,token_hash) VALUES (2,'{}');
+                 INSERT INTO mcp_oauth_clients VALUES ('client','[]',TRUE);
+                 INSERT INTO mcp_oauth_requests (request_hash,client_id,redirect_uri,challenge,resource,expires,user_id)
+                    VALUES ('request','client','redirect','challenge','resource',2000000000,2);
+                 INSERT INTO mcp_oauth_tokens (refresh_hash,access_hash,grant_id,client_id,user_id,resource,access_expires,refresh_expires)
+                    VALUES ('refresh','access','grant','client',2,'resource',2000000000,2000000000);
+                 INSERT INTO stocks (id,name,symbol,asset_class) VALUES (1,'Owner stock','SAME','equity');",
+                crate::auth::hash("legacy-token")
             ),
         ).await;
 
@@ -389,6 +422,25 @@ mod tests {
         let db = target.connect().await.unwrap();
         let default = PortfolioDb::default_portfolio(db.clone());
         let personal = PortfolioDb::new(db.clone(), 2);
+        // 기존 종목은 미보유여도 관심 종목으로 남기고 이전에 발급된 연결은 개인 전용으로 유지한다.
+        assert!(!model::load_stock(&default, 1).await.unwrap().unwrap().family_only);
+        assert!(!model::load_stock(&personal, 1).await.unwrap().unwrap().family_only);
+        let identity = crate::auth::mcp_user(&db, "legacy-token").await.unwrap().unwrap();
+        assert!(!identity.family_read);
+        assert_eq!(identity.user.portfolio_id, 2);
+        for table in ["mcp_oauth_requests", "mcp_oauth_tokens"] {
+            let row = db.query_one_raw(Statement::from_string(DbBackend::Sqlite,
+                format!("SELECT family_read FROM {table} WHERE user_id=2")
+            )).await.unwrap().unwrap();
+            assert!(!row.try_get_by_index::<bool>(0).unwrap());
+        }
+        let (family, n) = crate::family::snapshot(&default).await.unwrap();
+        assert_eq!(n, 2);
+        assert_eq!(family.holdings.len(), 1);
+        assert_eq!(family.stocks.len(), 1);
+        assert!(family.stocks[0].sector_weights.is_empty());
+        let personal_family = crate::family::snapshot(&personal).await.unwrap().0;
+        assert_eq!(personal_family.stocks[0].sector_weights, [(1, 100.0)].into());
         assert!(model::load_sectors(&personal).await.unwrap()[0].benchmark_etfs.is_empty());
         assert_eq!(
             model::load_settings(&default).await.unwrap().title,

@@ -183,7 +183,39 @@ fn holdings() -> Vec<SeedHolding> {
     ]
 }
 
-fn sectors() -> Vec<SectorInput> {
+pub(crate) fn asset_classes() -> Vec<AssetClassInput> {
+    let ac = |code: &str, name: &str, target: f64, order: i64| AssetClassInput {
+        code: code.into(),
+        name: Some(name.into()),
+        target_weight: Some(target),
+        tolerance_pp: Some(None),
+        sort_order: Some(order),
+    };
+    vec![ac("equity", "주식 위험자산", 80.0, 1), ac("cash", "현금", 5.0, 2), ac("gold", "금", 5.0, 3), ac("bond", "채권", 10.0, 4)]
+}
+
+pub(crate) fn sector_groups() -> Vec<SectorGroupInput> {
+    vec![
+        SectorGroupInput {
+            name: "AI 합산 (Infrastructure + Companies)".into(),
+            new_name: None,
+            description: Some("합산이 위험자산의 51%를 넘으면 집중위험 재검토".into()),
+            sectors: Some(vec![AI_INFRA.into(), AI_COMP.into()]),
+            target_weight: Some(Some(46.0)),
+            max_weight: Some(Some(51.0)),
+        },
+        SectorGroupInput {
+            name: "에너지·전력·원자력".into(),
+            new_name: None,
+            description: Some("Energy + Power / Utilities + Nuclear 합계 목표 12%, 점검 상한 15%".into()),
+            sectors: Some(vec!["Energy".into(), "Power / Utilities".into(), "Nuclear".into()]),
+            target_weight: Some(Some(12.0)),
+            max_weight: Some(Some(15.0)),
+        },
+    ]
+}
+
+pub(crate) fn sectors() -> Vec<SectorInput> {
     let s = |name: &str, target: f64, max: Option<f64>, desc: &str| SectorInput {
         name: name.into(),
         new_name: None,
@@ -243,7 +275,6 @@ pub async fn seed_example(db: &PortfolioDb, force: bool) -> Result<()> {
         db,
         SettingsInput {
             title: Some("가족 포트폴리오".into()),
-            valuation_date: Some(Some("2026-11-06".into())),
             strategy_revised_at: Some(Some("2026-11-08".into())),
             single_holding_max_weight: Some(30.0),
             holding_buy_stop_pp: Some(3.0),
@@ -257,50 +288,16 @@ pub async fn seed_example(db: &PortfolioDb, force: bool) -> Result<()> {
     ops::update_market_data(
         db,
         MarketDataInput {
-            valuation_date: None,
+            valuation_date: Some("2026-11-06".into()),
             fx_rates: Some(BTreeMap::from([("USD".into(), USD_KRW), ("JPY".into(), JPY_KRW)])),
             prices: None,
         },
     )
     .await?;
 
-    let ac = |code: &str, name: &str, target: f64, order: i64| AssetClassInput {
-        code: code.into(),
-        name: Some(name.into()),
-        target_weight: Some(target),
-        tolerance_pp: Some(None),
-        sort_order: Some(order),
-    };
-    ops::upsert_asset_classes(
-        db,
-        vec![ac("equity", "주식 위험자산", 80.0, 1), ac("cash", "현금", 5.0, 2), ac("gold", "금", 5.0, 3), ac("bond", "채권", 10.0, 4)],
-    )
-    .await?;
-
+    ops::upsert_asset_classes(db, asset_classes()).await?;
     ops::upsert_sectors(db, sectors()).await?;
-
-    ops::upsert_sector_groups(
-        db,
-        vec![
-            SectorGroupInput {
-                name: "AI 합산 (Infrastructure + Companies)".into(),
-                new_name: None,
-                description: Some("합산이 위험자산의 51%를 넘으면 집중위험 재검토".into()),
-                sectors: Some(vec![AI_INFRA.into(), AI_COMP.into()]),
-                target_weight: Some(Some(46.0)),
-                max_weight: Some(Some(51.0)),
-            },
-            SectorGroupInput {
-                name: "에너지·전력·원자력".into(),
-                new_name: None,
-                description: Some("Energy + Power / Utilities + Nuclear 합계 목표 12%, 점검 상한 15%".into()),
-                sectors: Some(vec!["Energy".into(), "Power / Utilities".into(), "Nuclear".into()]),
-                target_weight: Some(Some(12.0)),
-                max_weight: Some(Some(15.0)),
-            },
-        ],
-    )
-    .await?;
+    ops::upsert_sector_groups(db, sector_groups()).await?;
 
     let fx = |c: &str| match c {
         "USD" => USD_KRW,

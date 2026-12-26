@@ -23,7 +23,7 @@ use tokio::io::AsyncReadExt;
 use crate::graphql::{self, AppSchema};
 use crate::{
     auth,
-    family::{Editable, Portfolios, Scope},
+    family::{Portfolios, Scope},
     integrations, mcp, mcp_auth_log, mcp_oauth, ops, summary,
 };
 
@@ -90,7 +90,7 @@ fn to_json_response(value: &impl serde::Serialize) -> JsonApiResult {
 #[post("/graphql", data = "<request>", format = "application/json")]
 async fn graphql_post(
     schema: &State<AppSchema>,
-    scope: Scope<'_>,
+    scope: Scope,
     request: GraphQLRequest,
 ) -> Result<GraphQLResponse, auth::HttpError> {
     let portfolio = scope.portfolio().await.map_err(auth::internal)?;
@@ -102,7 +102,7 @@ async fn graphql_post(
 #[get("/graphql?<query..>")]
 async fn graphql_get(
     schema: &State<AppSchema>,
-    scope: Scope<'_>,
+    scope: Scope,
     query: GraphQLQuery,
 ) -> Result<GraphQLResponse, auth::HttpError> {
     graphql_post(schema, scope, query.into()).await
@@ -135,7 +135,7 @@ pub struct ImportUpload<'r> {
 
 #[post("/import-xlsx", data = "<form>")]
 async fn import_xlsx_upload(
-    db: Editable<'_>,
+    db: Scope,
     form: Form<ImportUpload<'_>>,
 ) -> Result<(Status, (ContentType, String)), (Status, String)> {
     let uploaded_at = chrono::Utc::now();
@@ -193,7 +193,7 @@ struct ImportJsonRequest {
 }
 
 #[post("/import-xlsx-path", data = "<data>", format = "application/json")]
-async fn import_xlsx_json(_server: ServerFileAccess, db: Editable<'_>, data: Data<'_>) -> JsonApiResult {
+async fn import_xlsx_json(_server: ServerFileAccess, db: Scope, data: Data<'_>) -> JsonApiResult {
     let req: ImportJsonRequest = read_json_body(data).await?;
     let opts = crate::xlsx_import::ImportOptions {
         account_number: req.account_number.as_deref(),
@@ -223,13 +223,13 @@ struct UpsertAccountsRequest {
 }
 
 #[post("/accounts", data = "<data>", format = "application/json")]
-async fn api_upsert_accounts(db: Editable<'_>, data: Data<'_>) -> JsonApiResult {
+async fn api_upsert_accounts(db: Scope, data: Data<'_>) -> JsonApiResult {
     let req: UpsertAccountsRequest = read_json_body(data).await?;
     let ids = ops::upsert_accounts(db.inner(), req.accounts)
         .await
         .map_err(|e| (Status::BadRequest, format!("{e:#}")))?;
     let portfolio =
-        db.0.portfolio()
+        db.portfolio()
             .await
             .map_err(|e| (Status::InternalServerError, format!("{e:#}")))?;
     let (accounts, _) = summary::account_views(&portfolio);
@@ -238,7 +238,7 @@ async fn api_upsert_accounts(db: Editable<'_>, data: Data<'_>) -> JsonApiResult 
 }
 
 #[delete("/accounts", data = "<data>", format = "application/json")]
-async fn api_delete_accounts(db: Editable<'_>, data: Data<'_>) -> JsonApiResult {
+async fn api_delete_accounts(db: Scope, data: Data<'_>) -> JsonApiResult {
     let req: IdsRequest = read_json_body(data).await?;
     let deleted = ops::delete_accounts(db.inner(), &req.ids)
         .await
@@ -247,7 +247,7 @@ async fn api_delete_accounts(db: Editable<'_>, data: Data<'_>) -> JsonApiResult 
 }
 
 #[delete("/accounts/<id>")]
-async fn api_delete_account_one(db: Editable<'_>, id: i64) -> JsonApiResult {
+async fn api_delete_account_one(db: Scope, id: i64) -> JsonApiResult {
     let deleted = ops::delete_accounts(db.inner(), &[id])
         .await
         .map_err(|e| (Status::BadRequest, format!("{e:#}")))?;
@@ -255,13 +255,13 @@ async fn api_delete_account_one(db: Editable<'_>, id: i64) -> JsonApiResult {
 }
 
 #[post("/market-data", data = "<data>", format = "application/json")]
-async fn api_update_market_data(db: Editable<'_>, data: Data<'_>) -> JsonApiResult {
+async fn api_update_market_data(db: Scope, data: Data<'_>) -> JsonApiResult {
     let input: ops::MarketDataInput = read_json_body(data).await?;
     let result = ops::update_market_data(db.inner(), input)
         .await
         .map_err(|e| (Status::BadRequest, format!("{e:#}")))?;
     let portfolio =
-        db.0.portfolio()
+        db.portfolio()
             .await
             .map_err(|e| (Status::InternalServerError, format!("{e:#}")))?;
     let s = summary::compute(&portfolio);
@@ -274,13 +274,13 @@ struct UpsertHoldingsRequest {
 }
 
 #[post("/holdings", data = "<data>", format = "application/json")]
-async fn api_upsert_holdings(db: Editable<'_>, data: Data<'_>) -> JsonApiResult {
+async fn api_upsert_holdings(db: Scope, data: Data<'_>) -> JsonApiResult {
     let req: UpsertHoldingsRequest = read_json_body(data).await?;
     let res = ops::upsert_holdings(db.inner(), req.holdings)
         .await
         .map_err(|e| (Status::BadRequest, format!("{e:#}")))?;
     let portfolio =
-        db.0.portfolio()
+        db.portfolio()
             .await
             .map_err(|e| (Status::InternalServerError, format!("{e:#}")))?;
     let saved: Vec<_> = summary::holding_views(&portfolio)
@@ -291,7 +291,7 @@ async fn api_upsert_holdings(db: Editable<'_>, data: Data<'_>) -> JsonApiResult 
 }
 
 #[delete("/holdings", data = "<data>", format = "application/json")]
-async fn api_delete_holdings(db: Editable<'_>, data: Data<'_>) -> JsonApiResult {
+async fn api_delete_holdings(db: Scope, data: Data<'_>) -> JsonApiResult {
     let req: IdsRequest = read_json_body(data).await?;
     let deleted = ops::delete_holdings(db.inner(), &req.ids)
         .await
@@ -300,7 +300,7 @@ async fn api_delete_holdings(db: Editable<'_>, data: Data<'_>) -> JsonApiResult 
 }
 
 #[delete("/holdings/<id>")]
-async fn api_delete_holding_one(db: Editable<'_>, id: i64) -> JsonApiResult {
+async fn api_delete_holding_one(db: Scope, id: i64) -> JsonApiResult {
     let deleted = ops::delete_holdings(db.inner(), &[id])
         .await
         .map_err(|e| (Status::BadRequest, format!("{e:#}")))?;
@@ -322,9 +322,9 @@ struct WatchEtfStock {
 }
 
 #[post("/sectors/<id>/watchlist", data = "<data>", format = "application/json")]
-async fn watch_etf_stock(db: Editable<'_>, id: i64, data: Data<'_>) -> JsonApiResult {
+async fn watch_etf_stock(db: Scope, id: i64, data: Data<'_>) -> JsonApiResult {
     let req: WatchEtfStock = read_json_body(data).await?;
-    let portfolio = db.0.portfolio().await.map_err(auth::internal)?;
+    let portfolio = db.portfolio().await.map_err(auth::internal)?;
     // 클라이언트가 보내는 이름·비중을 신뢰하지 않고, 표시한 상위 종목에서 직접 찾는다.
     let fund = crate::research::comparison::top_holdings(&portfolio, id, &req.etf)
         .await.map_err(|e| (Status::BadRequest, e.to_string()))?;
@@ -341,13 +341,13 @@ async fn watch_etf_stock(db: Editable<'_>, id: i64, data: Data<'_>) -> JsonApiRe
 }
 
 #[post("/stocks", data = "<data>", format = "application/json")]
-async fn api_upsert_stocks(db: Editable<'_>, data: Data<'_>) -> JsonApiResult {
+async fn api_upsert_stocks(db: Scope, data: Data<'_>) -> JsonApiResult {
     let req: UpsertStocksRequest = read_json_body(data).await?;
     let res = ops::upsert_stocks(db.inner(), req.stocks)
         .await
         .map_err(|e| (Status::BadRequest, format!("{e:#}")))?;
     let portfolio =
-        db.0.portfolio()
+        db.portfolio()
             .await
             .map_err(|e| (Status::InternalServerError, format!("{e:#}")))?;
     let saved: Vec<_> = summary::stock_views(&portfolio)
@@ -358,18 +358,18 @@ async fn api_upsert_stocks(db: Editable<'_>, data: Data<'_>) -> JsonApiResult {
 }
 
 #[delete("/stocks", data = "<data>", format = "application/json")]
-async fn api_delete_stocks(db: Editable<'_>, data: Data<'_>) -> JsonApiResult {
+async fn api_delete_stocks(db: Scope, data: Data<'_>) -> JsonApiResult {
     let req: IdsRequest = read_json_body(data).await?;
     delete_view_stocks(db, &req.ids).await
 }
 
 #[delete("/stocks/<id>")]
-async fn api_delete_stock_one(db: Editable<'_>, id: i64) -> JsonApiResult {
+async fn api_delete_stock_one(db: Scope, id: i64) -> JsonApiResult {
     delete_view_stocks(db, &[id]).await
 }
 
-async fn delete_view_stocks(db: Editable<'_>, ids: &[i64]) -> JsonApiResult {
-    let portfolio = db.0.portfolio().await.map_err(auth::internal)?;
+async fn delete_view_stocks(db: Scope, ids: &[i64]) -> JsonApiResult {
+    let portfolio = db.portfolio().await.map_err(auth::internal)?;
     if portfolio.holdings.iter().any(|h| {
         h.id < 0
             && ids.contains(&h.stock_id)
@@ -383,8 +383,31 @@ async fn delete_view_stocks(db: Editable<'_>, ids: &[i64]) -> JsonApiResult {
     to_json_response(&json!({ "deleted": deleted }))
 }
 
+#[post("/strategy/settings", data = "<data>", format = "application/json")]
+async fn save_strategy_settings(db: Scope, data: Data<'_>) -> JsonApiResult {
+    let input: ops::SettingsInput = read_json_body(data).await?;
+    let settings = ops::update_settings(db.inner(), input)
+        .await
+        .map_err(|e| (Status::BadRequest, format!("{e:#}")))?;
+    to_json_response(&json!({ "settings": settings }))
+}
+
+#[get("/allocation/family-classifications")]
+async fn family_classifications(db: Scope) -> JsonApiResult {
+    let list = ops::family_classifications(db.inner()).await.map_err(auth::internal)?;
+    to_json_response(&list)
+}
+
+#[delete("/allocation/family-classifications/<id>")]
+async fn forget_family_classification(db: Scope, id: i64) -> Result<Status, auth::HttpError> {
+    if !ops::forget_family_classification(db.inner(), id).await.map_err(auth::internal)? {
+        return Err((Status::Conflict, "이미 삭제되었거나 내 관리 종목으로 전환되었습니다".into()));
+    }
+    Ok(Status::NoContent)
+}
+
 #[post("/allocation/asset-classes", data = "<data>", format = "application/json")]
-async fn save_asset_classes(db: Editable<'_>, data: Data<'_>) -> JsonApiResult {
+async fn save_asset_classes(db: Scope, data: Data<'_>) -> JsonApiResult {
     let input: ops::SaveAssetClassesInput = read_json_body(data).await?;
     let res = ops::save_asset_classes(db.inner(), input)
         .await
@@ -393,7 +416,7 @@ async fn save_asset_classes(db: Editable<'_>, data: Data<'_>) -> JsonApiResult {
 }
 
 #[post("/allocation/sectors", data = "<data>", format = "application/json")]
-async fn save_sectors(db: Editable<'_>, data: Data<'_>) -> JsonApiResult {
+async fn save_sectors(db: Scope, data: Data<'_>) -> JsonApiResult {
     let input: ops::SaveSectorsInput = read_json_body(data).await?;
     let res = ops::save_sectors(db.inner(), input)
         .await
@@ -407,11 +430,13 @@ struct SaveStocksAllocationRequest {
 }
 
 #[post("/allocation/stocks", data = "<data>", format = "application/json")]
-async fn save_stocks_allocation(db: Editable<'_>, data: Data<'_>) -> JsonApiResult {
+async fn save_stocks_allocation(db: Scope, data: Data<'_>) -> JsonApiResult {
     let req: SaveStocksAllocationRequest = read_json_body(data).await?;
     let result = if req.stocks.iter().any(|s| s.id < 0) {
-        let combined = db.0.portfolio().await.map_err(auth::internal)?;
-        ops::update_combined_allocations(db.inner(), req.stocks, &combined).await
+        if !db.combined {
+            return Err((Status::BadRequest, "가족 전체 화면에서 분류할 종목을 선택하세요".into()));
+        }
+        ops::update_combined_allocations(db.inner(), req.stocks).await
     } else {
         ops::update_stock_allocations(db.inner(), req.stocks).await
     };
@@ -421,7 +446,7 @@ async fn save_stocks_allocation(db: Editable<'_>, data: Data<'_>) -> JsonApiResu
 
 // ───────────────────────── MCP (Streamable HTTP) ─────────────────────────
 
-struct McpAccess(auth::User);
+struct McpAccess(auth::McpIdentity);
 
 struct ServerFileAccess;
 
@@ -521,33 +546,33 @@ impl<'r> FromRequest<'r> for McpAccess {
 }
 
 #[get("/integrations")]
-async fn integration_status(db: Editable<'_>) -> JsonApiResult {
-    let status = integrations::status(&db.0.store).await.map_err(auth::internal)?;
+async fn integration_status(db: Scope) -> JsonApiResult {
+    let status = integrations::status(&db.store).await.map_err(auth::internal)?;
     to_json_response(&status)
 }
 
 #[post("/integrations/schedule", format = "application/json", data = "<data>")]
-async fn integration_schedule(db: Editable<'_>, data: Data<'_>) -> JsonApiResult {
-    integrations::save_schedule(&db.0.store, read_json_body(data).await?).await.map_err(integration_error)?;
+async fn integration_schedule(db: Scope, data: Data<'_>) -> JsonApiResult {
+    integrations::save_schedule(&db.store, read_json_body(data).await?).await.map_err(integration_error)?;
     integration_status(db).await
 }
 
 #[post("/integrations/connections/<provider>", format = "application/json", data = "<data>")]
-async fn integration_connection(db: Editable<'_>, provider: &str, data: Data<'_>) -> JsonApiResult {
-    integrations::save_connection(&db.0.store, provider, read_json_body(data).await?).await.map_err(integration_error)?;
+async fn integration_connection(db: Scope, provider: &str, data: Data<'_>) -> JsonApiResult {
+    integrations::save_connection(&db.store, provider, read_json_body(data).await?).await.map_err(integration_error)?;
     integration_status(db).await
 }
 
 #[delete("/integrations/connections/<provider>")]
-async fn integration_disconnect(db: Editable<'_>, provider: &str) -> JsonApiResult {
-    integrations::remove_connection(&db.0.store, provider).await.map_err(integration_error)?;
+async fn integration_disconnect(db: Scope, provider: &str) -> JsonApiResult {
+    integrations::remove_connection(&db.store, provider).await.map_err(integration_error)?;
     integration_status(db).await
 }
 
 #[post("/integrations/sync", format = "application/json", data = "<data>")]
-async fn integration_sync(db: Editable<'_>, data: Data<'_>) -> Result<Status, (Status, String)> {
+async fn integration_sync(db: Scope, data: Data<'_>) -> Result<Status, (Status, String)> {
     let _: serde::de::IgnoredAny = read_json_body(data).await?;
-    integrations::start(db.0.store.clone()).await.map_err(integration_error)?;
+    integrations::start(db.store.clone()).await.map_err(integration_error)?;
     Ok(Status::Accepted)
 }
 
@@ -560,7 +585,7 @@ fn integration_error(error: anyhow::Error) -> (Status, String) {
 }
 
 #[get("/integrations/kb")]
-async fn kb_status(db: Editable<'_>) -> JsonApiResult {
+async fn kb_status(db: Scope) -> JsonApiResult {
     let status = crate::kb::Kb::status(db.inner())
         .await
         .map_err(|_| (Status::InternalServerError, "KB 연결 상태 조회 실패".into()))?;
@@ -568,8 +593,8 @@ async fn kb_status(db: Editable<'_>) -> JsonApiResult {
 }
 
 #[post("/integrations/kb", format = "application/json", data = "<data>")]
-async fn kb_save(db: Editable<'_>, data: Data<'_>) -> JsonApiResult {
-    let _lock = db.0.store.sync.try_lock().map_err(|_| (Status::Conflict, "동기화가 진행 중입니다".into()))?;
+async fn kb_save(db: Scope, data: Data<'_>) -> JsonApiResult {
+    let _lock = db.store.sync.try_lock().map_err(|_| (Status::Conflict, "동기화가 진행 중입니다".into()))?;
     let bytes = data
         .open(4.kibibytes())
         .into_bytes()
@@ -581,7 +606,7 @@ async fn kb_save(db: Editable<'_>, data: Data<'_>) -> JsonApiResult {
     let keys =
         serde_json::from_slice(&bytes).map_err(|_| (Status::BadRequest, "App Key와 App Secret을 입력하세요".into()))?;
     let status =
-        db.0.store
+        db.store
             .kb
             .connect(db.inner(), keys)
             .await
@@ -590,9 +615,9 @@ async fn kb_save(db: Editable<'_>, data: Data<'_>) -> JsonApiResult {
 }
 
 #[post("/integrations/kb/test")]
-async fn kb_test(db: Editable<'_>) -> JsonApiResult {
+async fn kb_test(db: Scope) -> JsonApiResult {
     let status =
-        db.0.store
+        db.store
             .kb
             .test(db.inner())
             .await
@@ -601,10 +626,10 @@ async fn kb_test(db: Editable<'_>) -> JsonApiResult {
 }
 
 #[delete("/integrations/kb")]
-async fn kb_disconnect(db: Editable<'_>) -> JsonApiResult {
-    let _lock = db.0.store.sync.try_lock().map_err(|_| (Status::Conflict, "동기화가 진행 중입니다".into()))?;
+async fn kb_disconnect(db: Scope) -> JsonApiResult {
+    let _lock = db.store.sync.try_lock().map_err(|_| (Status::Conflict, "동기화가 진행 중입니다".into()))?;
     let status =
-        db.0.store
+        db.store
             .kb
             .disconnect(db.inner())
             .await
@@ -648,8 +673,11 @@ async fn mcp_post(
         Ok(_) => return McpResponse::Error(Status::PayloadTooLarge, "request body too large".into()),
         Err(e) => return McpResponse::Error(Status::BadRequest, e.to_string()),
     };
-    let store = stores.open(&access.0).await;
-    let transport = mcp::Transport::Http { oauth: mcp_oauth::issuer(cfg).is_some() };
+    let store = stores.open(&access.0.user).await;
+    let transport = mcp::Transport::Http {
+        oauth: mcp_oauth::issuer(cfg).is_some(),
+        family_read: access.0.family_read,
+    };
     match mcp::handle_raw(&store.db, Some(&store.kb), &body, transport).await {
         Some(json) => McpResponse::Json(json),
         None => McpResponse::Accepted,
@@ -721,6 +749,7 @@ pub fn build(figment: Figment, config: AppConfig, db: DatabaseConnection) -> Roc
             },
         ))
         .mount("/api", auth::routes())
+        .mount("/api", crate::strategy_templates::routes())
         .mount(
             "/api",
             routes![
@@ -750,6 +779,9 @@ pub fn build(figment: Figment, config: AppConfig, db: DatabaseConnection) -> Roc
                 watch_etf_stock,
                 api_delete_stocks,
                 api_delete_stock_one,
+                save_strategy_settings,
+                family_classifications,
+                forget_family_classification,
                 save_asset_classes,
                 save_sectors,
                 save_stocks_allocation

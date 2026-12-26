@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import { api, type Dashboard, type FamilySession, type PortfolioView, type Session } from './api'
 import {
   AlertsCard,
+  ClassificationStatus,
   AssetClassCard,
   ExposuresCard,
   FxLine,
@@ -75,12 +76,26 @@ export default function App() {
     </section>
   </main>
 
-  return <Workspace key={session.user.id + '/' + session.user.parent_id} session={session} refresh={refresh} />
+  return <Workspace key={session.user.id} session={session} refresh={refresh} />
 }
 
 function Workspace({ session, refresh }: { session: FamilySession; refresh: () => Promise<void> }) {
-  const [view, setView] = useState<PortfolioView>(session.user.parent_id ? 'personal' : 'combined')
-  return <PortfolioScreen key={view} session={session} view={view} setView={setView} refresh={refresh} />
+  const preference = `stock.portfolio.view.${session.user.id}`
+  const [selection, setSelection] = useState<PortfolioView>(() => {
+    try {
+      return localStorage.getItem(preference) === 'combined' ? 'combined' : 'personal'
+    } catch {
+      return 'personal'
+    }
+  })
+  const view = session.members.length > 1 ? selection : 'personal'
+  const setView = (next: PortfolioView) => {
+    setSelection(next)
+    try { localStorage.setItem(preference, next) } catch { /* 저장소를 사용할 수 없어도 화면 전환은 유지한다. */ }
+  }
+  // 탈퇴·해제 직후 이전 가족의 잔고가 남지 않도록 조회 상태까지 교체한다.
+  const key = view === 'combined' ? view + '/' + session.members.map(m => m.id).sort((a, b) => a - b).join(',') : view
+  return <PortfolioScreen key={key} session={session} view={view} setView={setView} refresh={refresh} />
 }
 
 function PortfolioScreen({ session, view, setView, refresh }: {
@@ -89,20 +104,18 @@ function PortfolioScreen({ session, view, setView, refresh }: {
   setView: (view: PortfolioView) => void
   refresh: () => Promise<void>
 }) {
-  const editable = view === 'personal' || session.user.parent_id === null
   const requestId = useRef(0)
   const [data, setData] = useState<Data | null>(null)
   const [error, setError] = useState<string | null>(null)
   const [loading, setLoading] = useState(false)
   const [hash, setHash] = useState(() => window.location.hash)
-  const [settingsDirty, setSettingsDirty] = useState(false)
+  const [dirty, setDirty] = useState(false)
   const [section, search] = hash.split('?', 2)
-  const pages = PAGES.filter((page) => page.hash !== '#settings' || editable)
-  const page = pages.find((page) => page.hash === section)?.hash ?? '#dashboard'
+  const page = PAGES.find((page) => page.hash === section)?.hash ?? '#dashboard'
   const params = new URLSearchParams(search)
   const accountFilter = params.get('view') === view ? params.get('account') : null
-  const sectorId = !params.has('view') || params.get('view') === view ? params.get('sector') : null
-  const confirmLeave = () => page !== '#settings' || !settingsDirty || window.confirm('저장되지 않은 변경사항을 버리고 이동할까요?')
+  const sectorId = params.get('sector')
+  const confirmLeave = useCallback(() => !dirty || window.confirm('저장되지 않은 변경사항을 버리고 이동할까요?'), [dirty])
 
   const load = useCallback(async () => {
     const id = ++requestId.current
@@ -134,26 +147,29 @@ function PortfolioScreen({ session, view, setView, refresh }: {
     return () => window.clearInterval(timer)
   }, [load, page])
 
+  // 링크, 주소창, 브라우저의 뒤로·앞으로 가기를 같은 경로에서 처리한다.
   useEffect(() => {
-    const sync = () => setHash(window.location.hash)
-    window.addEventListener('hashchange', sync)
-    window.addEventListener('popstate', sync)
-    return () => {
-      window.removeEventListener('hashchange', sync)
-      window.removeEventListener('popstate', sync)
+    const sync = (event: HashChangeEvent) => {
+      const next = window.location.hash
+      if (next.split('?', 1)[0] !== page) {
+        if (!confirmLeave()) {
+          window.history.pushState(null, '', event.oldURL)
+          return
+        }
+        setDirty(false)
+      }
+      setHash(next)
     }
-  }, [])
+    window.addEventListener('hashchange', sync)
+    return () => window.removeEventListener('hashchange', sync)
+  }, [page, confirmLeave])
 
   useEffect(() => {
-    if (page !== '#settings') {
-      setSettingsDirty(false)
-      return
-    }
-    if (!settingsDirty) return
+    if (!dirty) return
     const onBeforeUnload = (e: BeforeUnloadEvent) => e.preventDefault()
     window.addEventListener('beforeunload', onBeforeUnload)
     return () => window.removeEventListener('beforeunload', onBeforeUnload)
-  }, [page, settingsDirty])
+  }, [dirty])
 
   const s = data?.summary
 
@@ -161,20 +177,27 @@ function PortfolioScreen({ session, view, setView, refresh }: {
     <TooltipProvider>
       <div className="page">
         <div className="portfolio-bar">
-          {session.user.parent_id ? <div className="toggle" role="group" aria-label="포트폴리오 선택">
-            {(['personal','combined'] as const).map(v => <button key={v} type="button" aria-pressed={view === v}
-              onClick={() => { if (view !== v && confirmLeave()) setView(v) }}>
-              {v === 'personal' ? '개인 포트폴리오' : '통합 포트폴리오'}
-            </button>)}
-          </div> : <strong>통합 포트폴리오</strong>}
-          <AccountMenu session={session} refresh={refresh} confirmLeave={confirmLeave} />
+          {session.members.length > 1 ? (
+            <div className="portfolio-choice">
+              <select aria-label="포트폴리오 선택" value={view} onChange={event => {
+                const next = event.target.value as PortfolioView
+                if (view !== next && confirmLeave()) setView(next)
+              }}>
+                <option value="personal">내 포트폴리오</option>
+                <option value="combined">가족 전체 포트폴리오</option>
+              </select>
+              {view === 'combined' && <span className="view-context">가족 {session.members.length}명 · 내 투자 전략 기준</span>}
+            </div>
+          ) : <strong>내 포트폴리오</strong>}
+          <AccountMenu key={session.user.parent_id ?? 'admin'} session={session} refresh={refresh} confirmLeave={confirmLeave} />
         </div>
         <header className="topbar">
           <div>
-            <h1>{view === 'personal' && s?.settings.title === '가족 포트폴리오' ? '내 포트폴리오' : s?.settings.title ?? '포트폴리오'}</h1>
+            <h1>{view === 'personal' && s?.settings.title && s.settings.title !== '가족 포트폴리오'
+              ? s.settings.title : PAGES.find(p => p.hash === page)?.label}</h1>
             {s && (
               <p className="meta">
-                <span>평가 기준일 {s.settings.valuationDate ?? '미지정'}</span>
+                <span>{view === 'combined' ? '내 계좌 기준일' : '평가 기준일'} {s.settings.valuationDate ?? '미지정'}</span>
                 <span>전략 개정일 {s.settings.strategyRevisedAt ?? '미지정'}</span>
                 {view === 'combined' && session.members.length > 1
                   ? <span>원화 평가액은 각 계좌의 포트폴리오 환율로 환산</span>
@@ -190,15 +213,10 @@ function PortfolioScreen({ session, view, setView, refresh }: {
           </div>
         </header>
         <nav className="tabs page-nav" aria-label="화면 전환">
-          {pages.map(({ hash, label }) => (
+          {PAGES.map(({ hash, label }) => (
             <a key={hash} href={hash} aria-current={page === hash ? 'page' : undefined}
-              className={`tab-btn ${page === hash ? 'active' : ''}`}
-              onClick={(event) => {
-                if (page !== hash && !event.metaKey && !event.ctrlKey && !event.shiftKey && !event.altKey && !confirmLeave()) {
-                  event.preventDefault()
-                }
-              }}>
-              {label}{hash === '#settings' && settingsDirty ? ' •' : ''}
+              className={`tab-btn ${page === hash ? 'active' : ''}`}>
+              {label}{hash === page && dirty ? ' •' : ''}
             </a>
           ))}
         </nav>
@@ -214,12 +232,12 @@ function PortfolioScreen({ session, view, setView, refresh }: {
         {s && data && (
           <main className={loading && page === '#dashboard' ? 'dim' : undefined} aria-busy={loading}>
             {page === '#settings' ? (
-              <SettingsPage data={data} view={view} initialSectorId={sectorId} onSaved={load} onDirtyChange={setSettingsDirty}
-                initialTab={params.get('tab') === 'import' ? 'import' : 'allocation'} />
+              <SettingsPage data={data} view={view} memberIds={session.members.map(m => m.id)} initialSectorId={sectorId} onSaved={load} onDirtyChange={setDirty}
+                initialTab={params.get('tab')} />
             ) : page === '#accounts' ? (
-              <AccountsPage accounts={s.accounts} unassignedValue={s.unassignedAccountValue} view={view} editable={editable} onSaved={load} />
+              <AccountsPage accounts={s.accounts} unassignedValue={s.unassignedAccountValue} view={view} onSaved={load} onDirtyChange={setDirty} />
             ) : page === '#sectors' ? (
-              <SectorsPage data={data} view={view} editable={editable} sectorId={sectorId} onSaved={load} />
+              <SectorsPage data={data} view={view} sectorId={sectorId} onSaved={load} />
             ) : page === '#holdings' ? (
               data.holdings && <>
                 <HoldingsTable key={accountFilter} holdings={data.holdings} accounts={s.accounts}
@@ -229,13 +247,13 @@ function PortfolioScreen({ session, view, setView, refresh }: {
             ) : s.holdingCount === 0 && s.stockCount === 0 ? (
               <div className="card empty-state">
                 <h2>보유 종목이 없습니다</h2>
-                {editable ? (
-                  <p><a className="text-link" href="#settings?tab=import">설정에서 증권사 잔고 엑셀 가져오기</a></p>
-                ) : <p>가족 구성원이 잔고를 등록하면 여기에 표시됩니다.</p>}
+                <p><a className="text-link" href="#settings?tab=import">내 증권사 잔고 엑셀 가져오기</a></p>
+                <p><a className="text-link" href="#settings?tab=philosophy">투자철학 작성 또는 전략 가져오기</a> · <a className="text-link" href="#settings?tab=allocation">내 자산배분 설정하기</a></p>
               </div>
             ) : (
               <>
                 <KpiRow s={s} />
+                <ClassificationStatus s={s} />
                 <div className="grid two">
                   <AssetClassCard s={s} />
                   <AlertsCard s={s} />

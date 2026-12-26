@@ -30,7 +30,7 @@ async fn save(client: &Client, who: &Session, url: &str, body: Value, view: &str
 
 async fn dashboard(client: &Client, who: &Session, view: &str) -> Value {
     let (status, value) = post(client,who,"/api/graphql",json!({"query":
-        "{ summary { totalValue holdingCount } accounts { id accountNumber portfolioOwner value } holdings { id stockId owner accountId fxRate } stocks { id name targetWeight sector assetClass valueKrw } strategy { assetClasses { code } sectors { name } } }"}),view).await;
+        "{ summary { totalValue holdingCount } accounts { id accountNumber portfolioOwner value } holdings { id stockId owner accountId fxRate } stocks { id name targetWeight sector assetClass valueKrw note strategyTags } strategy { assetClasses { code } sectors { name } } }"}),view).await;
     assert_eq!(status, Status::Ok, "{value}");
     assert!(value.get("errors").is_none(), "{value}");
     value["data"].clone()
@@ -171,6 +171,8 @@ async fn mysql_family_and_tokens() {
     // Reconnect to verify migration replay and persistent member routing.
     let (client, owner) = super::tests::client_for(target, dir.path(), false).await;
     super::tests::check_token_lifecycle(&client, owner.clone()).await;
+    check_management(&client).await;
+    check_templates(&client).await;
     super::mcp_oauth_tests::check_oauth(&client, owner).await;
 }
 
@@ -281,9 +283,20 @@ async fn check_family(client: Client, parent: Session) {
     );
 
     let family = dashboard(&client, &parent, "combined").await;
-    let request = json!({"etf":"SOXX","symbol":"NVDA"});
-    assert_eq!(post(&client, &child, "/api/sectors/1/watchlist", request, "combined").await.0, Status::Forbidden);
-    assert_eq!(family, dashboard(&client, &child, "combined").await);
+    let child_family = dashboard(&client, &child, "combined").await;
+    assert_eq!(family["summary"], child_family["summary"]);
+    assert_eq!(child_family["stocks"][0]["targetWeight"], 30.0);
+    assert_eq!(child_family["stocks"][0]["sector"], "개인 기술");
+    assert_eq!(child_family["strategy"]["sectors"][0]["name"], "개인 기술");
+    assert_eq!(family["stocks"][0]["sector"], Value::Null);
+    assert_eq!(family["strategy"]["sectors"][0]["name"], "통합 기술");
+    assert_eq!(dashboard(&client, &parent, "personal").await["summary"]["totalValue"], 12000.0);
+    // 두 사용자의 개인 ID가 같아도 다른 사용자의 잔고는 음수이므로 수정할 수 없다.
+    let foreign_id = child_family["holdings"].as_array().unwrap().iter()
+        .find_map(|h| h["id"].as_i64().filter(|id| *id < 0)).unwrap();
+    assert_eq!(post(&client, &child, "/api/holdings",
+        json!({"holdings":[{"id":foreign_id,"market_value":900}]}), "combined").await.0, Status::BadRequest);
+    assert_eq!(post(&client, &child, "/api/graphql", json!({"query":"{stocks{id}}"}), "unknown").await.0, Status::BadRequest);
     assert_eq!(family["summary"]["totalValue"], 27125.0);
     assert_eq!(family["accounts"].as_array().unwrap().len(), 2);
     assert_ne!(family["accounts"][0]["id"], family["accounts"][1]["id"]);
@@ -306,7 +319,7 @@ async fn check_family(client: Client, parent: Session) {
         )
         .await
         .0,
-        Status::Forbidden
+        Status::BadRequest
     );
     assert_eq!(
         post(
@@ -321,7 +334,8 @@ async fn check_family(client: Client, parent: Session) {
         Status::BadRequest
     );
     save(&client, &parent, "/api/allocation/stocks", allocation, "combined").await;
-    let combined = dashboard(&client, &child, "combined").await;
+    let combined = dashboard(&client, &parent, "combined").await;
+    assert_eq!(dashboard(&client, &parent, "personal").await["stocks"].as_array().unwrap().len(), 1);
     assert_eq!(combined["stocks"][1]["targetWeight"], 18.0);
     assert_eq!(combined["stocks"][1]["sector"], "통합 기술");
     let private = dashboard(&client, &child, "personal").await;
@@ -334,20 +348,100 @@ async fn check_family(client: Client, parent: Session) {
         dashboard(&client, &stranger, "combined").await["summary"]["holdingCount"],
         0
     );
-    assert_eq!(
-        post(
-            &client,
-            &parent,
-            "/api/graphql",
-            json!({"query":"{stocks{id}}"}),
-            "personal"
-        )
-        .await
-        .0,
-        Status::Forbidden
-    );
+    assert_eq!(child_family, dashboard(&client, &child, "combined").await);
+    // 구성원도 가족 화면에서 자신의 목표를 수정한다.
+    save(&client, &child, "/api/allocation/stocks",
+        json!({"stocks":[{"id":1,"asset_class":"equity","target_weight":41}]}), "combined").await;
+    assert_eq!(dashboard(&client, &child, "personal").await["stocks"][0]["targetWeight"], 41.0);
+    assert_eq!(dashboard(&client, &parent, "combined").await, combined);
+    let private = dashboard(&client, &child, "personal").await;
     let again = login(&client, "child", "child@example.com").await;
     assert_eq!(private, dashboard(&client, &again, "personal").await);
+}
+
+async fn session_info(client: &Client, who: &Session) -> Value {
+    client.get("/api/auth/session").cookie(who.clone()).dispatch().await.into_json().await.unwrap()
+}
+
+async fn join(client: &Client, admin: &Session, member: &Session) {
+    let email = session_info(client, member).await["user"]["email"].clone();
+    let (status, body) = post(client, admin, "/api/family/invitations", json!({"email":email}), "personal").await;
+    assert_eq!(status, Status::Created, "{body}");
+    let id = session_info(client, member).await["invitations"][0]["id"].as_i64().unwrap();
+    let url = format!("/api/family/invitations/{id}/accept");
+    assert_eq!(post(client, member, &url, json!({}), "personal").await.0, Status::NoContent);
+}
+
+#[tokio::test]
+async fn classification_is_private_and_keeps_the_full_equity_denominator() {
+    let (client, _dir, admin) = test_client(false).await;
+    let viewer = login(&client, "viewer", "viewer@example.com").await;
+    let sibling = login(&client, "sibling", "sibling@example.com").await;
+    join(&client, &admin, &viewer).await;
+    join(&client, &admin, &sibling).await;
+    for who in [&viewer, &admin, &sibling] {
+        save(&client, who, "/api/allocation/sectors",
+            json!({"upsert":[{"name":"기술","target_weight":100}]}), "personal").await;
+    }
+    for who in [&admin, &sibling] {
+        save(&client, who, "/api/stocks", json!({"stocks":[
+            {"name":"공통","symbol":"XYZ","asset_class":"equity","sector":"기술","target_weight":15,
+             "note":"비공개 메모","strategy_tags":["비공개"]},
+            {"name":"비공개 관심종목","symbol":"WATCH","asset_class":"equity"}
+        ]}), "personal").await;
+        save(&client, who, "/api/holdings",
+            json!({"holdings":[{"stock_id":1,"market_value":100},{"stock_id":2,"market_value":0,"quantity":0}]}), "personal").await;
+    }
+    let combined = dashboard(&client, &viewer, "combined").await;
+    let stocks = combined["stocks"].as_array().unwrap();
+    assert_eq!(stocks.len(), 1);
+    assert_eq!(stocks[0]["valueKrw"], 200.0);
+    for field in ["note","sector","targetWeight"] {
+        assert!(stocks[0][field].is_null());
+    }
+    assert_eq!(stocks[0]["strategyTags"], json!([]));
+    let id = &stocks[0]["id"];
+    let classify = json!({"stocks":[{"id":id,"asset_class":"equity","target_weight":45,
+        "sector_allocations":[{"sector":"기술","weight":75}],"sector_change_reason":"내 기준으로 분류"}]});
+    assert_eq!(post(&client, &viewer, "/api/allocation/stocks", classify.clone(), "personal").await.0, Status::BadRequest);
+    save(&client, &viewer, "/api/allocation/stocks", classify.clone(), "combined").await;
+    assert_eq!(post(&client, &viewer, "/api/allocation/stocks", classify, "combined").await.0, Status::BadRequest);
+    let q = json!({"query":"{ summary { sectorCoverage unclassifiedValue unclassifiedStockCount equityValue sectors { weightInEquity } } }"});
+    let (_, body) = post(&client, &viewer, "/api/graphql", q, "combined").await;
+    assert_eq!(body["data"]["summary"], json!({"sectorCoverage":75.0,"unclassifiedValue":50.0,
+        "unclassifiedStockCount":1,"equityValue":200.0,"sectors":[{"weightInEquity":75.0}]}));
+    assert_eq!(dashboard(&client, &viewer, "personal").await["stocks"], json!([]));
+    assert_eq!(dashboard(&client, &admin, "combined").await["stocks"][0]["targetWeight"], 15.0);
+    // 본인이 나중에 매수하면 분류를 그대로 활용하고, 한 종목으로 합산한다.
+    save(&client, &viewer, "/api/holdings", json!({"holdings":[
+        {"name":"공통","symbol":"XYZ","market_value":50}]}), "personal").await;
+    let private = dashboard(&client, &viewer, "personal").await;
+    assert_eq!(private["stocks"][0]["sector"], "기술");
+    assert_eq!(private["stocks"][0]["valueKrw"], 50.0);
+    assert_eq!(dashboard(&client, &viewer, "combined").await["stocks"][0]["valueKrw"], 250.0);
+}
+
+#[tokio::test]
+async fn family_settings_edit_only_my_strategy_and_reject_ledger_fields() {
+    let (client, _dir, admin) = test_client(false).await;
+    let member = login(&client, "member", "member@example.com").await;
+    join(&client, &admin, &member).await;
+    let url = "/api/strategy/settings";
+    save(&client, &admin, url, json!({"notes":"관리자 전략"}), "personal").await;
+    save(&client, &member, url, json!({"notes":"# 장기 투자","strategy_revised_at":"2026-01-01",
+        "single_holding_max_weight":20,"rebalance_band_pp":2.5}), "combined").await;
+    for bad in [json!({"valuation_date":"2026-01-02"}), json!({"portfolio_id":0}),
+        json!({"notes":"저장 금지","rebalance_band_pp":-1}), json!({"strategy_revised_at":"2026-02-31"})] {
+        assert_eq!(post(&client, &member, url, bad, "combined").await.0, Status::BadRequest);
+    }
+    let q = json!({"query":"{summary {settings {notes strategyRevisedAt rebalanceBandPp}} strategy {settings {notes}}}"});
+    for view in ["personal","combined"] {
+        let (_, res) = post(&client, &member, "/api/graphql", q.clone(), view).await;
+        assert_eq!(res["data"]["summary"]["settings"], json!({"notes":"# 장기 투자","strategyRevisedAt":"2026-01-01","rebalanceBandPp":2.5}));
+        assert_eq!(res["data"]["strategy"]["settings"]["notes"], "# 장기 투자");
+        let (_, res) = post(&client, &admin, "/api/graphql", q.clone(), view).await;
+        assert_eq!(res["data"]["summary"]["settings"]["notes"], "관리자 전략");
+    }
 }
 
 #[tokio::test]
@@ -410,4 +504,282 @@ async fn login_state_logout_and_anonymous_access() {
             .status(),
         Status::Unauthorized
     );
+}
+
+async fn issue_mcp(client: &Client, who: &Session, family_read: bool) -> String {
+    let path = if family_read { "/api/auth/mcp-token?family_read=true" } else { "/api/auth/mcp-token" };
+    let res = client.post(path).cookie(who.clone()).dispatch().await;
+    assert_eq!(res.status(), Status::Ok);
+    let body = res.into_json::<Value>().await.unwrap();
+    assert_eq!(body["family_read"], family_read);
+    body["token"].as_str().unwrap().to_owned()
+}
+
+async fn mcp_request(client: &Client, token: &str, method: &str, params: Value) -> Value {
+    let res = client.post("/mcp")
+        .header(Header::new("Authorization", format!("Bearer {token}")))
+        .body(json!({"jsonrpc":"2.0","id":1,"method":method,"params":params}).to_string())
+        .dispatch().await;
+    assert_eq!(res.status(), Status::Ok);
+    res.into_json::<Value>().await.unwrap()["result"].clone()
+}
+
+async fn mcp_data(client: &Client, token: &str, name: &str) -> Value {
+    let result = mcp_request(client, token, "tools/call", json!({"name":name})).await;
+    assert_eq!(result["isError"], false, "{result}");
+    serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap()
+}
+
+#[tokio::test]
+async fn mcp_family_reads_are_opt_in_and_omit_accounts_and_private_strategy() {
+    let (client, _dir, admin) = test_client(false).await;
+    let member = login(&client, "member", "member@example.com").await;
+    join(&client, &admin, &member).await;
+    for (who, units, theme) in [(&admin, 1.5, "관리자 분류"), (&member, 2.25, "구성원 분류")] {
+        save(&client, who, "/api/accounts", json!({"accounts":[
+            {"company":"개인 증권사","account_number":"private-account","account_type":"isa"}
+        ]}), "personal").await;
+        save(&client, who, "/api/allocation/sectors", json!({"upsert":[{"name":theme,"target_weight":100}]}), "personal").await;
+        save(&client, who, "/api/holdings", json!({"holdings":[
+            {"name":"공통","symbol":"AAA","quantity":units,"price":100,"asset_class":"equity","sector":theme,
+             "account_id":1,"note":"개인 종목 메모"}
+        ]}), "personal").await;
+    }
+    save(&client, &admin, "/api/holdings", json!({"holdings":[
+        {"name":"독자 보유","symbol":"BBB","quantity":2,"price":100,"asset_class":"equity","sector":"관리자 분류"},
+        {"name":"수량 미상","symbol":"CCC","market_value":50,"asset_class":"equity"}
+    ]}), "personal").await;
+    save(&client, &member, "/api/holdings", json!({"holdings":[
+        {"name":"수량 미상","symbol":"CCC","quantity":3,"price":5,"asset_class":"equity"}
+    ]}), "personal").await;
+    let token = issue_mcp(&client, &member, false).await;
+    let tools = mcp_request(&client, &token, "tools/list", json!({})).await;
+    for name in ["list_family_positions", "get_family_portfolio_summary"] {
+        assert!(!tools["tools"].as_array().unwrap().iter().any(|tool| tool["name"] == name));
+        let blocked = mcp_request(&client, &token, "tools/call", json!({"name":name})).await;
+        assert_eq!(blocked["isError"], true);
+    }
+    let token = issue_mcp(&client, &member, true).await;
+    let mine = mcp_data(&client, &token, "list_my_positions").await;
+    assert_eq!(mine["count"], 2);
+    assert_eq!(mine["positions"][0]["quantity"], 2.25);
+    let family = mcp_data(&client, &token, "list_family_positions").await;
+    assert_eq!(family["scope"], "family");
+    assert_eq!(family["member_count"], 2);
+    assert_eq!(family["count"], 3);
+    let rows = &family["positions"];
+    assert_eq!(rows[0]["quantity"], 3.75);
+    assert_eq!(rows[0]["my_quantity"], 2.25);
+    assert_eq!(rows[1]["my_quantity"], 0.0);
+    assert_eq!(rows[2]["quantity"], Value::Null);
+    assert_eq!(rows[2]["known_quantity"], 3.0);
+    assert_eq!(rows[2]["quantity_complete"], false);
+    assert_eq!(rows[2]["my_quantity"], 3.0);
+    let summary = mcp_data(&client, &token, "get_family_portfolio_summary").await;
+    assert_eq!(summary["total_value"], 640.0);
+    assert_eq!(summary["sectors"][0]["name"], "구성원 분류");
+    assert_eq!(summary["sectors"][0]["current_value"], 375.0);
+    for data in [family, summary] {
+        for forbidden in ["@example.com", "private-account", "개인 증권사", "개인 종목 메모", "관리자 분류"] {
+            assert!(!data.to_string().contains(forbidden), "{data}");
+        }
+    }
+    assert_eq!(mcp_data(&client, &token, "get_portfolio_summary").await["total_value"], 240.0);
+}
+
+async fn remove(client: &Client, who: &Session, url: &str) -> Status {
+    client.delete(url).cookie(who.clone()).dispatch().await.status()
+}
+
+#[tokio::test]
+async fn family_management_controls_membership_without_moving_ledgers() {
+    let (client, _dir, _) = test_client(false).await;
+    check_management(&client).await;
+}
+
+async fn check_management(client: &Client) {
+    let admin = login(client, "admin", "admin@example.com").await;
+    let next = login(client, "next", "next@example.com").await;
+    let reader = login(client, "reader", "reader@example.com").await;
+    let outsider = login(client, "outsider", "outsider@example.com").await;
+    let id = |u: Value| u["user"]["id"].as_i64().unwrap();
+    let admin_id = id(session_info(client, &admin).await);
+    let next_id = id(session_info(client, &next).await);
+    let reader_id = id(session_info(client, &reader).await);
+    let outsider_id = id(session_info(client, &outsider).await);
+    for who in [&admin, &next, &reader] {
+        save(client, who, "/api/holdings",
+            json!({"holdings":[{"name":"자산","asset_class":"cash","market_value":100}]}), "personal").await;
+    }
+    for who in [&admin, &next] {
+        let invitation = json!({"email":"next@example.com"});
+        assert_eq!(post(client, &admin, "/api/family/invitations", invitation, "personal").await.0, Status::Created);
+        let pending = session_info(client, &admin).await;
+        let url = format!("/api/family/invitations/{}", pending["sent_invitations"][0]["id"]);
+        assert_eq!(remove(client, &outsider, &url).await, Status::NotFound);
+        assert_eq!(remove(client, who, &url).await, Status::NoContent);
+        assert_eq!(session_info(client, &next).await["invitations"], json!([]));
+    }
+    join(client, &admin, &next).await;
+    join(client, &admin, &reader).await;
+    let token = issue_mcp(client, &reader, true).await;
+    assert_eq!(mcp_data(client, &token, "get_family_portfolio_summary").await["total_value"], 300.0);
+    let transfer = format!("/api/family/transfer/{next_id}");
+    let leave = "/api/family/leave";
+    let kick = format!("/api/family/members/{reader_id}");
+    assert_eq!(post(client, &admin, leave, json!({}), "personal").await.0, Status::Conflict);
+    assert_eq!(post(client, &reader, &transfer, json!({}), "personal").await.0, Status::Forbidden);
+    assert_eq!(post(client, &admin, &format!("/api/family/transfer/{outsider_id}"), json!({}), "personal").await.0, Status::Conflict);
+    assert_eq!(remove(client, &next, &kick).await, Status::Forbidden);
+    assert_eq!(remove(client, &outsider, &kick).await, Status::Conflict);
+    assert_eq!(post(client, &admin, "/api/family/invitations", json!({"email":"outsider@example.com"}), "personal").await.0, Status::Created);
+    assert_eq!(post(client, &admin, &transfer, json!({}), "personal").await.0, Status::NoContent);
+    assert_eq!(session_info(client, &outsider).await["invitations"], json!([]));
+    assert_eq!(session_info(client, &reader).await["user"]["parent_id"], next_id);
+    assert_eq!(session_info(client, &next).await["user"]["parent_id"], Value::Null);
+    assert_eq!(session_info(client, &admin).await["user"]["parent_id"], next_id);
+    assert_eq!(dashboard(client, &reader, "combined").await["summary"]["totalValue"], 300.0);
+    assert_eq!(remove(client, &admin, &kick).await, Status::Forbidden);
+    assert_eq!(remove(client, &next, &kick).await, Status::NoContent);
+    assert_eq!(dashboard(client, &reader, "combined").await["summary"]["totalValue"], 100.0);
+    assert_eq!(mcp_request(client, &token, "tools/call", json!({"name":"list_family_positions"})).await["isError"], true);
+    assert_eq!(mcp_data(client, &token, "get_portfolio_summary").await["total_value"], 100.0);
+    assert_eq!(post(client, &admin, leave, json!({}), "personal").await.0, Status::NoContent);
+    assert_eq!(dashboard(client, &next, "combined").await["summary"]["totalValue"], 100.0);
+    assert_eq!(id(session_info(client, &admin).await), admin_id);
+    assert_eq!(session_info(client, &admin).await["user"]["parent_id"], Value::Null);
+}
+
+async fn templates(client: &Client, who: &Session) -> Vec<Value> {
+    let res = client.get("/api/strategy/templates").cookie(who.clone()).dispatch().await;
+    assert_eq!(res.status(), Status::Ok);
+    assert_eq!(res.headers().get_one("Cache-Control"), Some("no-store"));
+    res.into_json().await.unwrap()
+}
+
+#[tokio::test]
+async fn only_explicit_snapshots_can_be_copied_by_current_family() {
+    let (client, _dir, _) = test_client(false).await;
+    check_templates(&client).await;
+}
+
+async fn check_templates(client: &Client) {
+    let a = login(client, "recipient", "recipient@example.com").await;
+    let b = login(client, "author", "author@example.com").await;
+    let other = login(client, "unrelated", "unrelated@example.com").await;
+    let share = "/api/family/strategy";
+    let copy = "/api/strategy/copy";
+    let settings = "/api/strategy/settings";
+    assert_eq!(post(client, &b, share, json!({}), "personal").await.0, Status::Conflict);
+    let examples = templates(client, &b).await;
+    assert_eq!(examples.len(), 1);
+    save(client, &b, copy, json!({"revision":examples[0]["revision"]}), "personal").await;
+    let initial = dashboard(client, &b, "personal").await;
+    assert_eq!(initial["stocks"], json!([]));
+    assert_eq!(initial["accounts"], json!([]));
+    assert_eq!(initial["strategy"]["sectors"].as_array().unwrap().len(), 13);
+    save(client, &b, settings, json!({"title":"비공개 제목","notes":"공유할 원칙","strategy_revised_at":"2026-02-03",
+        "rebalance_band_pp":2.5}), "personal").await;
+    save(client, &a, settings, json!({"title":"내 제목","notes":"기존 원칙","strategy_revised_at":"2025-01-01"}), "personal").await;
+    save(client, &a, "/api/allocation/sectors", json!({"upsert":[{"name":"기존 섹터","target_weight":20}]}), "personal").await;
+    save(client, &b, "/api/stocks", json!({"stocks":[
+        {"name":"가족 종목","symbol":"ABC","asset_class":"equity","sector":"AI Infrastructure",
+         "target_weight":18,"note":"개인 메모","strategy_tags":["내 태그"]},
+        {"name":"관심 종목","symbol":"PRIVATE","asset_class":"equity","sector":"Robotics / Physical AI"}
+    ]}), "personal").await;
+    save(client, &b, "/api/holdings", json!({"holdings":[{"stock_id":1,"quantity":42,"market_value":123456789}]}), "personal").await;
+    join(client, &a, &b).await;
+    assert_eq!(templates(client, &a).await.len(), 1);
+    assert_eq!(post(client, &b, share, json!({}), "combined").await.0, Status::NoContent);
+    let first = templates(client, &a).await.remove(0);
+    assert_eq!(first["author"], "author@example.com");
+    assert_eq!(first["mine"], false);
+    assert_eq!(first["strategy"]["stocks"], json!([]));
+    assert!(first["strategy"]["settings"].get("notes").is_none());
+    assert!(first["strategy"]["settings"].get("strategy_revised_at").is_none());
+    assert_eq!(templates(client, &other).await.len(), 1);
+    let stale = json!({"revision":first["revision"]});
+    for who in [&other, &b] {
+        assert_eq!(post(client, who, copy, stale.clone(), "combined").await.0, Status::Conflict);
+    }
+    let yes = json!({"include_notes":true,"include_stocks":true});
+    assert_eq!(post(client, &b, share, yes.clone(), "personal").await.0, Status::NoContent);
+    assert_eq!(post(client, &a, copy, stale, "combined").await.0, Status::Conflict);
+    save(client, &b, settings, json!({"notes":"다음 버전"}), "personal").await;
+    let second = templates(client, &a).await.remove(0);
+    assert_eq!(second["strategy"]["stocks"].as_array().unwrap().len(), 1);
+    assert_eq!(second["strategy"]["settings"]["notes"], "공유할 원칙");
+    for secret in ["비공개 제목","개인 메모","내 태그","PRIVATE","quantity","123456789","accounts","fx_rates","valuation_date"] {
+        assert!(!second.to_string().contains(secret), "{secret}");
+    }
+
+    // 받는 사람도 본문·종목 적용을 별도로 선택한다. 원장마다 다른 섹터 ID를 이름으로 매칭한다.
+    let query = json!({"query":"{ strategy { settings { title notes strategyRevisedAt rebalanceBandPp } sectorGroups { sectors } } }"});
+    save(client, &a, copy, json!({"revision":second["revision"]}), "personal").await;
+    let (_, saved) = post(client, &a, "/api/graphql", query.clone(), "combined").await;
+    assert_eq!(saved["data"]["strategy"]["settings"], json!({"title":"내 제목","notes":"기존 원칙","strategyRevisedAt":"2025-01-01","rebalanceBandPp":2.5}));
+    assert_eq!(saved["data"]["strategy"]["sectorGroups"].as_array().unwrap().len(), 2);
+    assert!(dashboard(client, &a, "combined").await["stocks"][0]["sector"].is_null());
+    let mut selected = yes.clone();
+    selected["revision"] = second["revision"].clone();
+    let (status, result) = post(client, &a, copy, selected.clone(), "combined").await;
+    assert_eq!(status, Status::Ok, "{result}");
+    assert_eq!(result["stocks_copied"], 1);
+    assert!(result["warnings"][0].as_str().unwrap().contains("120.00%"));
+    let personal = dashboard(client, &a, "personal").await;
+    assert_eq!(personal["stocks"], json!([]));
+    assert_eq!(personal["strategy"]["sectors"].as_array().unwrap().len(), 14);
+    let current = dashboard(client, &a, "combined").await;
+    assert_eq!(current["stocks"][0]["sector"], "AI Infrastructure");
+    assert_eq!(current["stocks"][0]["targetWeight"], 18.0);
+    assert_eq!(remove(client, &b, share).await, Status::NoContent);
+    assert_eq!(post(client, &a, copy, selected, "personal").await.0, Status::Conflict);
+    let (_, saved) = post(client, &a, "/api/graphql", query, "personal").await;
+    assert_eq!(saved["data"]["strategy"]["settings"]["notes"], "공유할 원칙");
+    assert_eq!(saved["data"]["strategy"]["settings"]["strategyRevisedAt"], "2026-02-03");
+    for who in [&a, &b] {
+        assert_eq!(post(client, who, share, yes.clone(), "personal").await.0, Status::NoContent);
+    }
+    assert_eq!(templates(client, &a).await.len(), 3);
+    assert_eq!(post(client, &b, "/api/family/leave", json!({}), "personal").await.0, Status::NoContent);
+    join(client, &a, &b).await;
+    assert_eq!(templates(client, &b).await.len(), 1);
+}
+
+#[tokio::test]
+async fn saved_family_classifications_can_be_cleared_but_not_after_watchlist_promotion() {
+    let (client, _dir, admin) = test_client(false).await;
+    let viewer = login(&client, "mapper", "mapper@example.com").await;
+    join(&client, &admin, &viewer).await;
+    save(&client, &viewer, "/api/allocation/sectors", json!({"upsert":[
+        {"name":"분류","benchmark_etfs":["XCLAS"]},{"name":"삭제 예정"}
+    ]}), "personal").await;
+    save(&client, &admin, "/api/holdings", json!({"holdings":[
+        {"name":"테스트 A","symbol":"MAPA","asset_class":"equity","market_value":300},
+        {"name":"테스트 B","symbol":"MAPB","asset_class":"equity","market_value":200}
+    ]}), "personal").await;
+    let all = dashboard(&client, &viewer, "combined").await;
+    save(&client, &viewer, "/api/allocation/stocks", json!({"stocks":[
+        {"id":all["stocks"][0]["id"],"asset_class":"equity","sector":"분류","target_weight":12,"sector_change_reason":"내 기준"},
+        {"id":all["stocks"][1]["id"],"asset_class":"equity","sector":"삭제 예정","sector_change_reason":"내 기준"}
+    ]}), "combined").await;
+    assert_eq!(post(&client, &viewer, "/api/family/leave", json!({}), "personal").await.0, Status::NoContent);
+    assert_eq!(dashboard(&client, &viewer, "combined").await["stocks"], json!([]));
+    let path = "/api/allocation/family-classifications";
+    let list = client.get(path).cookie(viewer.clone()).dispatch().await.into_json::<Vec<Value>>().await.unwrap();
+    assert_eq!(list.len(), 2);
+    assert_eq!(list[0]["symbol"], "MAPA");
+    assert_eq!(list[1]["sector_allocations"], json!([{"sector":"삭제 예정","weight":100.0}]));
+    let url = format!("{path}/{}", list[1]["id"]);
+    assert_eq!(remove(&client, &admin, &url).await, Status::Conflict);
+    assert_eq!(remove(&client, &viewer, &url).await, Status::NoContent);
+    assert_eq!(remove(&client, &viewer, &url).await, Status::Conflict);
+    save(&client, &viewer, "/api/allocation/sectors", json!({"delete_ids":[2]}), "personal").await;
+    crate::research::cache_test_fund("XCLAS", b"Fund Holdings as of,\"Nov 27, 2026\"\nTicker,Name,Asset Class,Exchange,Weight (%)\nMAPA,Example,Equity,NASDAQ,20\n").await;
+    save(&client, &viewer, "/api/sectors/1/watchlist", json!({"etf":"XCLAS","symbol":"MAPA"}), "personal").await;
+    assert_eq!(remove(&client, &viewer, &format!("{path}/{}", list[0]["id"])).await, Status::Conflict);
+    let mine = dashboard(&client, &viewer, "personal").await;
+    assert_eq!(mine["stocks"][0]["targetWeight"], 12.0);
+    assert_eq!(mine["stocks"][0]["sector"], "분류");
+    assert_eq!(dashboard(&client, &admin, "personal").await["summary"]["holdingCount"], 2);
 }

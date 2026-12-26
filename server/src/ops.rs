@@ -311,6 +311,7 @@ pub(crate) async fn upsert_stock_in_txn(db: &PortfolioDb<DatabaseTransaction>, i
     };
 
     let mut s = existing.clone().unwrap_or(Stock {
+        family_only: false,
         id: 0,
         name: String::new(),
         symbol: None,
@@ -384,6 +385,7 @@ pub(crate) async fn upsert_stock_in_txn(db: &PortfolioDb<DatabaseTransaction>, i
 
     let ts = now();
     let mut active = stock::ActiveModel {
+        family_only: Set(false),
         portfolio_id: Set(db.id),
         id: NotSet,
         name: Set(s.name.clone()),
@@ -416,7 +418,7 @@ pub(crate) async fn upsert_stock_in_txn(db: &PortfolioDb<DatabaseTransaction>, i
     }
 }
 
-/// ETF 비교표에서 미등록 종목만 신규 생성한다. 기존 분류와 목표는 덮어쓰지 않는다.
+/// ETF 비교표에서 관심 종목을 추가한다. 가족 분류가 있으면 분류와 목표를 유지하며 전환한다.
 pub async fn watch_etf_stock(
     db: &PortfolioDb,
     sector_id: i64,
@@ -430,11 +432,22 @@ pub async fn watch_etf_stock(
         .context("벤치마크 설정이 변경되었습니다. 새로고침하세요")?;
     // ETF 외부 조회와 쓰기 사이에 다른 요청이 먼저 등록했을 수 있다.
     let key = crate::research::canonical_symbol(symbol);
-    if model::load_stocks(&txn).await?.iter().any(|s| match &s.symbol {
+    if let Some(existing) = model::load_stocks(&txn).await?.into_iter().find(|s| match &s.symbol {
         Some(ticker) => crate::research::canonical_symbol(ticker) == key,
         None => s.name.eq_ignore_ascii_case(name.trim()),
     }) {
-        bail!("이미 등록된 종목입니다. 기존 분류와 목표를 유지했습니다");
+        if !existing.family_only || existing.symbol.is_none() {
+            bail!("이미 등록된 종목입니다. 기존 분류와 목표를 유지했습니다");
+        }
+        stock::ActiveModel {
+            portfolio_id: Set(txn.id),
+            id: Set(existing.id),
+            family_only: Set(false),
+            updated_at: Set(now()),
+            ..Default::default()
+        }.update(&txn.conn).await?;
+        txn.commit().await?;
+        return Ok(existing.id);
     }
     let id = upsert_stock_in_txn(&txn, StockInput {
         name: Some(name.to_owned()),
@@ -479,6 +492,45 @@ pub async fn delete_stocks(db: &PortfolioDb, ids: &[i64]) -> Result<Vec<String>>
     Ok(deleted)
 }
 
+/// 매도·탈퇴 등으로 화면에서 사라진 종목도 내가 저장한 분류는 정리할 수 있다.
+#[derive(Serialize)]
+pub struct FamilyClassification {
+    id: i64,
+    name: String,
+    symbol: Option<String>,
+    asset_class: String,
+    sector_allocations: Vec<SectorAllocation>,
+    target_weight: Option<f64>,
+}
+
+pub async fn family_classifications(db: &PortfolioDb) -> Result<Vec<FamilyClassification>> {
+    let txn = db.begin().await?;
+    let sectors = model::load_sectors(&txn).await?;
+    let list = model::load_stocks(&txn).await?.into_iter().filter(|s| s.family_only)
+        .map(|s| FamilyClassification {
+            id: s.id,
+            name: s.name,
+            symbol: s.symbol,
+            asset_class: s.asset_class,
+            sector_allocations: model::named_sector_allocations(&s.sector_weights, &sectors),
+            target_weight: s.target_weight,
+        }).collect();
+    txn.commit().await?;
+    Ok(list)
+}
+
+pub async fn forget_family_classification(db: &PortfolioDb, id: i64) -> Result<bool> {
+    let txn = db.begin_write().await?;
+    // 조회한 뒤 본인이 매수하거나 관심 종목으로 전환한 경우에는 삭제하지 않는다.
+    let result = stock::Entity::delete_many()
+        .filter(stock::Column::PortfolioId.eq(txn.id))
+        .filter(stock::Column::Id.eq(id))
+        .filter(stock::Column::FamilyOnly.eq(true))
+        .exec(&txn.conn).await?;
+    txn.commit().await?;
+    Ok(result.rows_affected == 1)
+}
+
 #[derive(Debug, Deserialize)]
 pub struct StockAllocationInput {
     pub id: i64,
@@ -504,51 +556,50 @@ pub async fn update_stock_allocations(db: &PortfolioDb, items: Vec<StockAllocati
     Ok(result)
 }
 
-/// 자녀 전용 종목의 통합 분류를 처음 저장할 때 부모 원장에 전략용 종목을 만든다.
+/// 가족에게만 있는 종목을 로그인한 사용자의 기준으로 분류한다.
 pub async fn update_combined_allocations(
     db: &PortfolioDb,
-    mut items: Vec<StockAllocationInput>,
-    combined: &model::Portfolio,
+    items: Vec<StockAllocationInput>,
 ) -> Result<WriteResult> {
     let txn = db.begin_write().await?;
-    for item in &mut items {
-        if item.id >= 0 {
-            continue;
-        }
-        let source = combined.stock(item.id).context("통합 종목이 변경되었습니다. 새로고침하세요")?;
-        let existing = model::load_stocks(&txn).await?;
-        if let Some(stock) = existing.iter().find(|s| crate::family::same_stock(s, source)) {
-            item.id = stock.id;
-        } else {
-            // 최초 통합 편집도 기존 섹터에서 출발해 변경 사유와 이력을 같은 트랜잭션에서 처리한다.
-            let initial_class = if source.asset_class == crate::family::UNASSIGNED {
-                let code = item.asset_class.trim().to_ascii_lowercase();
-                if code == crate::family::UNASSIGNED || combined.asset_class(&code).is_none() {
-                    bail!("{}에 적용할 통합 자산군을 선택하세요", source.name);
-                }
-                code
-            } else {
-                source.asset_class.clone()
-            };
-            let row = stock::ActiveModel {
-                portfolio_id: Set(txn.id),
-                id: Set(txn.next_id(LocalId::Stock).await?),
-                name: Set(source.name.clone()),
-                symbol: Set(source.symbol.clone()),
-                asset_class: Set(initial_class),
-                ..Default::default()
-            }
-            .insert(&txn.conn)
-            .await?;
-            if !source.sector_weights.is_empty() {
-                replace_stock_sectors(&txn, row.id, &source.sector_weights).await?;
-            }
-            item.id = row.id;
-        }
-    }
-    let result = allocations_in_txn(&txn, items).await?;
+    // 음수 ID와 가족 소속을 저장 트랜잭션에서 재확인한다.
+    let (combined, _) = crate::family::combined_in_txn(&txn).await?;
+    let result = update_combined_allocations_in_txn(&txn, &combined, items).await?;
     txn.commit().await?;
     Ok(result)
+}
+
+pub(crate) async fn update_combined_allocations_in_txn(
+    txn: &PortfolioDb<DatabaseTransaction>,
+    combined: &model::Portfolio,
+    mut items: Vec<StockAllocationInput>,
+) -> Result<WriteResult> {
+    let mut created = std::collections::HashSet::new();
+    for item in items.iter_mut().filter(|item| item.id < 0) {
+        let source = combined.stock(item.id).context("가족 보유 종목이 변경되었습니다. 새로고침하세요")?;
+        if !created.insert(item.id) {
+            bail!("같은 종목을 두 번 지정할 수 없습니다");
+        }
+        // 합산 시 내 종목과 매칭된 경우에는 이미 양수 ID를 갖는다.
+        let code = item.asset_class.trim().to_ascii_lowercase();
+        if code == crate::family::UNASSIGNED || combined.asset_class(&code).is_none() {
+            bail!("{}에 적용할 내 자산군을 선택하세요", source.name);
+        }
+        let id = txn.next_id(LocalId::Stock).await?;
+        stock::ActiveModel {
+            portfolio_id: Set(txn.id),
+            id: Set(id),
+            family_only: Set(true),
+            name: Set(source.name.clone()),
+            symbol: Set(source.symbol.clone()),
+            asset_class: Set(code),
+            ..Default::default()
+        }
+        .insert(&txn.conn)
+        .await?;
+        item.id = id;
+    }
+    allocations_in_txn(txn, items).await
 }
 
 async fn allocations_in_txn(txn: &PortfolioDb<DatabaseTransaction>, items: Vec<StockAllocationInput>) -> Result<WriteResult> {
@@ -662,9 +713,20 @@ pub async fn upsert_holdings(db: &PortfolioDb, items: Vec<HoldingInput>) -> Resu
             .with_context(|| format!("holdings[{idx}] ({label}) 처리 실패"))?;
         ids.push(id);
     }
+    promote_held_stocks(&txn).await?;
     warnings.extend(same_account_holding_warnings(&txn, &ids).await?);
     txn.commit().await?;
     Ok(WriteResult { ids, warnings })
+}
+
+/// 분류만 만든 종목을 본인이 매수하면 내 관리 종목으로 전환한다. 매도 후에도 기존 전략을 보존한다.
+pub(crate) async fn promote_held_stocks(db: &PortfolioDb<DatabaseTransaction>) -> Result<()> {
+    db.conn.execute_raw(db.statement(
+        "UPDATE portfolio_stocks SET family_only=FALSE WHERE portfolio_id=? AND family_only=TRUE
+         AND EXISTS (SELECT 1 FROM portfolio_holdings h WHERE h.portfolio_id=portfolio_stocks.portfolio_id
+                     AND h.stock_id=portfolio_stocks.id)"
+    )).await?;
+    Ok(())
 }
 
 async fn upsert_holding_in_txn(db: &PortfolioDb<DatabaseTransaction>, input: HoldingInput, warnings: &mut Vec<String>) -> Result<i64> {
@@ -1242,17 +1304,17 @@ pub async fn target_sum_warnings<C: ConnectionTrait>(db: &PortfolioDb<C>) -> Res
     Ok(w)
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Serialize)]
 pub struct AssetClassInput {
     pub code: String,
     pub name: Option<String>,
     pub target_weight: Option<f64>,
-    #[serde(default, deserialize_with = "nullable")]
+    #[serde(default, deserialize_with = "nullable", skip_serializing_if = "Option::is_none")]
     pub tolerance_pp: Option<Option<f64>>,
     pub sort_order: Option<i64>,
 }
 
-async fn upsert_asset_class_in_txn<C: ConnectionTrait>(db: &PortfolioDb<C>, item: AssetClassInput) -> Result<()> {
+pub(crate) async fn upsert_asset_class_in_txn<C: ConnectionTrait>(db: &PortfolioDb<C>, item: AssetClassInput) -> Result<()> {
     let code = item.code.trim().to_ascii_lowercase();
     if code.is_empty() || !code.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
         bail!("asset_class code는 영문 소문자/숫자/_ 만 사용할 수 있습니다 (입력: {})", item.code);
@@ -1417,16 +1479,16 @@ fn normalize_benchmarks(items: Vec<String>) -> Result<Vec<String>> {
     }).collect()
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Serialize)]
 pub struct SectorInput {
     pub name: String,
     pub new_name: Option<String>,
     pub description: Option<String>,
     pub benchmark_etfs: Option<Vec<String>>,
     pub target_weight: Option<f64>,
-    #[serde(default, deserialize_with = "nullable")]
+    #[serde(default, deserialize_with = "nullable", skip_serializing_if = "Option::is_none")]
     pub max_weight: Option<Option<f64>>,
-    #[serde(default, deserialize_with = "nullable")]
+    #[serde(default, deserialize_with = "nullable", skip_serializing_if = "Option::is_none")]
     pub tolerance_pp: Option<Option<f64>>,
     pub sort_order: Option<i64>,
 }
@@ -1623,9 +1685,19 @@ pub async fn upsert_sectors(db: &PortfolioDb, items: Vec<SectorInput>) -> Result
         bail!("sectors 배열이 비어 있습니다");
     }
     let txn = db.begin_write().await?;
+    upsert_sectors_in_txn(&txn, items).await?;
+    let warnings = target_sum_warnings(&txn).await?;
+    txn.commit().await?;
+    Ok(warnings)
+}
+
+pub(crate) async fn upsert_sectors_in_txn(
+    txn: &PortfolioDb<DatabaseTransaction>,
+    items: Vec<SectorInput>,
+) -> Result<()> {
     for item in items {
         let name = non_empty("name", &item.name)?;
-        let existing = find_sector(&txn, &name).await?;
+        let existing = find_sector(txn, &name).await?;
         let is_new = existing.is_none();
         let mut s = match existing {
             Some(s) => s,
@@ -1647,7 +1719,7 @@ pub async fn upsert_sectors(db: &PortfolioDb, items: Vec<SectorInput>) -> Result
         };
         if let Some(new_name) = &item.new_name {
             let new_name = non_empty("new_name", new_name)?;
-            if let Some(other) = find_sector(&txn, &new_name).await?
+            if let Some(other) = find_sector(txn, &new_name).await?
                 && other.id != s.id
             {
                 bail!("섹터 이름 '{new_name}'이(가) 이미 존재합니다");
@@ -1691,20 +1763,18 @@ pub async fn upsert_sectors(db: &PortfolioDb, items: Vec<SectorInput>) -> Result
             active.update(&txn.conn).await?;
         }
     }
-    let warnings = target_sum_warnings(&txn).await?;
-    txn.commit().await?;
-    Ok(warnings)
+    Ok(())
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Serialize)]
 pub struct SectorGroupInput {
     pub name: String,
     pub new_name: Option<String>,
     pub description: Option<String>,
     pub sectors: Option<Vec<String>>,
-    #[serde(default, deserialize_with = "nullable")]
+    #[serde(default, deserialize_with = "nullable", skip_serializing_if = "Option::is_none")]
     pub target_weight: Option<Option<f64>>,
-    #[serde(default, deserialize_with = "nullable")]
+    #[serde(default, deserialize_with = "nullable", skip_serializing_if = "Option::is_none")]
     pub max_weight: Option<Option<f64>>,
 }
 
@@ -1713,9 +1783,18 @@ pub async fn upsert_sector_groups(db: &PortfolioDb, items: Vec<SectorGroupInput>
         bail!("sector_groups 배열이 비어 있습니다");
     }
     let txn = db.begin_write().await?;
+    upsert_sector_groups_in_txn(&txn, items).await?;
+    txn.commit().await?;
+    Ok(())
+}
+
+pub(crate) async fn upsert_sector_groups_in_txn(
+    txn: &PortfolioDb<DatabaseTransaction>,
+    items: Vec<SectorGroupInput>,
+) -> Result<()> {
     for item in items {
         let name = non_empty("name", &item.name)?;
-        let groups = model::load_sector_groups(&txn).await?;
+        let groups = model::load_sector_groups(txn).await?;
         let existing = groups.iter().find(|g| g.name.eq_ignore_ascii_case(&name)).cloned();
         let is_new = existing.is_none();
         if is_new && item.sectors.as_ref().is_none_or(|s| s.is_empty()) {
@@ -1767,7 +1846,7 @@ pub async fn upsert_sector_groups(db: &PortfolioDb, items: Vec<SectorGroupInput>
                 .await?;
             let mut sector_ids: Vec<i64> = Vec::new();
             for m in members {
-                let id = require_sector(&txn, &m).await?.id;
+                let id = require_sector(txn, &m).await?.id;
                 if !sector_ids.contains(&id) {
                     sector_ids.push(id);
                 }
@@ -1777,7 +1856,6 @@ pub async fn upsert_sector_groups(db: &PortfolioDb, items: Vec<SectorGroupInput>
             }
         }
     }
-    txn.commit().await?;
     Ok(())
 }
 
@@ -1826,28 +1904,36 @@ pub async fn delete_strategy_items(db: &PortfolioDb, input: DeleteStrategyInput)
 
 // ───────────────────────── 설정 ─────────────────────────
 
-#[derive(Debug, Default, Deserialize)]
+/// 웹과 MCP가 함께 쓰는 개인 투자 전략 입력. 원장의 평가 기준일은 시세 API에서만 갱신한다.
+#[derive(Debug, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct SettingsInput {
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
-    #[serde(default, deserialize_with = "nullable")]
-    pub valuation_date: Option<Option<String>>,
-    #[serde(default, deserialize_with = "nullable")]
+    #[serde(default, deserialize_with = "nullable", skip_serializing_if = "Option::is_none")]
     pub strategy_revised_at: Option<Option<String>>,
     pub single_holding_max_weight: Option<f64>,
     pub holding_buy_stop_pp: Option<f64>,
     pub holding_rebalance_pp: Option<f64>,
     pub rebalance_band_pp: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub notes: Option<String>,
 }
 
 pub async fn update_settings(db: &PortfolioDb, input: SettingsInput) -> Result<Settings> {
     let txn = db.begin_write().await?;
-    let mut s = model::load_settings(&txn).await?;
+    let result = update_settings_in_txn(&txn, input).await?;
+    txn.commit().await?;
+    Ok(result)
+}
+
+pub(crate) async fn update_settings_in_txn(
+    txn: &PortfolioDb<DatabaseTransaction>,
+    input: SettingsInput,
+) -> Result<Settings> {
+    let mut s = model::load_settings(txn).await?;
     if let Some(t) = &input.title {
         s.title = non_empty("title", t)?;
-    }
-    if let Some(d) = input.valuation_date {
-        s.valuation_date = opt_text(d).map(|d| check_date("valuation_date", &d)).transpose()?;
     }
     if let Some(d) = input.strategy_revised_at {
         s.strategy_revised_at = opt_text(d).map(|d| check_date("strategy_revised_at", &d)).transpose()?;
@@ -1882,7 +1968,6 @@ pub async fn update_settings(db: &PortfolioDb, input: SettingsInput) -> Result<S
     }
     .update(&txn.conn)
     .await?;
-    txn.commit().await?;
     Ok(saved.into())
 }
 
@@ -2057,6 +2142,7 @@ mod tests {
 
         let txn = tmp.db.begin_write().await.unwrap();
         let st = stock::ActiveModel {
+            family_only: Set(false),
             portfolio_id: Set(tmp.db.id),
             id: Set(txn.next_id(LocalId::Stock).await.unwrap()),
             name: Set("테스트종목".into()),
@@ -2264,7 +2350,7 @@ mod tests {
             .unwrap()
             .try_get_by_index(0)
             .unwrap();
-        assert_eq!(ver, 14);
+        assert_eq!(ver, 17);
 
         let accounts = model::load_accounts(&db).await.unwrap();
         assert_eq!(accounts.len(), 2);

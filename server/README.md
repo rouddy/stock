@@ -75,6 +75,7 @@ stock-portfolio [명령] [옵션]
 | 옵션 | 설명 |
 |---|---|
 | `--db <path>` | SQLite 파일 경로 또는 MySQL URL. `database_path` 설정보다 우선 |
+| `--family-read` | `mcp --user <email>`에서 가족 전체 수량·요약 조회 허용 |
 | `--user <email>` | `mcp`, `seed`, `import`에 사용할 원장의 로그인 이메일. 생략하면 기본 원장 |
 | `--force` | `seed`에서 기존 데이터를 덮어씀 |
 | `--account <num>` | `import` 시 파일 내 계좌번호가 없거나 강제 지정할 계좌번호 |
@@ -116,7 +117,7 @@ stock-portfolio [명령] [옵션]
 | `public_url` | `http://localhost:8000` | 브라우저에서 접근하는 서비스의 Origin. 승인 리디렉션 URI는 여기에 `/api/auth/google/callback`을 붙인 주소 |
 | `legacy_owner_email` | 없음 | 기존 원장을 사용할 Google 계정 이메일. 이 사용자의 첫 로그인 전에 설정 |
 
-웹 API는 Google 로그인으로 발급된 `portfolio_session` 쿠키를 확인합니다. CLI에서 호출할 때는 로그인 세션 쿠키를 함께 전달합니다. `X-Portfolio-View`로 `combined` 또는 `personal`을 지정합니다. 생략하면 부모는 통합, 자녀는 개인 범위를 사용합니다. 부모의 개인 범위 조회와 자녀의 통합 범위 쓰기는 403을 반환합니다. 서버 파일 경로를 읽는 HTTP 임포트에는 추가로 `xlsx_path_import_token`을 Bearer 토큰으로 전달해야 합니다.
+웹 API는 Google 로그인으로 발급된 `portfolio_session` 쿠키를 확인합니다. CLI에서 호출할 때는 로그인 세션 쿠키를 함께 전달합니다. `X-Portfolio-View`로 `combined` 또는 `personal`을 지정합니다. 생략하면 모든 계정이 `personal`을 사용하고 잘못된 헤더 값은 `400`을 반환합니다. `combined`는 현재 가족의 잔고와 계좌를 포함하며, 분류·목표·한도는 로그인한 사람의 원장에서 가져옵니다. 두 범위 모두 변경은 자기 원장에만 적용됩니다. 서버 파일 경로를 읽는 HTTP 임포트에는 추가로 `xlsx_path_import_token`을 Bearer 토큰으로 전달해야 합니다.
 
 인증·Origin 검사의 자세한 동작은 [docs/mcp.md 3.2](../docs/mcp.md#32-인증과-origin-검사)를 보세요.
 
@@ -246,6 +247,8 @@ flowchart LR
 | [src/graphql.rs](src/graphql.rs) | GraphQL `Query` 루트, 스키마 생성, SDL 출력 |
 | [src/mcp.rs](src/mcp.rs) | MCP JSON-RPC 처리, 도구 실행, [섹터 ETF 탐색 프롬프트](src/mcp/prompts.rs), stdio 루프 |
 | [src/research.rs](src/research.rs)와 [src/research/](src/research/) | 종목코드·거래소 대조, 시가총액과 ETF 명부·구성종목 조회, 비중 비교 |
+| [src/family.rs](src/family.rs) | 개인 원장 선택과 요청 시점의 가족 구성원·잔고 합산 |
+| [src/strategy_templates.rs](src/strategy_templates.rs) | 명시적으로 공유한 전략의 목록, 공유·중단, 개인 원장으로 복사 |
 | [src/web.rs](src/web.rs) | 앱 설정(`AppConfig`), 라우트, MCP 인증 가드(`McpAccess`), Rocket 조립 |
 | [src/seed.rs](src/seed.rs) | 예제 문서 데이터 — `ops`의 쓰기 함수로 입력 |
 | [migrations/](migrations/) | 스키마 SQL (스키마의 원본) |
@@ -266,7 +269,19 @@ flowchart LR
 | `POST` | `/api/stocks` | `api_upsert_stocks` | 모니터링·목표 종목 추가/수정 (`{"stocks":[...]}`) |
 | `DELETE` | `/api/stocks`, `/api/stocks/<id>` | `api_delete_stocks`, `api_delete_stock_one` | 모니터링 종목 삭제 (보유 주식 0일 때만 성공) |
 | `POST` | `/api/import-xlsx` | `import_xlsx_upload` | 증권사 엑셀(`.xlsx`) multipart 업로드 동기화 (`dry_run`, `allow_new_account`, `valuation_date` 지원) |
-| `GET`, `POST`, `DELETE` | `/api/auth/mcp-token` | 상태 조회, 발급·교체, 폐기 | Google 로그인 세션의 계정별 HTTP MCP 토큰 관리 |
+| `GET`, `POST`, `DELETE` | `/api/auth/mcp-token` | 상태 조회, 발급·교체, 폐기 | 개인 전용이 기본값. `POST /api/auth/mcp-token?family_read=true`로 해당 토큰에 가족 조회 허용 |
+| `GET` | `/api/auth/session` | `session` | 로그인 사용자, 가족 구성원, 받은 초대, 관리자가 보낸 초대 |
+| `POST` | `/api/family/invitations` | `invite` | 관리자가 `{"email":"member@example.com"}`으로 7일간 유효한 초대 생성 |
+| `POST` | `/api/family/invitations/<id>/accept` | `accept` | 받은 초대 수락 |
+| `DELETE` | `/api/family/invitations/<id>` | `cancel_invitation` | 보낸 사람은 취소, 받은 사람은 거절 |
+| `POST` | `/api/family/leave` | `leave` | 구성원 본인이 가족 탈퇴 |
+| `DELETE` | `/api/family/members/<id>` | `remove_member` | 관리자가 현재 구성원 해제 |
+| `POST` | `/api/family/transfer/<id>` | `transfer` | 관리자가 다른 구성원에게 관리 권한 이전, 남은 초대 취소 |
+| `POST` | `/api/strategy/settings` | `save_strategy_settings` | 개인 원칙·개정일·한도 수정. `valuation_date`는 시세 API에서 변경 |
+| `GET` | `/api/strategy/templates` | `templates` | 예시와 현재 가족이 명시적으로 공유한 버전 목록 |
+| `POST`, `DELETE` | `/api/family/strategy` | `share`, `unshare` | 내 전략을 공유하거나 공유 중단 |
+| `POST` | `/api/strategy/copy` | `copy` | 목록에서 선택한 `revision`을 개인 전략에 복사 |
+| `GET`, `DELETE` | `/api/allocation/family-classifications`, `/api/allocation/family-classifications/<id>` | `family_classifications`, `forget_family_classification` | 가족 전용으로 저장한 내 분류 목록과 개별 삭제 |
 | `POST` | `/api/import-xlsx-path` | `import_xlsx_json` | 로컬 경로 기반 엑셀 동기화 (JSON) |
 | `POST` | `/api/allocation/asset-classes` | `save_asset_classes` | 대분류(자산군) 추가·수정·삭제 일괄 저장 |
 | `POST` | `/api/allocation/sectors` | `save_sectors` | 섹터와 벤치마크 추가·수정·삭제 일괄 저장 |
@@ -284,16 +299,23 @@ flowchart LR
 
 `POST /api/allocation/sectors`의 `upsert[]`에 `benchmark_etfs`를 지정하면 그 섹터의 비교 탭을 입력 순서대로 교체합니다. 예를 들어 `{"upsert":[{"id":1,"name":"반도체","benchmark_etfs":["SOXX","091160"]}]}`입니다. 코드의 앞뒤 공백 제거와 대문자 변환 후 형식과 중복을 검사합니다. 국내 코드는 첫 글자가 숫자인 영숫자 6자, 미국 코드는 영문자 1~5자입니다. 목록을 생략하면 기존 값이 유지되며 `[]`는 전체 해제입니다. 웹은 검색 결과에서 선택하며 외부 명부의 상품 존재 여부는 조회 시 확인합니다.
 
-`POST /api/sectors/1/watchlist`에 `{"etf":"SOXX","symbol":"AVGO"}`처럼 비교 결과의 코드를 전달합니다. 서버는 섹터에 등록한 ETF의 상위 10개 안에서 식별 가능한 종목인지 확인합니다. 예시는 해당 시점에 해당 종목이 상위 10개일 때만 유효합니다. 원장 쓰기 권한이 필요하며 자녀의 가족 통합 화면에서는 사용할 수 없습니다. 기존 종목과 중복되면 거부합니다. 성공하면 해당 섹터 기여율이 100%인 신규 `equity` 종목의 `id`를 반환합니다. 잔고나 목표 비중은 생성하지 않습니다.
+`POST /api/sectors/1/watchlist`에 `{"etf":"SOXX","symbol":"AVGO"}`처럼 비교 결과의 코드를 전달합니다. 서버는 섹터에 등록한 ETF의 상위 10개 안에서 식별 가능한 종목인지 확인합니다. 예시는 해당 시점에 해당 종목이 상위 10개일 때만 유효합니다. 보유 또는 관심 종목과 중복되면 거부합니다. 신규 등록 시 해당 섹터 기여율이 100%인 `equity` 종목의 `id`를 반환합니다. 개인 화면에서 가족 전용 분류가 있는 티커를 관심 종목에 추가하면 기존 분류와 목표를 유지합니다. 잔고나 목표 비중은 생성하지 않습니다.
 
 `POST /api/allocation/stocks`는 `stocks[]`의 각 항목에 `id`와 `asset_class`를 받습니다. `sector_allocations`를 보내면 해당 종목의 섹터 비중 전체를 교체합니다. 빈 배열이나 `null`은 모두 비우며, 생략하면 기존 배정을 유지합니다. 기존 배정이 바뀔 때는 `sector_change_reason`이 필요합니다. `POST /api/stocks`는 같은 비중 필드로 신규 종목도 등록할 수 있습니다. 두 경로의 `sector` 호환 입력은 단일 섹터를 100%로 배정합니다. 예시는 [MCP 종목 저장 명세](../docs/mcp.md#upsert_stocks)를 참고하세요.
+
+**가족 전용 분류와 전략 복사**
+
+- 가족 보유 종목을 처음 분류할 때 `X-Portfolio-View: combined`와 그 종목의 음수 ID를 `POST /api/allocation/stocks`에 보냅니다. 서버가 현재 가족과 잔고를 재확인한 뒤 내 원장에 `family_only=true`로 저장합니다. 계좌·잔고 행은 만들지 않습니다. 저장 후 ID가 바뀌므로 다시 조회합니다.
+- `POST /api/family/strategy`는 `{}`로 자산군과 섹터·그룹의 설명, 목표, 비교 ETF와 점검 한도를 공유합니다. `include_notes`로 원칙과 개정일, `include_stocks`로 가족이 보유한 종목에 저장한 내 분류와 목표를 추가합니다. 두 옵션의 기본값은 `false`입니다. 계좌나 평가액, 수량, 환율, 종목 메모와 미보유 관심 종목은 제외합니다.
+- `POST /api/strategy/copy`에 `{"revision":"목록에서 받은 값","include_notes":true,"include_stocks":true}`를 보냅니다. 두 옵션을 생략하면 원칙과 종목 분류는 유지합니다. 자산군 코드·섹터 이름·그룹 이름으로 갱신하고 나머지는 유지합니다. 종목은 복사 시점에도 가족이 보유한 항목만 반영합니다. 응답에서 `stocks_copied`, `stocks_skipped`, 목표 합계 등 `warnings`를 확인합니다. 예시는 자산배분만 적용합니다.
+- 공유본을 갱신하거나 공유를 중단하면 이전 버전 복사는 `409`를 반환합니다. 복사는 한 트랜잭션에서 완료되고 이후 원본 변경과 독립적입니다. 가족에서 나가면 해당 사용자의 공유본을 제거하고 기존 MCP 연결에서 가족 조회를 해제합니다. 마지막 구성원이 나가면 관리자에게도 같은 처리를 합니다.
 
 ### 5.3 요청 처리 흐름
 
 **읽기 — GraphQL `summary`**
 
 1. `graphql_post` → async-graphql가 쿼리를 검증하고 `Query::summary` 실행
-2. `model::load_portfolio` — 설정, 환율, 전략, 계좌, 종목·섹터 비중과 보유 잔고를 읽음
+2. 개인 조회는 `model::load_snapshot`에서 원장을 읽고 가족 조회는 `family::snapshot`에서 다른 구성원의 계좌·보유 잔고와 원장별 환율을 합칩니다.
 3. `summary::compute` — 메모리에서 환산·집계·상태·경고 계산
 4. async-graphql가 요청한 필드만 골라 JSON으로 응답
 
@@ -348,7 +370,7 @@ erDiagram
     asset_classes {
         TEXT code PK "equity, cash, gold, bond"
         TEXT name
-        REAL target_weight "가족 전체 대비 (%)"
+        REAL target_weight "조회 범위 전체 대비 (%)"
         REAL tolerance_pp "NULL = 기본 허용 범위"
         INTEGER sort_order
     }
@@ -386,8 +408,9 @@ erDiagram
         INTEGER id PK "원장별 ID"
         TEXT name
         TEXT symbol "대문자, NULL 가능 (부분 UNIQUE)"
+        BOOLEAN family_only "가족 전용 분류, 기본 FALSE"
         TEXT asset_class FK "ON UPDATE CASCADE"
-        REAL target_weight "가족 전체 대비 (%), NULL 가능"
+        REAL target_weight "조회 범위 전체 대비 (%), NULL 가능"
         TEXT exposures "JSON 문자열 배열"
         TEXT strategy_tags "JSON 문자열 배열"
         TEXT note "NULL 가능"
@@ -429,12 +452,14 @@ erDiagram
 ```
 
 `equity` 종목(`stocks`)은 하나 이상의 섹터에 평가액을 배정할 수 있습니다. 섹터 그룹은 구성 섹터들의 배정 금액을 합산합니다.
-`holdings`는 각 `stocks` 항목을 **어느 증권 계좌에 얼마만큼 보유 중인지** 나타내는 계좌별 보유 잔고 원장(0..N행)입니다. 보유 행이 0건인 `stocks`는 미보유 모니터링 종목이며, 보유 주식이 0일 때만 삭제할 수 있습니다.
+`holdings`는 각 `stocks` 항목을 **어느 증권 계좌에 얼마만큼 보유 중인지** 나타내는 계좌별 보유 잔고 원장(0..N행)입니다. `family_only=FALSE`이고 보유 행이 0건인 `stocks`는 미보유 모니터링 종목이며, 보유 주식이 0일 때만 삭제할 수 있습니다.
 `settings`는 원장별로 한 행을 가집니다.
 
 ### 6.2 테이블 상세
 
-인증과 원장 데이터는 한 DB에 저장합니다. `portfolios.user_id`는 `users.id`를 참조하며 사용자당 원장 하나를 연결합니다. `users.parent_id`는 수락한 초대의 부모를 가리킵니다. `sessions`는 세션 토큰 해시와 만료 시각을 저장합니다. `portfolio_key`는 기존 원장 이관 및 KB 키 파일 경로에 사용합니다.
+인증과 원장 데이터는 한 DB에 저장합니다. `portfolios.user_id`는 `users.id`를 참조하며 사용자당 원장 하나를 연결합니다. `users.parent_id`는 현재 가족 관리자를 가리킵니다. 관리 권한 이전은 이 관계만 갱신하고 각자의 원장을 유지합니다. `sessions`는 세션 토큰 해시와 만료 시각을 저장합니다. `portfolio_key`는 기존 원장 이관 및 KB 키 파일 경로에 사용합니다.
+
+`family_strategy_templates`는 `user_id`당 공유본 한 개를 `revision`, `shared_at`, `strategy_json`으로 저장합니다. `mcp_tokens`, `mcp_oauth_requests`, `mcp_oauth_tokens`의 `family_read`는 기본값이 `FALSE`이며 승인 시 선택한 권한을 갱신 토큰에도 유지합니다.
 
 아래 스키마의 원장 테이블명은 원장 내부에서 쓰는 이름입니다. 실제 테이블은 `portfolio_` 접두사를 사용합니다. 각 테이블의 `portfolio_id`는 `portfolios.id`를 참조하고, 원장 안의 ID와 유일성 제약은 `portfolio_id`와 함께 적용됩니다. 잔고의 종목·계좌·환율도 같은 원장에 속하도록 복합 외래 키로 연결합니다.
 
@@ -449,7 +474,7 @@ erDiagram
 | `base_currency` | TEXT | | `'KRW'` | 표시용. 계산은 항상 원화 기준이며 바꾸는 기능은 없음 |
 | `valuation_date` | TEXT | ✓ | | 평가 기준일 `YYYY-MM-DD` |
 | `strategy_revised_at` | TEXT | ✓ | | 자산배분 전략 개정일 `YYYY-MM-DD` |
-| `single_holding_max_weight` | REAL | | `30` | 단일 종목 가족 전체 비중 상한(%) |
+| `single_holding_max_weight` | REAL | | `30` | 조회 범위 전체 대비 단일 종목 비중 상한(%) |
 | `holding_buy_stop_pp` | REAL | | `3` | 종목 목표 초과 시 신규 매수 중단 검토(%p) |
 | `holding_rebalance_pp` | REAL | | `5` | 종목 목표 초과 시 리밸런싱 검토(%p) |
 | `rebalance_band_pp` | REAL | | `5` | 자산군·섹터·그룹 기본 허용 범위(%p) |
@@ -480,7 +505,7 @@ erDiagram
 |---|---|---|---|---|
 | `code` | TEXT PK | | — | 영문 소문자·숫자·`_`. `equity`만 섹터를 가짐 |
 | `name` | TEXT | | — | 표시 이름 |
-| `target_weight` | REAL | | `0` | 가족 전체 대비 목표(%) |
+| `target_weight` | REAL | | `0` | 조회 범위 전체 대비 목표(%) |
 | `tolerance_pp` | REAL | ✓ | | 허용 범위(%p). NULL이면 `settings.rebalance_band_pp` |
 | `sort_order` | INTEGER | | `0` | 표시 순서 (대시보드 색상 순서도 이 순서) |
 
@@ -538,9 +563,10 @@ erDiagram
 |---|---|---|---|---|
 | `id` | INTEGER PK | | 원장별 ID | |
 | `name` | TEXT | | — | 종목명 |
+| `family_only` | BOOLEAN | | `FALSE` | 가족 보유분에만 적용하는 내 분류. 매수하거나 관심 등록하면 `FALSE`로 전환 |
 | `symbol` | TEXT | ✓ | | 티커. 대문자 저장, 부분 UNIQUE(`WHERE symbol IS NOT NULL`) |
 | `asset_class` | TEXT | | — | FK → `asset_classes.code` `ON UPDATE CASCADE` |
-| `target_weight` | REAL | ✓ | | Level 3 종목 목표(가족 전체 대비 %) |
+| `target_weight` | REAL | ✓ | | Level 3 종목 목표(조회 범위 전체 대비 %) |
 | `exposures` | TEXT | | `'[]'` | 보조 노출 태그, JSON 문자열 배열 |
 | `strategy_tags` | TEXT | | `'[]'` | 전략 태그, JSON 문자열 배열 |
 | `note` | TEXT | ✓ | | 분류 이유·투자 논리·모니터링 메모 |
@@ -669,6 +695,9 @@ MySQL은 `schema_migrations`, SQLite는 `PRAGMA user_version`에 스키마 버�
 | 12 | [012_stock_sector_allocations.sql](migrations/012_stock_sector_allocations.sql) | 종목별 섹터 비중과 변경 이력. 기존 단일 섹터를 100%로 이관 (MySQL [버전 6](migrations/mysql/006_stock_sector_allocations.sql)) |
 | 13 | [013_integration_lease.sql](migrations/013_integration_lease.sql) | 자동 조회 실행권과 중단된 예약 재처리 (MySQL [버전 7](migrations/mysql/007_integration_lease.sql)) |
 | 14 | [014_sector_benchmarks.sql](migrations/014_sector_benchmarks.sql) | 기존 섹터에 빈 벤치마크 목록 추가 (MySQL [버전 8](migrations/mysql/008_sector_benchmarks.sql)) |
+| 15 | [015_family_classification.sql](migrations/015_family_classification.sql) | 가족 전용 분류 표시. 기존 종목은 모두 유지 (MySQL [버전 9](migrations/mysql/009_family_classification.sql)) |
+| 16 | [016_mcp_family_read.sql](migrations/016_mcp_family_read.sql) | 연결별 가족 조회 동의. 기존 연결은 개인 전용 (MySQL [버전 10](migrations/mysql/010_mcp_family_read.sql)) |
+| 17 | [017_family_strategies.sql](migrations/017_family_strategies.sql) | 사용자가 직접 공유한 전략 (MySQL [버전 11](migrations/mysql/011_family_strategies.sql)) |
 
 **규칙**
 

@@ -2,7 +2,7 @@
 //!
 //! 모든 금액은 KRW(원 단위 반올림), 비중은 %(소수 둘째 자리 반올림)로 내보낸다.
 //! 섹터 목표 금액은 문서의 공식을 따른다:
-//!   가족 전체 평가액 × 위험자산 목표 비중 × 해당 섹터 목표 비중
+//!   조회 범위 전체 평가액 × 위험자산 목표 비중 × 해당 섹터 목표 비중
 
 use std::collections::{BTreeMap, HashMap};
 
@@ -123,13 +123,13 @@ pub struct StockView {
     pub accounts: Vec<String>,
     /// 합산 원화 평가액 (미보유면 0)
     pub value_krw: f64,
-    /// 가족 전체 대비 현재 비중(%)
+    /// 조회 범위 전체 대비 현재 비중(%)
     pub weight: f64,
     /// 주식 위험자산 내 비중(%) — equity 자산군만
     pub weight_in_equity: Option<f64>,
-    /// Level 3 종목 목표 비중 (가족 전체 대비 %)
+    /// Level 3 종목 목표 비중 (조회 범위 전체 대비 %)
     pub target_weight: Option<f64>,
-    /// 종목 목표 금액 (= 가족 전체 × 종목 목표 비중)
+    /// 종목 목표 금액 (= 조회 범위 전체 × 종목 목표 비중)
     pub target_value: Option<f64>,
     /// 목표 금액 − 현재 평가액 (양수면 부족/매수 여력, 음수면 초과)
     pub gap_value: Option<f64>,
@@ -168,11 +168,11 @@ pub struct HoldingView {
     pub market_value: f64,
     pub fx_rate: f64,
     pub value_krw: f64,
-    /// 가족 전체 대비 비중(%)
+    /// 조회 범위 전체 대비 비중(%)
     pub weight: f64,
     /// 주식 위험자산 내 비중(%) — equity 자산군만
     pub weight_in_equity: Option<f64>,
-    /// 소속 종목의 목표 비중 (가족 전체 대비 %)
+    /// 소속 종목의 목표 비중 (조회 범위 전체 대비 %)
     pub target_weight: Option<f64>,
     /// 소속 종목 합산 비중 − 종목 목표 비중 (%p)
     pub diff_pp: Option<f64>,
@@ -252,7 +252,7 @@ pub struct SectorView {
     pub weight_in_total: f64,
     /// 위험자산 내 목표(%)
     pub target_weight: f64,
-    /// 가족 전체 기준 목표(%) = 위험자산 목표 × 섹터 목표
+    /// 조회 범위 전체 기준 목표(%) = 위험자산 목표 × 섹터 목표
     pub target_weight_in_total: f64,
     pub target_value: f64,
     pub gap_value: f64,
@@ -291,7 +291,7 @@ pub struct AccountView {
     pub account: Account,
     pub holding_count: i64,
     pub value: f64,
-    /// 가족 전체 대비 비중(%)
+    /// 조회 범위 전체 대비 비중(%)
     pub weight: f64,
 }
 
@@ -354,6 +354,12 @@ pub struct Summary {
     pub sector_target_sum: f64,
     /// 종목별로 섹터에 배정되지 않은 비중에 해당하는 주식 위험자산 금액
     pub unclassified_equity_value: f64,
+    /// 주식 평가액 중 내 섹터에 배정한 비율(%). 주식 평가액이 없으면 null
+    pub sector_coverage: Option<f64>,
+    /// 미분류 자산과 주식의 미배정 기여분을 합한 금액
+    pub unclassified_value: f64,
+    /// 자산군 또는 섹터 기여율을 추가로 지정할 수 있는 보유 종목 수
+    pub unclassified_stock_count: i64,
     pub sector_groups: Vec<SectorGroupView>,
     pub owners: Vec<OwnerView>,
     /// 등록된 계좌 전체 (평가액 내림차순, 종목이 없는 계좌 포함)
@@ -370,7 +376,7 @@ pub(crate) fn value_krw(p: &Portfolio, h: &Holding) -> f64 {
     h.market_value * h.member_fx.or_else(|| p.fx(&h.currency)).unwrap_or(0.0)
 }
 
-fn holding_is_nonzero(h: &Holding) -> bool {
+pub(crate) fn holding_is_nonzero(h: &Holding) -> bool {
     h.market_value.abs() > EPS || h.quantity.is_some_and(|q| q.abs() > EPS)
 }
 
@@ -420,6 +426,48 @@ fn stock_aggregates(p: &Portfolio) -> Vec<StockAggregate<'_>> {
             .then(a.stock.id.cmp(&b.stock.id))
     });
     out
+}
+
+/// 계좌 식별 정보와 개인 메모를 포함하지 않는 종목별 수량이다.
+/// 일부 잔고에 수량이 없으면 합계는 null, 확인된 부분만 known_quantity로 반환한다.
+#[derive(Serialize)]
+pub struct Position<'a> {
+    name: &'a str,
+    symbol: Option<&'a str>,
+    quantity: Option<f64>,
+    quantity_complete: bool,
+    known_quantity: Option<f64>,
+    my_quantity: Option<f64>,
+    my_quantity_complete: bool,
+}
+
+pub fn positions<'a>(p: &'a Portfolio, symbol: Option<&str>) -> Vec<Position<'a>> {
+    stock_aggregates(p).into_iter()
+        .filter(|a| a.held && symbol.is_none_or(|key| a.stock.symbol.as_deref().is_some_and(|s| s.eq_ignore_ascii_case(key))))
+        .map(|a| {
+            let mut quantity = Some(0.0);
+            let mut my_quantity = Some(0.0);
+            let mut known_quantity = None;
+            for (h, _) in a.rows.into_iter().filter(|(h, _)| holding_is_nonzero(h)) {
+                if let Some(q) = h.quantity {
+                    *known_quantity.get_or_insert(0.0) += q;
+                }
+                quantity = quantity.zip(h.quantity).map(|(sum, q)| sum + q);
+                // 가족 조회에서 다른 구성원의 행은 모두 음수 ID다.
+                if h.id > 0 {
+                    my_quantity = my_quantity.zip(h.quantity).map(|(sum, q)| sum + q);
+                }
+            }
+            Position {
+                name: &a.stock.name,
+                symbol: a.stock.symbol.as_deref(),
+                quantity,
+                quantity_complete: quantity.is_some(),
+                known_quantity,
+                my_quantity,
+                my_quantity_complete: my_quantity.is_some(),
+            }
+        }).collect()
 }
 
 /// 종목 합산·비중 계산이 끝날 때까지 두 평가액 모두 반올림하지 않는다.
@@ -877,9 +925,12 @@ pub fn compute(p: &Portfolio) -> Summary {
         ));
     }
 
+    let unassigned: Vec<_> = aggs.iter()
+        .filter(|agg| agg.held && agg.stock.asset_class == crate::family::UNASSIGNED)
+        .collect();
     let unclassified: Vec<_> = aggs
         .iter()
-        .filter(|agg| agg.stock.asset_class == EQUITY)
+        .filter(|agg| agg.held && agg.stock.asset_class == EQUITY)
         .filter_map(|agg| {
             let weight = model::unclassified_sector_weight(&agg.stock.sector_weights);
             (weight > 0.0).then_some((agg, agg.value * (weight / 100.0)))
@@ -1022,6 +1073,9 @@ pub fn compute(p: &Portfolio) -> Summary {
         sectors,
         sector_target_sum,
         unclassified_equity_value: krw(unclassified_equity_value),
+        sector_coverage: (equity > EPS).then(|| pct(ratio(equity - unclassified_equity_value, equity))),
+        unclassified_value: krw(unclassified_equity_value + unassigned.iter().map(|a| a.value).sum::<f64>()),
+        unclassified_stock_count: (unclassified.len() + unassigned.len()) as i64,
         sector_groups,
         owners,
         accounts,

@@ -94,37 +94,54 @@ pub(crate) fn hash(value: &str) -> String {
     URL_SAFE_NO_PAD.encode(digest::digest(&digest::SHA256, value.as_bytes()))
 }
 
-pub async fn mcp_user(db: &DatabaseConnection, token: &str) -> Result<Option<User>> {
+/// 로그인 세션과 별도로 각 MCP 연결 승인 시 선택한 권한을 사용한다.
+pub struct McpIdentity {
+    pub user: User,
+    pub family_read: bool,
+}
+
+impl McpIdentity {
+    pub fn from_row(row: QueryResult) -> Result<Self> {
+        Ok(Self {
+            family_read: row.try_get("", "family_read")?,
+            user: User::from_row(row)?,
+        })
+    }
+}
+
+pub async fn mcp_user(db: &DatabaseConnection, token: &str) -> Result<Option<McpIdentity>> {
     db.query_one_raw(sql(db,
-        "SELECT u.*,p.id AS portfolio_id FROM mcp_tokens t JOIN users u ON u.id=t.user_id
+        "SELECT u.*,p.id AS portfolio_id,t.family_read FROM mcp_tokens t JOIN users u ON u.id=t.user_id
          JOIN portfolios p ON p.user_id=u.id WHERE t.token_hash=?",
         [hash(token).into()],
     ))
     .await?
-    .map(User::from_row)
+    .map(McpIdentity::from_row)
     .transpose()
 }
 
 #[get("/auth/mcp-token")]
 async fn mcp_token_status(user: User, db: &State<DatabaseConnection>) -> Result<Json<Value>, HttpError> {
     let row = db.query_one_raw(sql(db,
-        "SELECT created_at FROM mcp_tokens WHERE user_id=?",
+        "SELECT created_at, family_read FROM mcp_tokens WHERE user_id=?",
         [user.id.into()],
     )).await.map_err(internal)?;
-    let created_at = row.map(|row| row.try_get_by_index::<String>(0)).transpose().map_err(internal)?;
-    Ok(Json(json!({ "created_at": created_at })))
+    let created_at = row.as_ref().map(|r| r.try_get::<String>("", "created_at")).transpose().map_err(internal)?;
+    let family_read = row.map(|r| r.try_get::<bool>("", "family_read")).transpose().map_err(internal)?.unwrap_or(false);
+    Ok(Json(json!({ "created_at": created_at, "family_read": family_read })))
 }
 
-#[post("/auth/mcp-token")]
-async fn issue_mcp_token(user: User, db: &State<DatabaseConnection>) -> Result<Json<Value>, HttpError> {
+#[post("/auth/mcp-token?<family_read>")]
+async fn issue_mcp_token(user: User, db: &State<DatabaseConnection>, family_read: Option<bool>) -> Result<Json<Value>, HttpError> {
+    let family_read = family_read.unwrap_or(false);
     let token = format!("stock_{}", random().map_err(internal)?);
     let created_at = crate::ops::now();
     let txn = db.begin().await.map_err(internal)?;
     txn.execute_raw(sql(db, "DELETE FROM mcp_tokens WHERE user_id=?", [user.id.into()])).await.map_err(internal)?;
-    txn.execute_raw(sql(db, "INSERT INTO mcp_tokens (user_id,token_hash,created_at) VALUES (?,?,?)",
-        [user.id.into(), hash(&token).into(), created_at.clone().into()])).await.map_err(internal)?;
+    txn.execute_raw(sql(db, "INSERT INTO mcp_tokens (user_id,token_hash,created_at,family_read) VALUES (?,?,?,?)",
+        [user.id.into(), hash(&token).into(), created_at.clone().into(), family_read.into()])).await.map_err(internal)?;
     txn.commit().await.map_err(internal)?;
-    Ok(Json(json!({ "token": token, "created_at": created_at })))
+    Ok(Json(json!({ "token": token, "created_at": created_at, "family_read": family_read })))
 }
 
 #[delete("/auth/mcp-token")]
@@ -373,10 +390,21 @@ async fn session(
         invitations.push(json!({"id": row.try_get::<i64>("","id").map_err(internal)?,
             "from": row.try_get::<String>("","email").map_err(internal)?}));
     }
-    let members = crate::family::members(db, user.parent_id.unwrap_or(user.id))
+    let members = crate::family::members(&crate::portfolio_db::PortfolioDb::new(db.inner().clone(), user.portfolio_id))
         .await
         .map_err(internal)?;
-    Ok(json!({"user":user, "members":members, "invitations":invitations}))
+    let mut sent = Vec::new();
+    if user.parent_id.is_none() {
+        let rows = db.query_all_raw(sql(db,
+            "SELECT id,email FROM family_invitations WHERE parent_id=? AND expires>? ORDER BY id",
+            [user.id.into(), chrono::Utc::now().timestamp().into()],
+        )).await.map_err(internal)?;
+        for row in rows {
+            sent.push(json!({"id":row.try_get::<i64>("","id").map_err(internal)?,
+                             "email":row.try_get::<String>("","email").map_err(internal)?}));
+        }
+    }
+    Ok(json!({"user":user, "members":members, "invitations":invitations, "sent_invitations":sent}))
 }
 
 #[derive(Deserialize)]
@@ -448,8 +476,89 @@ async fn accept(user: User, db: &State<DatabaseConnection>, id: i64) -> Result<S
     Ok(Status::NoContent)
 }
 
+/// 초대한 관리자는 취소할 수 있고, 받은 사람은 거절할 수 있다.
+#[delete("/family/invitations/<id>")]
+async fn cancel_invitation(user: User, db: &State<DatabaseConnection>, id: i64) -> Result<Status, HttpError> {
+    let result = db.execute_raw(sql(db,
+        "DELETE FROM family_invitations WHERE id=? AND (parent_id=? OR email=?)",
+        [id.into(), user.id.into(), user.email.into()],
+    )).await.map_err(internal)?;
+    if result.rows_affected() != 1 {
+        return Err((Status::NotFound, "처리할 수 있는 초대가 없습니다".into()));
+    }
+    Ok(Status::NoContent)
+}
+
+#[post("/family/leave")]
+async fn leave(user: User, db: &State<DatabaseConnection>) -> Result<Status, HttpError> {
+    let admin = user.parent_id.ok_or((Status::Conflict, "관리자는 먼저 다른 구성원에게 관리 권한을 이전하세요".into()))?;
+    detach(db, admin, user.id).await
+}
+
+#[delete("/family/members/<id>")]
+async fn remove_member(user: User, db: &State<DatabaseConnection>, id: i64) -> Result<Status, HttpError> {
+    if user.parent_id.is_some() {
+        return Err((Status::Forbidden, "가족 관리자만 구성원을 해제할 수 있습니다".into()));
+    }
+    detach(db, user.id, id).await
+}
+
+/// 잔고와 투자 전략은 보존한다. 소속이 끝난 연결에서 새 가족을 자동 조회하지 않도록 한다.
+async fn detach(db: &DatabaseConnection, admin: i64, member: i64) -> Result<Status, HttpError> {
+    let txn = db.begin().await.map_err(internal)?;
+    // 같은 가족의 동시 탈퇴와 공유본 저장을 직렬화한다. 공유 시 begin_write도 같은 원장 행을 잠근다.
+    for id in [admin, member] {
+        txn.execute_raw(sql(db, "UPDATE portfolios SET id=id WHERE user_id=?", [id.into()]))
+            .await.map_err(internal)?;
+    }
+    let result = txn.execute_raw(sql(db,
+        "UPDATE users SET parent_id=NULL WHERE id=? AND parent_id=?",
+        [member.into(), admin.into()],
+    )).await.map_err(internal)?;
+    if result.rows_affected() != 1 {
+        return Err((Status::Conflict, "가족 구성이 변경되었습니다. 다시 확인하세요".into()));
+    }
+    let last = txn.query_one_raw(sql(db, "SELECT id FROM users WHERE parent_id=? LIMIT 1", [admin.into()]))
+        .await.map_err(internal)?.is_none();
+    for id in [Some(member), last.then_some(admin)].into_iter().flatten() {
+        txn.execute_raw(sql(db, "DELETE FROM family_strategy_templates WHERE user_id=?", [id.into()]))
+            .await.map_err(internal)?;
+        for table in ["mcp_tokens", "mcp_oauth_requests", "mcp_oauth_tokens"] {
+            let update = format!("UPDATE {table} SET family_read=FALSE WHERE user_id=? AND family_read=TRUE");
+            txn.execute_raw(sql(db, &update, [id.into()])).await.map_err(internal)?;
+        }
+    }
+    txn.commit().await.map_err(internal)?;
+    Ok(Status::NoContent)
+}
+
+#[post("/family/transfer/<id>")]
+async fn transfer(user: User, db: &State<DatabaseConnection>, id: i64) -> Result<Status, HttpError> {
+    if user.parent_id.is_some() {
+        return Err((Status::Forbidden, "가족 관리자만 관리 권한을 이전할 수 있습니다".into()));
+    }
+    let txn = db.begin().await.map_err(internal)?;
+    // 먼저 새 관리자를 최상위로 옮겨 순환 관계와 자기 참조가 생기지 않게 한다.
+    let result = txn.execute_raw(sql(db,
+        "UPDATE users SET parent_id=NULL WHERE id=? AND parent_id=?",
+        [id.into(), user.id.into()],
+    )).await.map_err(internal)?;
+    if result.rows_affected() != 1 {
+        return Err((Status::Conflict, "현재 가족 구성원에게만 이전할 수 있습니다".into()));
+    }
+    txn.execute_raw(sql(db, "UPDATE users SET parent_id=? WHERE id=? OR parent_id=?",
+        [id.into(), user.id.into(), user.id.into()])).await.map_err(internal)?;
+    txn.execute_raw(sql(db, "DELETE FROM family_invitations WHERE parent_id=?", [user.id.into()]))
+        .await.map_err(internal)?;
+    txn.commit().await.map_err(internal)?;
+    Ok(Status::NoContent)
+}
+
 pub fn routes() -> Vec<Route> {
-    routes![google, google_callback, session, logout, invite, accept, mcp_token_status, issue_mcp_token, revoke_mcp_token]
+    routes![
+        google, google_callback, session, logout, invite, accept, cancel_invitation, leave, remove_member, transfer,
+        mcp_token_status, issue_mcp_token, revoke_mcp_token,
+    ]
 }
 
 #[cfg(test)]

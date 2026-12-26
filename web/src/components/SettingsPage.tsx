@@ -10,6 +10,9 @@ import {
   type StockView,
 } from '../api'
 import { fmtKrw, fmtNum, fmtPct, fmtPp, fmtSectorAllocations, SECTOR_WEIGHT_EPSILON } from '../format'
+import { FamilyClassifications } from './FamilyClassifications'
+import { StrategyTemplates } from './StrategyTemplates'
+import { PhilosophyEditor } from './PhilosophyEditor'
 import { HoldingsImport } from './HoldingsImport'
 import { Integrations } from './Integrations'
 import { McpToken } from './McpToken'
@@ -23,10 +26,11 @@ const EQUITY = 'equity'
 const CODE_RE = /^[a-z0-9_]+$/
 const UNCLASSIFIED_FILTER = '__unclassified__'
 
-type SettingsTabId = 'allocation' | 'import' | 'integrations' | 'mcp'
+type SettingsTabId = 'allocation' | 'philosophy' | 'import' | 'integrations' | 'mcp'
 
 const SETTINGS_TABS: { id: SettingsTabId; label: string }[] = [
   { id: 'allocation', label: '자산배분' },
+  { id: 'philosophy', label: '투자철학' },
   { id: 'import', label: '엑셀 가져오기' },
   { id: 'integrations', label: '연동' },
   { id: 'mcp', label: 'MCP 토큰' },
@@ -1073,6 +1077,7 @@ type HeldFilter = '' | 'held' | 'unheld'
 
 function StockAllocationEditor({
   data,
+  view,
   hasUnsavedStrategy,
   filterAssetClass,
   filterSector,
@@ -1083,6 +1088,7 @@ function StockAllocationEditor({
   sectionRef,
 }: {
   data: Dashboard
+  view: PortfolioView
   hasUnsavedStrategy: boolean
   filterAssetClass: string
   filterSector: string
@@ -1163,9 +1169,10 @@ function StockAllocationEditor({
   }, [stocks, edits, sectorIdByName, validAssetClassCodes])
 
   const isDirty = changedRows.length > 0
+  const newStockDirty = !!(newName || newSymbol || newNote || newTargetWeight || newAllocations.length || newAssetClass !== EQUITY)
   useEffect(() => {
-    onDirtyChange(isDirty)
-  }, [isDirty, onDirtyChange])
+    onDirtyChange(isDirty || newStockDirty)
+  }, [isDirty, newStockDirty, onDirtyChange])
 
   const sectorChangedRows = useMemo(() => changedRows.filter((r) => r.sectorChanged), [changedRows])
   const hasExistingSectorChange = useMemo(
@@ -1173,15 +1180,10 @@ function StockAllocationEditor({
     [sectorChangedRows],
   )
 
-  const unclassifiedCount = useMemo(
-    () =>
-      stocks.filter((st) => {
-        const eff = effectiveOf(st)
-        return eff.assetClass === EQUITY && sectorWeightSum(eff.allocations) < 100 - SECTOR_WEIGHT_EPSILON
-      }).length,
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-    [stocks, edits, sectorIdByName, validAssetClassCodes],
-  )
+  // 편집 중 분류를 끝낸 행도 저장할 때까지 화면에 유지한다.
+  const needsClassification = (st: StockView) => st.held && (st.assetClass === ':unassigned' ||
+    (st.assetClass === EQUITY && sectorWeightSum(originalAllocationsOf(st)) < 100 - SECTOR_WEIGHT_EPSILON))
+  const unclassifiedCount = data.summary.unclassifiedStockCount
 
   const unheldCount = useMemo(() => stocks.filter((st) => !st.held).length, [stocks])
 
@@ -1194,7 +1196,7 @@ function StockAllocationEditor({
       if (filterAssetClass && eff.assetClass !== filterAssetClass) return false
       if (filterSector) {
         if (filterSector === UNCLASSIFIED_FILTER) {
-          if (eff.assetClass !== EQUITY || sectorWeightSum(eff.allocations) >= 100 - SECTOR_WEIGHT_EPSILON) return false
+          if (!needsClassification(st)) return false
         } else {
           if (eff.assetClass !== EQUITY || !eff.allocations.some((a) => String(a.sectorId) === filterSector)) return false
         }
@@ -1284,7 +1286,7 @@ function StockAllocationEditor({
     const payload: StockAllocationPayload[] = []
     for (const r of changedRows) {
       if (!validAssetClassCodes.has(r.next.assetClass)) {
-        setError(`${r.stock.name}에 적용할 통합 자산군을 선택하세요.`)
+        setError(`${r.stock.name}에 적용할 자산군을 선택하세요.`)
         return
       }
       const item: StockAllocationPayload = { id: r.stock.id, asset_class: r.next.assetClass }
@@ -1327,7 +1329,7 @@ function StockAllocationEditor({
 
     setSaving(true)
     try {
-      const res = await api.saveStocksAllocation(payload)
+      const res = await api.saveStocksAllocation(view, payload)
       setEdits({})
       setSelectedIds(new Set())
       setReason('')
@@ -1338,6 +1340,16 @@ function StockAllocationEditor({
     } finally {
       setSaving(false)
     }
+  }
+
+  function resetNewStock() {
+    setNewName('')
+    setNewSymbol('')
+    setNewAssetClass(EQUITY)
+    setNewAllocations([])
+    setNewTargetWeight('')
+    setNewNote('')
+    setShowAddForm(false)
   }
 
   const handleAddMonitoredStock = async (e: React.FormEvent) => {
@@ -1373,13 +1385,7 @@ function StockAllocationEditor({
           note: newNote.trim() || null,
         },
       ])
-      setNewName('')
-      setNewSymbol('')
-      setNewAssetClass(EQUITY)
-      setNewAllocations([])
-      setNewTargetWeight('')
-      setNewNote('')
-      setShowAddForm(false)
+      resetNewStock()
       await onSaved()
       setNotice({ text: `모니터링 종목 '${trimmedName}'을(를) 등록했습니다.`, warnings: res.warnings })
     } catch (err) {
@@ -1396,7 +1402,7 @@ function StockAllocationEditor({
     setNotice(null)
     setDeletingId(st.id)
     try {
-      await api.deleteStocks([st.id])
+      await api.deleteStocks(view, [st.id])
       setEdits((prev) => {
         if (!(st.id in prev)) return prev
         const next = { ...prev }
@@ -1444,7 +1450,8 @@ function StockAllocationEditor({
                   if (filterSector === UNCLASSIFIED_FILTER) {
                     onChangeFilterSector('')
                   } else {
-                    onChangeFilterAssetClass(EQUITY)
+                    onChangeFilterAssetClass('')
+                    setHeldFilter('')
                     onChangeFilterSector(UNCLASSIFIED_FILTER)
                   }
                 }}
@@ -1464,9 +1471,13 @@ function StockAllocationEditor({
             <button
               type="button"
               className={`button sm ${showAddForm ? 'primary' : ''}`}
-              onClick={() => setShowAddForm((v) => !v)}
+              disabled={adding}
+              onClick={() => {
+                if (!showAddForm) setShowAddForm(true)
+                else if (!newStockDirty || window.confirm('입력 중인 종목 정보를 지울까요?')) resetNewStock()
+              }}
             >
-              {showAddForm ? '추가 닫기' : '+ 모니터링 종목 추가'}
+              {showAddForm ? '추가 취소' : '+ 모니터링 종목 추가'}
             </button>
             {isDirty && <span className="chip strategy">{changedRows.length}건 변경됨</span>}
           </div>
@@ -1584,12 +1595,12 @@ function StockAllocationEditor({
                 value={filterSector}
                 onChange={(e) => {
                   onChangeFilterSector(e.target.value)
-                  if (e.target.value) onChangeFilterAssetClass(EQUITY)
+                  if (e.target.value) onChangeFilterAssetClass(e.target.value === UNCLASSIFIED_FILTER ? '' : EQUITY)
                 }}
                 aria-label="섹터 필터"
               >
                 <option value="">전체 섹터</option>
-                <option value={UNCLASSIFIED_FILTER}>미분류 (위험자산)</option>
+                <option value={UNCLASSIFIED_FILTER}>미분류 보유 종목</option>
                 {sectors.map((s) => (
                   <option key={s.id} value={String(s.id)}>
                     {s.name}
@@ -1688,7 +1699,7 @@ function StockAllocationEditor({
                       const targetDirty = eff.targetWeight.trim() !== origTarget
                       const sectorDirty = !sameSectorWeights(eff.allocations, originalAllocationsOf(st))
                       const rowDirty = eff.assetClass !== st.assetClass || sectorDirty || targetDirty
-                      const isUnclassified = eff.assetClass === EQUITY && sectorWeightSum(eff.allocations) < 100 - SECTOR_WEIGHT_EPSILON
+                      const isUnclassified = needsClassification(st)
 
                       return (
                         <tr
@@ -1738,7 +1749,7 @@ function StockAllocationEditor({
                               aria-label={`${st.name} 대분류`}
                             >
                               {!validAssetClassCodes.has(eff.assetClass) &&
-                                <option disabled value={eff.assetClass}>통합 미분류</option>}
+                                <option disabled value={eff.assetClass}>미분류 자산</option>}
                               {assetClasses.map((a) => (
                                 <option key={a.code} value={a.code}>
                                   {a.name}
@@ -1881,31 +1892,47 @@ function StockAllocationEditor({
 export function SettingsPage({
   data,
   view,
+  memberIds,
   initialSectorId,
   onSaved,
   onDirtyChange,
-  initialTab = 'allocation',
+  initialTab,
 }: {
   data: Dashboard
   view: PortfolioView
+  memberIds: number[]
   initialSectorId: string | null
   onSaved: () => Promise<void>
   onDirtyChange: (dirty: boolean) => void
-  initialTab?: 'allocation' | 'import'
+  initialTab: string | null
 }) {
-  const [activeTab, setActiveTab] = useState<SettingsTabId>(initialTab)
+  const [activeTab, setActiveTab] = useState<SettingsTabId>(() =>
+    SETTINGS_TABS.find(tab => tab.id === initialTab)?.id ?? 'allocation')
+  function selectTab(tab: SettingsTabId) {
+    setActiveTab(tab)
+    if (tab === 'integrations') setVisitedIntegrations(true)
+    window.history.replaceState(null, '', `#settings?tab=${tab}`)
+  }
+  const [strategyVersion, setStrategyVersion] = useState(0)
+  const [dirtyPhilosophy, setDirtyPhilosophy] = useState(false)
   const [dirtyAc, setDirtyAc] = useState(false)
   const [dirtySec, setDirtySec] = useState(false)
-  const [visitedIntegrations, setVisitedIntegrations] = useState(false)
+  const [visitedIntegrations, setVisitedIntegrations] = useState(activeTab === 'integrations')
   const [dirtyIntegrations, setDirtyIntegrations] = useState(false)
   const [dirtyStocks, setDirtyStocks] = useState(false)
   const [filterAssetClass, setFilterAssetClass] = useState('')
-  const [filterSector, setFilterSector] = useState('')
+  const [filterSector, setFilterSector] = useState(initialSectorId === 'unclassified' ? UNCLASSIFIED_FILTER : '')
   const stocksSectionRef = useRef<HTMLDivElement>(null)
 
   useEffect(() => {
-    onDirtyChange(dirtyAc || dirtySec || dirtyStocks || dirtyIntegrations)
-  }, [dirtyAc, dirtySec, dirtyStocks, dirtyIntegrations, onDirtyChange])
+    if (initialSectorId !== 'unclassified') return
+    const frame = requestAnimationFrame(() => stocksSectionRef.current?.scrollIntoView({ block: 'start' }))
+    return () => cancelAnimationFrame(frame)
+  }, [initialSectorId])
+
+  useEffect(() => {
+    onDirtyChange(dirtyAc || dirtySec || dirtyStocks || dirtyIntegrations || dirtyPhilosophy)
+  }, [dirtyAc, dirtySec, dirtyStocks, dirtyIntegrations, dirtyPhilosophy, onDirtyChange])
 
   useEffect(() => {
     if (filterAssetClass && !data.strategy.assetClasses.some((a) => a.code === filterAssetClass)) {
@@ -1935,8 +1962,14 @@ export function SettingsPage({
     stocksSectionRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' })
   }
 
+  async function afterCopy() {
+    await onSaved()
+    setStrategyVersion(version => version + 1)
+  }
+
   return (
     <div className="settings-page">
+      {view === 'combined' && <p className="settings-scope">내 분류와 목표는 개인·가족 화면에 함께 적용됩니다. 가족이 보유한 종목을 분류해도 내 관심종목에는 추가되지 않습니다. 계좌 연동과 엑셀 가져오기는 내 계좌에만 적용됩니다.</p>}
       <div className="tabs" role="tablist" aria-label="설정 탭">
         {SETTINGS_TABS.map((tab) => (
           <button
@@ -1947,7 +1980,7 @@ export function SettingsPage({
             aria-selected={activeTab === tab.id}
             aria-controls={`panel-${tab.id}`}
             className={`tab-btn ${activeTab === tab.id ? 'active' : ''}`}
-            onClick={() => { setActiveTab(tab.id); if (tab.id === 'integrations') setVisitedIntegrations(true) }}
+            onClick={() => selectTab(tab.id)}
           >
             {tab.label}
           </button>
@@ -1955,7 +1988,7 @@ export function SettingsPage({
       </div>
 
       <div hidden={activeTab !== 'allocation'}>
-        <div role="tabpanel" id="panel-allocation" aria-labelledby="tab-allocation" className="settings-panel">
+        <div key={strategyVersion} role="tabpanel" id="panel-allocation" aria-labelledby="tab-allocation" className="settings-panel">
           <AssetClassEditor
             data={data}
             onSaved={onSaved}
@@ -1965,13 +1998,14 @@ export function SettingsPage({
           <SectorEditor
             data={data}
             view={view}
-            initialSectorId={initialSectorId}
+            initialSectorId={initialSectorId === 'unclassified' ? null : initialSectorId}
             onSaved={onSaved}
             onDirtyChange={setDirtySec}
             onFilterHoldingsBySector={jumpToSector}
           />
           <StockAllocationEditor
             data={data}
+            view={view}
             hasUnsavedStrategy={dirtyAc || dirtySec}
             filterAssetClass={filterAssetClass}
             filterSector={filterSector}
@@ -1981,6 +2015,16 @@ export function SettingsPage({
             onDirtyChange={setDirtyStocks}
             sectionRef={stocksSectionRef}
           />
+          {activeTab === 'allocation' && <FamilyClassifications
+            data={data} dirty={dirtyAc || dirtySec || dirtyStocks} onSaved={onSaved} />}
+        </div>
+      </div>
+      <div hidden={activeTab !== 'philosophy'} role="tabpanel" id="panel-philosophy" aria-labelledby="tab-philosophy">
+        <div className="settings-panel">
+          <PhilosophyEditor key={strategyVersion} settings={data.summary.settings} onSaved={onSaved} onDirtyChange={setDirtyPhilosophy} />
+          {activeTab === 'philosophy' && <StrategyTemplates key={memberIds.join(',')} hasFamily={memberIds.length > 1}
+            hasNotes={!!data.summary.settings.notes.trim()} dirty={dirtyAc || dirtySec || dirtyStocks || dirtyPhilosophy}
+            onCopied={afterCopy} />}
         </div>
       </div>
       <div hidden={activeTab !== 'import'} role="tabpanel" id="panel-import" aria-labelledby="tab-import">
@@ -1990,7 +2034,7 @@ export function SettingsPage({
         <Integrations onDirtyChange={setDirtyIntegrations} onSaved={onSaved} />
       </div>}
       {activeTab === 'mcp' && <div role="tabpanel" id="panel-mcp" aria-labelledby="tab-mcp">
-        <McpToken />
+        <McpToken key={memberIds.join(',')} />
       </div>}
     </div>
   )

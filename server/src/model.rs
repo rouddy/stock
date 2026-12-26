@@ -28,7 +28,7 @@ pub struct Settings {
     pub valuation_date: Option<String>,
     /// 자산배분 전략 개정일 (YYYY-MM-DD)
     pub strategy_revised_at: Option<String>,
-    /// 단일 종목 가족 전체 비중 상한(%)
+    /// 조회 범위 전체 대비 단일 종목 비중 상한(%)
     pub single_holding_max_weight: f64,
     /// 종목 목표 대비 초과 시 신규 매수 중단 검토(%p)
     pub holding_buy_stop_pp: f64,
@@ -77,7 +77,7 @@ impl From<fx_rate::Model> for FxRate {
 pub struct AssetClass {
     pub code: String,
     pub name: String,
-    /// 가족 전체 대비 목표(%)
+    /// 조회 범위 전체 대비 목표(%)
     pub target_weight: f64,
     /// 허용 범위(%p). 없으면 settings.rebalance_band_pp
     pub tolerance_pp: Option<f64>,
@@ -269,6 +269,7 @@ pub fn unclassified_sector_weight(weights: &SectorWeights) -> f64 {
 /// 종목 마스터 (모니터링 · 분류 · 목표 비중 · 태그 · 메모, 1종목 1행)
 #[derive(Debug, Clone)]
 pub struct Stock {
+    pub family_only: bool,
     pub id: i64,
     pub name: String,
     pub symbol: Option<String>,
@@ -285,6 +286,7 @@ impl From<stock::Model> for Stock {
     fn from(m: stock::Model) -> Self {
         let tags = |raw: &str| serde_json::from_str::<Vec<String>>(raw).unwrap_or_default();
         Self {
+            family_only: m.family_only,
             exposures: tags(&m.exposures),
             strategy_tags: tags(&m.strategy_tags),
             id: m.id,
@@ -556,6 +558,13 @@ pub async fn load_sector_changes<C: ConnectionTrait>(db: &PortfolioDb<C>, stock_
 }
 
 pub async fn load_portfolio<C: ConnectionTrait>(db: &PortfolioDb<C>) -> Result<Portfolio> {
+    let mut portfolio = load_with_classifications(db).await?;
+    portfolio.stocks.retain(|s| !s.family_only);
+    Ok(portfolio)
+}
+
+/// 가족 잔고와 매칭할 때만 개인 관심종목 외의 분류를 포함한다.
+pub(crate) async fn load_with_classifications<C: ConnectionTrait>(db: &PortfolioDb<C>) -> Result<Portfolio> {
     Ok(Portfolio {
         settings: load_settings(db).await?,
         fx_rates: load_fx_rates(db).await?,
