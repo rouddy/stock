@@ -509,11 +509,20 @@ pub async fn update_stock_allocations(db: &PortfolioDb, items: Vec<StockAllocati
 /// 가족에게만 있는 종목을 로그인한 사용자의 기준으로 분류한다.
 pub async fn update_combined_allocations(
     db: &PortfolioDb,
-    mut items: Vec<StockAllocationInput>,
+    items: Vec<StockAllocationInput>,
 ) -> Result<WriteResult> {
     let txn = db.begin_write().await?;
+    let result = update_combined_allocations_in_txn(&txn, items).await?;
+    txn.commit().await?;
+    Ok(result)
+}
+
+pub(crate) async fn update_combined_allocations_in_txn(
+    txn: &PortfolioDb<DatabaseTransaction>,
+    mut items: Vec<StockAllocationInput>,
+) -> Result<WriteResult> {
     // 음수 ID와 가족 소속을 저장 트랜잭션에서 재확인한다.
-    let (combined, _) = crate::family::combined_in_txn(&txn).await?;
+    let (combined, _) = crate::family::combined_in_txn(txn).await?;
     let mut created = std::collections::HashSet::new();
     for item in items.iter_mut().filter(|item| item.id < 0) {
         let source = combined.stock(item.id).context("가족 보유 종목이 변경되었습니다. 새로고침하세요")?;
@@ -539,9 +548,7 @@ pub async fn update_combined_allocations(
         .await?;
         item.id = id;
     }
-    let result = allocations_in_txn(&txn, items).await?;
-    txn.commit().await?;
-    Ok(result)
+    allocations_in_txn(txn, items).await
 }
 
 async fn allocations_in_txn(txn: &PortfolioDb<DatabaseTransaction>, items: Vec<StockAllocationInput>) -> Result<WriteResult> {
@@ -1246,17 +1253,17 @@ pub async fn target_sum_warnings<C: ConnectionTrait>(db: &PortfolioDb<C>) -> Res
     Ok(w)
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Serialize)]
 pub struct AssetClassInput {
     pub code: String,
     pub name: Option<String>,
     pub target_weight: Option<f64>,
-    #[serde(default, deserialize_with = "nullable")]
+    #[serde(default, deserialize_with = "nullable", skip_serializing_if = "Option::is_none")]
     pub tolerance_pp: Option<Option<f64>>,
     pub sort_order: Option<i64>,
 }
 
-async fn upsert_asset_class_in_txn<C: ConnectionTrait>(db: &PortfolioDb<C>, item: AssetClassInput) -> Result<()> {
+pub(crate) async fn upsert_asset_class_in_txn<C: ConnectionTrait>(db: &PortfolioDb<C>, item: AssetClassInput) -> Result<()> {
     let code = item.code.trim().to_ascii_lowercase();
     if code.is_empty() || !code.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
         bail!("asset_class code는 영문 소문자/숫자/_ 만 사용할 수 있습니다 (입력: {})", item.code);
@@ -1421,16 +1428,16 @@ fn normalize_benchmarks(items: Vec<String>) -> Result<Vec<String>> {
     }).collect()
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Serialize)]
 pub struct SectorInput {
     pub name: String,
     pub new_name: Option<String>,
     pub description: Option<String>,
     pub benchmark_etfs: Option<Vec<String>>,
     pub target_weight: Option<f64>,
-    #[serde(default, deserialize_with = "nullable")]
+    #[serde(default, deserialize_with = "nullable", skip_serializing_if = "Option::is_none")]
     pub max_weight: Option<Option<f64>>,
-    #[serde(default, deserialize_with = "nullable")]
+    #[serde(default, deserialize_with = "nullable", skip_serializing_if = "Option::is_none")]
     pub tolerance_pp: Option<Option<f64>>,
     pub sort_order: Option<i64>,
 }
@@ -1627,9 +1634,19 @@ pub async fn upsert_sectors(db: &PortfolioDb, items: Vec<SectorInput>) -> Result
         bail!("sectors 배열이 비어 있습니다");
     }
     let txn = db.begin_write().await?;
+    upsert_sectors_in_txn(&txn, items).await?;
+    let warnings = target_sum_warnings(&txn).await?;
+    txn.commit().await?;
+    Ok(warnings)
+}
+
+pub(crate) async fn upsert_sectors_in_txn(
+    txn: &PortfolioDb<DatabaseTransaction>,
+    items: Vec<SectorInput>,
+) -> Result<()> {
     for item in items {
         let name = non_empty("name", &item.name)?;
-        let existing = find_sector(&txn, &name).await?;
+        let existing = find_sector(txn, &name).await?;
         let is_new = existing.is_none();
         let mut s = match existing {
             Some(s) => s,
@@ -1651,7 +1668,7 @@ pub async fn upsert_sectors(db: &PortfolioDb, items: Vec<SectorInput>) -> Result
         };
         if let Some(new_name) = &item.new_name {
             let new_name = non_empty("new_name", new_name)?;
-            if let Some(other) = find_sector(&txn, &new_name).await?
+            if let Some(other) = find_sector(txn, &new_name).await?
                 && other.id != s.id
             {
                 bail!("섹터 이름 '{new_name}'이(가) 이미 존재합니다");
@@ -1695,20 +1712,18 @@ pub async fn upsert_sectors(db: &PortfolioDb, items: Vec<SectorInput>) -> Result
             active.update(&txn.conn).await?;
         }
     }
-    let warnings = target_sum_warnings(&txn).await?;
-    txn.commit().await?;
-    Ok(warnings)
+    Ok(())
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Serialize)]
 pub struct SectorGroupInput {
     pub name: String,
     pub new_name: Option<String>,
     pub description: Option<String>,
     pub sectors: Option<Vec<String>>,
-    #[serde(default, deserialize_with = "nullable")]
+    #[serde(default, deserialize_with = "nullable", skip_serializing_if = "Option::is_none")]
     pub target_weight: Option<Option<f64>>,
-    #[serde(default, deserialize_with = "nullable")]
+    #[serde(default, deserialize_with = "nullable", skip_serializing_if = "Option::is_none")]
     pub max_weight: Option<Option<f64>>,
 }
 
@@ -1717,9 +1732,18 @@ pub async fn upsert_sector_groups(db: &PortfolioDb, items: Vec<SectorGroupInput>
         bail!("sector_groups 배열이 비어 있습니다");
     }
     let txn = db.begin_write().await?;
+    upsert_sector_groups_in_txn(&txn, items).await?;
+    txn.commit().await?;
+    Ok(())
+}
+
+pub(crate) async fn upsert_sector_groups_in_txn(
+    txn: &PortfolioDb<DatabaseTransaction>,
+    items: Vec<SectorGroupInput>,
+) -> Result<()> {
     for item in items {
         let name = non_empty("name", &item.name)?;
-        let groups = model::load_sector_groups(&txn).await?;
+        let groups = model::load_sector_groups(txn).await?;
         let existing = groups.iter().find(|g| g.name.eq_ignore_ascii_case(&name)).cloned();
         let is_new = existing.is_none();
         if is_new && item.sectors.as_ref().is_none_or(|s| s.is_empty()) {
@@ -1771,7 +1795,7 @@ pub async fn upsert_sector_groups(db: &PortfolioDb, items: Vec<SectorGroupInput>
                 .await?;
             let mut sector_ids: Vec<i64> = Vec::new();
             for m in members {
-                let id = require_sector(&txn, &m).await?.id;
+                let id = require_sector(txn, &m).await?.id;
                 if !sector_ids.contains(&id) {
                     sector_ids.push(id);
                 }
@@ -1781,7 +1805,6 @@ pub async fn upsert_sector_groups(db: &PortfolioDb, items: Vec<SectorGroupInput>
             }
         }
     }
-    txn.commit().await?;
     Ok(())
 }
 
@@ -1831,22 +1854,33 @@ pub async fn delete_strategy_items(db: &PortfolioDb, input: DeleteStrategyInput)
 // ───────────────────────── 설정 ─────────────────────────
 
 /// 웹과 MCP가 함께 쓰는 개인 투자 전략 입력. 원장의 평가 기준일은 시세 API에서만 갱신한다.
-#[derive(Debug, Default, Deserialize)]
+#[derive(Debug, Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct SettingsInput {
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
-    #[serde(default, deserialize_with = "nullable")]
+    #[serde(default, deserialize_with = "nullable", skip_serializing_if = "Option::is_none")]
     pub strategy_revised_at: Option<Option<String>>,
     pub single_holding_max_weight: Option<f64>,
     pub holding_buy_stop_pp: Option<f64>,
     pub holding_rebalance_pp: Option<f64>,
     pub rebalance_band_pp: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub notes: Option<String>,
 }
 
 pub async fn update_settings(db: &PortfolioDb, input: SettingsInput) -> Result<Settings> {
     let txn = db.begin_write().await?;
-    let mut s = model::load_settings(&txn).await?;
+    let result = update_settings_in_txn(&txn, input).await?;
+    txn.commit().await?;
+    Ok(result)
+}
+
+pub(crate) async fn update_settings_in_txn(
+    txn: &PortfolioDb<DatabaseTransaction>,
+    input: SettingsInput,
+) -> Result<Settings> {
+    let mut s = model::load_settings(txn).await?;
     if let Some(t) = &input.title {
         s.title = non_empty("title", t)?;
     }
@@ -1883,7 +1917,6 @@ pub async fn update_settings(db: &PortfolioDb, input: SettingsInput) -> Result<S
     }
     .update(&txn.conn)
     .await?;
-    txn.commit().await?;
     Ok(saved.into())
 }
 
