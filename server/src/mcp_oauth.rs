@@ -446,6 +446,8 @@ async fn consent(
 <p>연결하면 이 계정의 포트폴리오를 조회하고 종목·전략·설정을 변경할 수 있습니다.</p>
 <form method="post" action="/oauth/consent">
 <input type="hidden" name="csrf" value="{csrf}">
+<p><label><input type="checkbox" name="family_read" value="true"> 이 연결에서 가족 전체 보유 수량과 포트폴리오 요약도 조회하도록 허용합니다. (선택)</label></p>
+<p>가족 조회에는 본인이 포함되며, 다른 구성원의 계좌번호·전략·메모는 제공되지 않습니다.</p>
 <button name="approve" value="true">연결 승인</button>
 <button name="approve" value="false">취소</button>
 </form></main></body></html>"#
@@ -463,6 +465,7 @@ fn escape_html(value: &str) -> String {
 struct Consent<'r> {
     csrf: &'r str,
     approve: bool,
+    family_read: Option<bool>,
 }
 
 #[post(
@@ -492,11 +495,12 @@ async fn submit_consent(
     let updated = db
         .execute_raw(sql(
             db,
-            "UPDATE mcp_oauth_requests SET code_hash=?,user_id=?,expires=?
+            "UPDATE mcp_oauth_requests SET code_hash=?,user_id=?,family_read=?,expires=?
          WHERE request_hash=? AND code_hash IS NULL AND expires>?",
             [
                 hash(&code).into(),
                 user.id.into(),
+                input.family_read.unwrap_or(false).into(),
                 (now() + CODE_LIFETIME).into(),
                 hash(&request.cookie).into(),
                 now().into(),
@@ -772,8 +776,8 @@ async fn exchange_code(
     };
     txn.execute_raw(sql(db,
         "INSERT INTO mcp_oauth_tokens
-            (refresh_hash,access_hash,grant_id,client_id,user_id,resource,access_expires,refresh_expires)
-         SELECT ?,?,code_hash,client_id,user_id,resource,?,? FROM mcp_oauth_requests WHERE code_hash=?",
+            (refresh_hash,access_hash,grant_id,client_id,user_id,resource,access_expires,refresh_expires,family_read)
+         SELECT ?,?,code_hash,client_id,user_id,resource,?,?,family_read FROM mcp_oauth_requests WHERE code_hash=?",
         [hash(&tokens.refresh).into(), hash(&tokens.access).into(), (at + ACCESS_LIFETIME).into(),
          (at + refresh_lifetime).into(), code_hash.into()],
     )).await.map_err(internal)?;
@@ -899,8 +903,8 @@ async fn rotate_refresh(
     let access_expires = (at + ACCESS_LIFETIME).min(expires);
     txn.execute_raw(sql(db,
         "INSERT INTO mcp_oauth_tokens
-            (refresh_hash,access_hash,grant_id,client_id,user_id,resource,access_expires,refresh_expires)
-         SELECT ?,?,grant_id,client_id,user_id,resource,?,refresh_expires FROM mcp_oauth_tokens WHERE refresh_hash=?",
+            (refresh_hash,access_hash,grant_id,client_id,user_id,resource,access_expires,refresh_expires,family_read)
+         SELECT ?,?,grant_id,client_id,user_id,resource,?,refresh_expires,family_read FROM mcp_oauth_tokens WHERE refresh_hash=?",
         [hash(&tokens.refresh).into(), hash(&tokens.access).into(), access_expires.into(), old.into()],
     )).await.map_err(internal)?;
     txn.commit().await.map_err(internal)?;
@@ -955,7 +959,7 @@ pub(crate) async fn user(
     db: &DatabaseConnection,
     token: &str,
     log: &AuthLog,
-) -> Result<Option<User>> {
+) -> Result<Option<auth::McpIdentity>> {
     let Some(issuer) = issuer(cfg) else {
         log.reason("oauth_disabled");
         return Ok(None);
@@ -963,7 +967,7 @@ pub(crate) async fn user(
     let at = now();
     let row = db.query_one_raw(sql(
         db,
-        "SELECT u.*,p.id AS portfolio_id,t.client_id,t.grant_id,t.access_expires,t.used,t.resource=? AS resource_matches
+        "SELECT u.*,p.id AS portfolio_id,t.family_read,t.client_id,t.grant_id,t.access_expires,t.used,t.resource=? AS resource_matches
          FROM mcp_oauth_tokens t JOIN users u ON u.id=t.user_id
          JOIN portfolios p ON p.user_id=u.id
          WHERE t.access_hash=?",
@@ -981,7 +985,7 @@ pub(crate) async fn user(
     } else if expires <= at {
         "access_token_expired"
     } else {
-        return Ok(Some(User::from_row(row)?));
+        return Ok(Some(auth::McpIdentity::from_row(row)?));
     };
     log.reason(reason);
     log.client(&row.try_get::<String>("", "client_id")?);

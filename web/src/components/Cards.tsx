@@ -46,8 +46,8 @@ export function KpiRow({ s }: { s: Summary }) {
         <span className="kpi-label">전체 평가액</span>
         <span className="hero-value">{fmtKrw(s.totalValue)}</span>
         <span className="kpi-note">
-          {s.holdingCount}개 보유 · {s.stockCount}개 종목
-          {s.unheldStockCount > 0 ? ` (미보유 ${s.unheldStockCount})` : ''} · 소유자 {s.owners.length}명
+          보유 {fmtNum(s.stockCount - s.unheldStockCount)}종목 · 잔고 {fmtNum(s.holdingCount)}건
+          {s.unheldStockCount > 0 ? ` · 관심 ${fmtNum(s.unheldStockCount)}종목` : ''}
         </span>
       </div>
       {equity && (
@@ -77,6 +77,20 @@ export function KpiRow({ s }: { s: Summary }) {
         </span>
       </div>
     </div>
+  )
+}
+
+export function ClassificationStatus({ s }: { s: Summary }) {
+  if (!s.unclassifiedStockCount) return null
+  return (
+    <section className="classification-status" aria-label="내 분류 현황">
+      {s.sectorCoverage != null && <div className="sector-coverage">
+        <span>주식 섹터 분류율 <strong>{fmtPct(s.sectorCoverage)}</strong></span>
+        <progress aria-label="주식 섹터 분류율" value={s.sectorCoverage} max={100} />
+      </div>}
+      <span>미분류 {fmtNum(s.unclassifiedStockCount)}종목 · <strong>{fmtKrw(s.unclassifiedValue)}</strong></span>
+      <a className="text-link" href="#settings?tab=allocation&sector=unclassified">내 기준으로 분류하기</a>
+    </section>
   )
 }
 
@@ -182,7 +196,7 @@ export function AlertsCard({ s }: { s: Summary }) {
 export function SectorCard({ s, view }: { s: Summary; view: PortfolioView }) {
   const [table, setTable] = useState(false)
   const href = (id: number) => `#sectors?view=${view}&sector=${id}`
-  const unclassifiedWeight = s.equityValue > 0 ? (s.unclassifiedEquityValue / s.equityValue) * 100 : 0
+  const unclassifiedWeight = s.sectorCoverage == null ? 0 : 100 - s.sectorCoverage
   const rows: MeterRow[] = s.sectors.map((x) => ({
     key: String(x.id),
     name: x.name,
@@ -245,7 +259,7 @@ export function SectorCard({ s, view }: { s: Summary; view: PortfolioView }) {
                 <th className="num">목표</th>
                 <th className="num">상한</th>
                 <th className="num">포트폴리오 전체</th>
-                <th className="num">가족 목표</th>
+                <th className="num">전체 기준 목표</th>
                 <th className="num">목표 금액</th>
                 <th className="num">목표까지</th>
                 <th>상태</th>
@@ -454,7 +468,7 @@ function inline(text: string): ReactNode[] {
   })
 }
 
-function Markdown({ source }: { source: string }) {
+export function Markdown({ source }: { source: string }) {
   const blocks: ReactNode[] = []
   let list: { ordered: boolean; items: string[] } | null = null
   const flush = () => {
@@ -487,7 +501,7 @@ function Markdown({ source }: { source: string }) {
 export function NotesCard({ s }: { s: Summary }) {
   const st = s.settings
   return (
-    <Card title="전략 원칙 · 점검 규칙" sub="MCP update_settings(notes)로 수정">
+    <Card title="내 투자철학 · 점검 기준" actions={<a className="text-link" href="#settings?tab=philosophy">투자철학 편집</a>}>
       <dl className="rules">
         <div>
           <dt>단일 종목 한도</dt>

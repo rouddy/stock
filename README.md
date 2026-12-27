@@ -52,9 +52,11 @@ CLI 명령·옵션, 설정 키(포트, DB 경로 등), 배포 방법은 **[serve
 Google Cloud에서 OAuth 클라이언트 유형으로 **웹 애플리케이션**을 선택합니다. 기본 승인 리디렉션 URI는 `http://localhost:8000/api/auth/google/callback`입니다. Vite로 개발할 때는 서버의 `ROCKET_PUBLIC_URL=http://localhost:5173`과 해당 포트의 콜백 URI를 함께 설정합니다. 배포 환경에서는 실제 HTTPS 주소를 사용합니다. [Google 웹 서버 OAuth 설정](https://developers.google.com/identity/protocols/oauth2/web-server)
 
 - SQLite와 MySQL 모두 로그인 정보와 각 사용자의 원장을 하나의 DB에 저장합니다. 첫 로그인 때 개인 원장과 **현금, 채권, 주식 위험자산**이 생성됩니다. 설정에서 자산군과 섹터를 추가하고 목표 비중을 정할 수 있습니다.
-- **가족 관리**에서 상대방의 Google 이메일을 입력합니다. 상대방이 같은 이메일로 로그인하면 화면에 초대가 표시됩니다. 초대는 7일간 유효하며 수락 시 계좌와 잔고를 공유합니다.
-- 부모는 **통합 포트폴리오**에서 가족 전체의 보유분을 보고 분류와 목표를 편집합니다. 자녀는 **개인 포트폴리오**에서 자신의 잔고와 전략을 관리하고 **통합 포트폴리오**에서 부모의 전략을 조회합니다. 엑셀 가져오기는 로그인한 사용자의 계좌에 적용됩니다.
-- 통합 평가액은 각 사용자 원장의 환율로 계산합니다. 같은 티커(티커가 없는 종목은 같은 이름)의 보유분을 합산합니다. 자녀에게만 있는 종목은 일치하는 부모 분류를 사용하고, 대응 자산군이 없으면 **통합 미분류**로 표시합니다. 부모가 저장한 통합 분류와 목표는 자녀의 개인 전략과 독립적으로 유지됩니다.
+- 상단 **가족 관리**에서 관리자가 Google 이메일을 입력합니다. 같은 이메일로 로그인한 상대방이 7일 안에 초대를 수락하면 서로의 계좌와 보유 잔고를 볼 수 있습니다. 관리자는 초대를 취소하고 구성원을 해제하거나 관리자 권한을 이전할 수 있습니다. 초대받은 사람은 초대를 거절할 수 있고 구성원은 직접 탈퇴할 수 있습니다.
+- 두 명 이상이면 맨 위에서 **내 포트폴리오**와 **가족 전체 포트폴리오**를 전환합니다. 처음에는 개인 화면이 열리고 이후 브라우저가 사용자별 마지막 선택을 기억합니다. 가족 전체에는 본인이 포함됩니다.
+- **두 화면 모두 로그인한 사람의 전략**으로 계산합니다. 예를 들어 내가 3주, 가족이 2주 보유한 종목을 내가 반도체로, 가족이 AI로 분류하면 각자 가족 화면에서 5주 전부가 자신의 분류에 반영됩니다. 관리자도 다른 사람의 계좌·전략·연동을 변경할 수 없습니다.
+- **설정 → 투자철학**에서 원칙과 점검 기준을 작성하고, **설정 → 자산배분**에서 자산군·섹터·종목의 목표와 기여율을 정합니다. 예시 자산배분이나 가족이 직접 공유한 전략으로 시작해도 됩니다. 복사 후의 변경은 각자 관리합니다.
+- 가족 평가액은 원장마다 저장된 환율로 환산합니다. 같은 티커끼리 합산하고, 양쪽 모두 티커가 없을 때만 이름으로 맞춥니다. 내 섹터가 없는 주식과 부분 배정의 나머지는 **미분류**로 표시합니다. 가족 보유 종목에만 만든 분류는 내 관심 종목에서 제외되며, 내가 매수하면 분류가 이어집니다.
 - 기존 `data/portfolio.db`를 이어받으려면 그 소유자의 첫 로그인 **전에** `ROCKET_LEGACY_OWNER_EMAIL`을 지정하세요. 기존 설정과 잔고를 보존하며, 다른 Google 계정은 빈 원장으로 시작합니다. CLI는 기본 원장을 열며 `--user <email>`로 개인 원장을 선택할 수 있습니다. HTTP MCP는 인증한 계정의 원장을 엽니다. 기존 원장 이관과 백업은 [서버 문서](server/README.md#91-백업)에 있습니다.
 
 ## 환율·현재가·보유종목 연동
@@ -75,7 +77,8 @@ Google Cloud에서 OAuth 클라이언트 유형으로 **웹 애플리케이션**
 
 ## MCP
 
-MCP 클라이언트에서 포트폴리오를 조회하고 종목(모니터링·목표)과 전략을 설정합니다. 읽기 도구 10개, 쓰기 도구 9개가 있고 매매 기능은 없습니다.
+MCP 클라이언트에서 포트폴리오를 조회하고 종목(모니터링·목표)과 전략을 설정합니다. 기본 읽기 도구 11개와 쓰기 도구 9개(HTTP는 8개)를 제공하며 매매 기능은 없습니다.
+가족 보유 수량과 요약은 연결별로 허용하면 읽기 도구 2개가 추가됩니다. 수동 토큰은 **설정 → MCP 토큰**에서 가족 조회를 체크하고 발급·재발급합니다. OAuth는 연결 승인 화면에서 체크하고 stdio는 `mcp --user <email> --family-read`로 실행합니다.
 계좌 생성/삭제, 시세·환율·평가 기준일 직접 갱신, 보유 잔고 수량/평가액 직접 수정·삭제 같은 **사실(원장) 데이터 변경은 MCP에서 제공하지 않으며 REST API(`/api/accounts`, `/api/market-data`, `/api/holdings`)로 처리**합니다.
 
 ```bash
@@ -85,6 +88,8 @@ claude mcp add --transport http portfolio http://127.0.0.1:8000/mcp --header "Au
 
 | 도구 | 용도 |
 |---|---|
+| `list_my_positions` | 내 보유 종목별 합산 수량 |
+| `list_family_positions`, `get_family_portfolio_summary` | 허용한 연결에서 본인을 포함한 가족 전체 수량과 내 전략 기준 요약 |
 | `get_portfolio_summary`, `list_stocks`, `list_holdings`, `get_strategy`, `get_sector_change_history`, `list_accounts` | 조회 |
 | `query_kb` | 설정 → 연동에서 등록한 키로 국내·해외 시세와 잔고 조회 |
 | `list_etf_benchmarks`, `compare_sector_etf` | 국내·미국 상장 ETF 검색, 공개 편입 비중과 섹터의 보유·목표 비중 비교 |
@@ -99,7 +104,7 @@ stdio 연결, Claude Desktop 설정, 인자·응답 형식, 작업 흐름은 **[
 
 - **GraphQL (읽기 전용)**: `POST /api/graphql`, IDE는 <http://127.0.0.1:8000/api/graphiql>.
   원장 조회 쿼리 6개와 섹터 분석용 `sectorMarketCaps`, `etfBenchmarks`, `etfListings`, `sectorEtf`를 제공합니다.
-- **REST 쓰기 API**: 사실 데이터와 설정 변경은 `/api/accounts`, `/api/market-data`, `/api/holdings`, `/api/stocks`, `/api/sectors/<id>/watchlist`, `/api/import-xlsx`, `/api/allocation/*`로 제공합니다 ([server/README.md 5.2](server/README.md#52-라우트)).
+- **REST 쓰기 API**: 사실 데이터와 설정 변경은 `/api/accounts`, `/api/market-data`, `/api/holdings`, `/api/stocks`, `/api/sectors/<id>/watchlist`, `/api/import-xlsx`, `/api/allocation/*`, `/api/strategy/*`, `/api/family/*`로 제공합니다 ([server/README.md 5.2](server/README.md#52-라우트)).
 
 ```bash
 curl -s -X POST http://127.0.0.1:8000/api/graphql -H 'Content-Type: application/json' \
@@ -122,7 +127,7 @@ curl -s -X POST http://127.0.0.1:8000/api/graphql -H 'Content-Type: application/
   예를 들어 AI 60%, 전력망 30%로 지정한 1,000만원 종목은 AI에 600만원, 전력망에 300만원, 미분류에 100만원을 기여합니다.
   합계는 100% 이하여야 합니다. 기존 단일 섹터는 자동으로 100%로 이관되며 이후 비중을 변경하면 사유와 함께 이력에 남습니다.
 - **계좌**: 보유 잔고는 증권 계좌(증권회사·계좌번호·종류: 종합/ISA/연금저축/CMA/금거래)별로 한 행입니다. 계좌 밖 자산(은행 예금 등)은 계좌 미지정으로 둡니다.
-- **목표 금액**: 섹터 목표 금액 = 가족 전체 평가액 × 위험자산 목표 비중 × 섹터 목표 비중 (문서 5.2의 공식).
+- **목표 금액**: 섹터 목표 금액 = 선택한 범위의 전체 평가액 × 위험자산 목표 비중 × 섹터 목표 비중 (문서 5.2의 공식).
 - **상태값**: `ok`(허용 범위 내) · `over`/`under`(목표 ± 허용 범위 이탈) · `over_max`(점검 상한 초과).
   허용 범위는 항목별 `tolerance_pp`, 없으면 `settings.rebalance_band_pp`(기본 5%p).
 - 자산군·섹터의 목표 합계는 100%와 차이가 있어도 저장되며 `warnings`와 대시보드 알림에 표시됩니다.
@@ -138,7 +143,7 @@ curl -s -X POST http://127.0.0.1:8000/api/graphql -H 'Content-Type: application/
 | 섹터 | 목표 + 허용 범위 초과 → 신규 매수 제한 검토 | 주의 (warning) |
 | 섹터 | 목표 − 허용 범위 미달 (부족액 표시) | 참고 (info) |
 | 섹터 그룹 | 구성 섹터 합산 비중이 점검 상한 초과 → 집중위험 재검토 | 위험 (critical) |
-| 종목 | 가족 전체 비중이 `single_holding_max_weight`(기본 30%) 초과 (같은 종목의 계좌별 행 합산) | 위험 (critical) |
+| 종목 | 선택한 범위의 전체 대비 비중이 `single_holding_max_weight`(기본 30%) 초과 (같은 종목의 계좌별 행 합산) | 위험 (critical) |
 | 종목 | 종목 목표 대비 `holding_rebalance_pp`(기본 5%p) 이상 초과 → 리밸런싱 검토 | 위험 (critical) |
 | 종목 | 종목 목표 대비 `holding_buy_stop_pp`(기본 3%p) 이상 초과 → 신규 매수 중단 검토 | 주의 (warning) |
 | 종목 | 종목 목표가 설정된 미보유 종목 또는 목표 대비 `holding_buy_stop_pp` 이상 부족 (목표 금액/부족액 표시) | 참고 (info) |

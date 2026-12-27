@@ -26,14 +26,19 @@
 
 - 현황과 비중 계산은 MCP의 `get_portfolio_summary`, `compare_sector_etf`와 같은 코드를 사용합니다([7장](#7-mcp-응답과의-대응)).
 - 원장은 요청마다 읽습니다. 서버는 외부 공개 명부와 시총·ETF 자료만 일시 보관합니다. [출처와 보관 기간](../server/README.md#섹터-비교-자료)
-- Google 로그인 세션 쿠키가 필요합니다. 자녀는 `X-Portfolio-View: combined`로 가족 통합 화면을 조회합니다. 기본 범위는 부모에게는 통합, 자녀에게는 개인입니다.
+- Google 로그인 세션 쿠키가 필요합니다. 관리자와 구성원 모두 기본값은 `personal`입니다. `X-Portfolio-View: combined`로 본인을 포함한 가족의 계좌와 잔고를 조회합니다. 그 밖의 값은 `400`을 반환합니다.
+- `strategy`, `sectorChanges`, 분류·목표·메모·경고에는 항상 로그인한 사용자의 설정을 적용합니다. 다른 구성원의 관심 종목과 분류는 가져오지 않습니다. 주식의 미배정 기여율은 분모에 남습니다. 내 자산군에 대응하는 코드가 없는 종목은 `:unassigned`로 표시합니다.
+- 가족 잔고의 `fxRate`는 해당 원장에서 가져오므로 로그인한 사용자의 `fxRates`와 다를 수 있습니다. 타인의 계좌·잔고와 내 분류가 아직 없는 가족 종목은 음수 ID를 사용합니다. 해당 가족 종목을 분류할 때는 [자산배분 API](../server/README.md#52-라우트)에 같은 조회 헤더를 보냅니다.
 
 ## 2. 요청 방법
+
+이 예시의 `cookies.txt`는 브라우저 로그인 세션이 담긴 로컬 쿠키 파일입니다.
 
 ### POST (권장)
 
 ```bash
 curl -s -X POST http://127.0.0.1:8000/api/graphql \
+  -b cookies.txt -H 'X-Portfolio-View: combined' \
   -H 'Content-Type: application/json' \
   -d '{"query":"query($n: Int!) { summary { totalValue } sectorChanges(limit: $n) { stockName reason } }","variables":{"n":5}}'
 ```
@@ -45,7 +50,7 @@ curl -s -X POST http://127.0.0.1:8000/api/graphql \
 ### GET
 
 ```bash
-curl -s -G http://127.0.0.1:8000/api/graphql \
+curl -s -G -b cookies.txt http://127.0.0.1:8000/api/graphql \
   --data-urlencode 'query=query($n: Int!) { sectorChanges(limit: $n) { id } }' \
   --data-urlencode 'variables={"n":5}'
 ```
@@ -73,7 +78,7 @@ curl -s -G http://127.0.0.1:8000/api/graphql \
 
 | Query | 인자 | 반환 | 대응 MCP 도구 |
 |---|---|---|---|
-| `summary` | — | `Summary!` | `get_portfolio_summary` |
+| `summary` | — | `Summary!` | `get_portfolio_summary`, 가족 합산 항목은 `get_family_portfolio_summary` |
 | `stocks` | `assetClass`, `sector`, `query` (`String`), `held`, `hasTarget` (`Boolean`) (모두 선택) | `[StockView!]!` | `list_stocks` |
 | `holdings` | `stockId: Int`, `assetClass`, `sector`, `owner`, `query` (`String`), `accountId: Int`, `accountType: AccountType` (모두 선택) | `[HoldingView!]!` | `list_holdings` |
 | `accounts` | — | `[AccountView!]!` | `list_accounts` |
@@ -116,7 +121,7 @@ curl -s -G http://127.0.0.1:8000/api/graphql \
 | `query` | 종목명·티커·메모에 부분 일치 (대소문자 무시) |
 
 빈 문자열은 필터를 적용하지 않은 것과 같습니다. 여러 인자를 주면 모두 만족하는 종목만 돌려줍니다.
-`weight`는 필터와 무관하게 **가족 전체 대비** 비중입니다.
+`weight`는 필터와 무관하게 **조회 범위 전체 대비** 비중입니다.
 
 ### accounts
 
@@ -177,12 +182,14 @@ curl -s -G http://127.0.0.1:8000/api/graphql \
 |---|---|
 | `settings` | `Settings` — 제목, 평가 기준일, 전략 개정일, 한도 규칙, 전략 메모 |
 | `fxRates` | `[FxRate]` — 통화별 1 단위당 KRW. KRW가 맨 앞 |
-| `totalValue`, `equityValue` | 가족 전체 / 주식 위험자산 원화 평가액 |
+| `totalValue`, `equityValue` | 조회 범위 전체 / 주식 위험자산 원화 평가액 |
 | `holdingCount`, `stockCount`, `unheldStockCount` | 계좌별 보유 행 수, 전체 모니터링 종목 수, 미보유 모니터링 종목 수 |
 | `assetClasses` | `[AssetClassView]` — 자산군별 현재 vs 목표 |
 | `assetClassTargetSum`, `sectorTargetSum` | 목표 합계 (100이 아니면 `CONFIG` 경고) |
 | `sectors` | `[SectorView]` — 섹터별 현재 vs 목표 |
 | `unclassifiedEquityValue` | 주식 위험자산 중 섹터에 배정되지 않은 평가액 합계 |
+| `sectorCoverage` | 주식 평가액 중 내 섹터에 배정된 비율(%). 주식 평가액이 없으면 `null` |
+| `unclassifiedValue`, `unclassifiedStockCount` | 미분류 자산과 주식 미배정분을 합친 금액, 해당 보유 종목 수 |
 | `sectorGroups` | `[SectorGroupView]` — 섹터 합산 점검 |
 | `owners` | `[OwnerView]` — 소유자별 금액·비중 (금액 내림차순) |
 | `accounts` | `[AccountView]` — 계좌별 금액·비중 (금액 내림차순). `accounts` Query와 같음 |
@@ -196,11 +203,11 @@ curl -s -G http://127.0.0.1:8000/api/graphql \
 | 필드 | AssetClassView | SectorView |
 |---|---|---|
 | `currentValue` | 현재 금액 | 종목별 평가액 × 해당 섹터 기여율의 합 |
-| `currentWeight` / `weightInEquity` | 가족 전체 대비 비중 | 위험자산 내 비중 |
-| `weightInTotal` | — | 가족 전체 대비 비중 |
-| `targetWeight` | 가족 전체 대비 목표 | **위험자산 내** 목표 |
-| `targetWeightInTotal` | — | 가족 전체 기준 목표 = 위험자산 목표 × 섹터 목표 |
-| `targetValue` | 가족 전체 × 목표 | 가족 전체 × 위험자산 목표 × 섹터 목표 |
+| `currentWeight` / `weightInEquity` | 조회 범위 전체 대비 비중 | 위험자산 내 비중 |
+| `weightInTotal` | — | 조회 범위 전체 대비 비중 |
+| `targetWeight` | 조회 범위 전체 대비 목표 | **위험자산 내** 목표 |
+| `targetWeightInTotal` | — | 조회 범위 전체 기준 목표 = 위험자산 목표 × 섹터 목표 |
+| `targetValue` | 조회 범위 전체 × 목표 | 조회 범위 전체 × 위험자산 목표 × 섹터 목표 |
 | `gapValue` | 목표 금액 − 현재 금액 (**양수 = 부족**, 음수 = 초과) | 같음 |
 | `diffPp` | 현재 − 목표 (%p) | 위험자산 내 현재 − 목표 (%p) |
 | `maxWeight` | — | 위험자산 내 점검 상한 (`null`이면 없음) |
@@ -210,8 +217,7 @@ curl -s -G http://127.0.0.1:8000/api/graphql \
 | `positions` | — | `stockId`, 섹터 배정액 `valueKrw`, 배정액 기준 비중 `weight`, 전체 보유액 기준 비중 `fullWeight`. 분모가 없으면 비중은 null이며 미보유 종목은 제외 |
 | `fullHoldings` | — | 기여율 적용 전 전체 보유액 기준의 `currentValue`, `weightInEquity`, `weightInTotal`, `diffPp`, `status`. 섹터 상세에서만 사용하며 경고와 섹터 그룹 집계는 배정액 기준 유지 |
 
-섹터의 목표 금액은 **현재 위험자산 금액이 아니라 가족 전체 평가액**을 기준으로 계산합니다(전략 문서 5.2의 공식).
-그래서 섹터 목표 합계가 100%이면 섹터 `targetValue`의 합은 위험자산 현재 금액이 아니라 `totalValue × 위험자산 목표`가 됩니다.
+섹터의 목표 금액은 **선택한 범위의 전체 평가액**을 기준으로 계산합니다. 섹터 목표 합계가 100%이면 섹터 `targetValue`의 합은 `totalValue × 위험자산 목표`가 됩니다.
 
 ### SectorGroupView
 
@@ -228,7 +234,7 @@ curl -s -G http://127.0.0.1:8000/api/graphql \
 | `assetClass`, `assetClassName` | 자산군 코드와 이름 |
 | `sectorAllocations`, `sector` | 종목 내 섹터별 `{ sector weight }` 목록, 호환 필드인 최대 비중 섹터 이름 |
 | `held`, `holdingCount`, `holdingIds`, `accounts` | 보유 여부, 보유 행 수(0이면 미보유), 보유 행 id 목록, 보유 계좌 표시 이름 |
-| `valueKrw`, `weight`, `weightInEquity` | 합산 원화 평가액(미보유면 0), 가족 전체 비중, 위험자산 내 비중 |
+| `valueKrw`, `weight`, `weightInEquity` | 합산 원화 평가액(미보유면 0), 조회 범위 전체 비중, 위험자산 내 비중 |
 | `targetWeight`, `targetValue`, `gapValue`, `diffPp`, `status` | 종목 목표 비중, 목표 금액, 부족액(양수=부족), 차이, 상태 |
 | `exposures`, `strategyTags` | 보조 노출, 전략 태그 |
 | `updatedAt` | 마지막 수정 시각 (UTC) |
@@ -243,9 +249,9 @@ curl -s -G http://127.0.0.1:8000/api/graphql \
 | `sectorAllocations`, `sector` | 소속 종목의 섹터 비중 목록과 최대 비중 섹터 이름. 배정이 없으면 각각 `[]`, `null` |
 | `currency`, `quantity`, `price`, `marketValue` | 보유 통화 기준 값. `quantity`·`price`는 없을 수 있음 |
 | `fxRate`, `valueKrw` | 적용 환율, 원화 평가액 (`marketValue × fxRate`, 원 단위 반올림) |
-| `weight` | 가족 전체 대비 비중 |
+| `weight` | 조회 범위 전체 대비 비중 |
 | `weightInEquity` | 위험자산 내 비중 — equity 종목만, 나머지는 `null` |
-| `targetWeight`, `diffPp` | 이 행의 종목 목표 비중(가족 전체 대비)과 차이 — 설정한 경우만. 경고는 같은 종목 행을 합산해 판단 ([MCP 문서](mcp.md#종목-합산-규칙)) |
+| `targetWeight`, `diffPp` | 이 행의 종목 목표 비중(조회 범위 전체 대비)과 차이 — 설정한 경우만. 경고는 같은 종목 행을 합산해 판단 ([MCP 문서](mcp.md#종목-합산-규칙)) |
 | `exposures`, `strategyTags` | 보조 노출, 전략 태그 |
 | `costBasis` | 매입단가 (보유 통화 기준) |
 | `purchaseAmount` | 매입금액 (보유 통화 기준) |
@@ -265,7 +271,7 @@ curl -s -G http://127.0.0.1:8000/api/graphql \
 | `updatedAt` | 마지막 수정 시각 (UTC) |
 | `lastSyncedAt` | 마지막 보유종목 반영 시각 또는 웹에서 가져온 엑셀의 기준 시각 (RFC 3339, UTC). 기록이 없으면 `null` |
 | `holdingCount` | 이 계좌의 종목 행 수 |
-| `value`, `weight` | 원화 평가액, 가족 전체 대비 비중 |
+| `value`, `weight` | 원화 평가액, 조회 범위 전체 대비 비중 |
 
 ### Alert
 
@@ -440,7 +446,7 @@ query History($id: Int!) {
 
 ## 7. MCP 응답과의 대응
 
-현황과 전략은 GraphQL과 MCP가 같은 구조체를 직렬화합니다. ETF 탐색용 MCP 도구는 미등록 후보도 비교할 수 있고 더 많은 행과 목표 비중을 제공합니다.
+개인 현황과 전략은 GraphQL과 MCP가 같은 구조체를 직렬화합니다. 가족 현황은 [`get_family_portfolio_summary`](mcp.md#get_family_portfolio_summary)가 합산 항목만 제공합니다. ETF 탐색용 MCP 도구는 미등록 후보도 비교할 수 있고 더 많은 행과 목표 비중을 제공합니다.
 
 | 구분 | GraphQL | MCP (JSON) |
 |---|---|---|
@@ -536,7 +542,7 @@ type AccountView {
   holdingCount: Int!
   value: Float!
   """
-  가족 전체 대비 비중(%)
+  조회 범위 전체 대비 비중(%)
   """
   weight: Float!
 }
@@ -569,7 +575,7 @@ type AssetClass {
   code: String!
   name: String!
   """
-  가족 전체 대비 목표(%)
+  조회 범위 전체 대비 목표(%)
   """
   targetWeight: Float!
   """
@@ -704,7 +710,7 @@ type HoldingView {
   fxRate: Float!
   valueKrw: Float!
   """
-  가족 전체 대비 비중(%)
+  조회 범위 전체 대비 비중(%)
   """
   weight: Float!
   """
@@ -712,7 +718,7 @@ type HoldingView {
   """
   weightInEquity: Float
   """
-  소속 종목의 목표 비중 (가족 전체 대비 %)
+  소속 종목의 목표 비중 (조회 범위 전체 대비 %)
   """
   targetWeight: Float
   """
@@ -1028,7 +1034,7 @@ type SectorView {
   """
   targetWeight: Float!
   """
-  가족 전체 기준 목표(%) = 위험자산 목표 × 섹터 목표
+  조회 범위 전체 기준 목표(%) = 위험자산 목표 × 섹터 목표
   """
   targetWeightInTotal: Float!
   targetValue: Float!
@@ -1066,7 +1072,7 @@ type Settings {
   """
   strategyRevisedAt: String
   """
-  단일 종목 가족 전체 비중 상한(%)
+  조회 범위 전체 대비 단일 종목 비중 상한(%)
   """
   singleHoldingMaxWeight: Float!
   """
@@ -1145,7 +1151,7 @@ type StockView {
   """
   valueKrw: Float!
   """
-  가족 전체 대비 현재 비중(%)
+  조회 범위 전체 대비 현재 비중(%)
   """
   weight: Float!
   """
@@ -1153,11 +1159,11 @@ type StockView {
   """
   weightInEquity: Float
   """
-  Level 3 종목 목표 비중 (가족 전체 대비 %)
+  Level 3 종목 목표 비중 (조회 범위 전체 대비 %)
   """
   targetWeight: Float
   """
-  종목 목표 금액 (= 가족 전체 × 종목 목표 비중)
+  종목 목표 금액 (= 조회 범위 전체 × 종목 목표 비중)
   """
   targetValue: Float
   """
@@ -1216,6 +1222,18 @@ type Summary {
   종목별로 섹터에 배정되지 않은 비중에 해당하는 주식 위험자산 금액
   """
   unclassifiedEquityValue: Float!
+  """
+  주식 평가액 중 내 섹터에 배정한 비율(%). 주식 평가액이 없으면 null
+  """
+  sectorCoverage: Float
+  """
+  미분류 자산과 주식의 미배정 기여분을 합한 금액
+  """
+  unclassifiedValue: Float!
+  """
+  자산군 또는 섹터 기여율을 추가로 지정할 수 있는 보유 종목 수
+  """
+  unclassifiedStockCount: Int!
   sectorGroups: [SectorGroupView!]!
   owners: [OwnerView!]!
   """

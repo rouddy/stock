@@ -11,11 +11,10 @@ interface Props {
   applyContribution: boolean
   symbols: string[]
   valuationDate: string | null
-  editable: boolean
   onSaved: () => Promise<void>
 }
 
-function EtfPanel({ view, sector, stocks, symbol, valuationDate, editable, onSaved, applyContribution }: Omit<Props, 'symbols'> & { symbol: string }) {
+function EtfPanel({ view, sector, stocks, symbol, valuationDate, onSaved, applyContribution }: Omit<Props, 'symbols'> & { symbol: string }) {
   const read = useCallback((signal: AbortSignal) => api.sectorEtf(view, sector.id, symbol, signal), [view, sector.id, symbol])
   const { result, error, retry } = useSectorQuery(read, sector)
   const [pending, setPending] = useState<string | null>(null)
@@ -51,7 +50,6 @@ function EtfPanel({ view, sector, stocks, symbol, valuationDate, editable, onSav
         {stock.sectorAllocations.length ? '다른 섹터' : '미분류'} {stock.held ? '보유' : '관심'}
       </span>
     }
-    if (!editable) return <span className="muted">미등록</span>
     if (added?.snapshot === result && added.ticker === ticker) return <strong>관심종목</strong>
     return <>
       <button type="button" className="button sm" disabled={pending != null} aria-label={`${ticker} 관심종목 추가`}
@@ -90,7 +88,7 @@ function EtfPanel({ view, sector, stocks, symbol, valuationDate, editable, onSav
 }
 
 export function EtfComparison({ symbols, ...props }: Props) {
-  const { editable, view, sector } = props
+  const { view, sector } = props
   const names = useEtfNames(view, symbols)
   const [selected, setSelected] = useState(symbols[0])
   const active = symbols.includes(selected) ? selected : symbols[0]
@@ -105,7 +103,7 @@ export function EtfComparison({ symbols, ...props }: Props) {
     if (bounds.left < frame.left) list.scrollLeft += Math.floor(bounds.left - frame.left)
     else if (bounds.right > frame.right) list.scrollLeft += Math.ceil(bounds.right - frame.right)
   }, [active, names])
-  const settings = editable && <a className="text-link" href={`#settings?tab=allocation&view=${view}&sector=${sector.id}`}>벤치마크 설정</a>
+  const settings = <a className="text-link" href={`#settings?tab=allocation&view=${view}&sector=${sector.id}`}>벤치마크 설정</a>
   const onKeyDown = (event: KeyboardEvent<HTMLButtonElement>, index: number) => {
     const last = symbols.length - 1
     const next = event.key === 'ArrowRight' ? (index === last ? 0 : index + 1)
@@ -119,7 +117,7 @@ export function EtfComparison({ symbols, ...props }: Props) {
 
   return <Card className="sector-comparison etf-comparison" title="벤치마크 ETF 비교" actions={settings}
     sub={`ETF 상위 10개 종목과 비교합니다. 내 비중은 이 섹터의 모든 종목에 대해 ${props.applyContribution ? '섹터 배정액' : '전체 보유액'}을 기준으로 계산합니다.`}>
-    {symbols.length === 0 ? <p className="empty">등록한 벤치마크가 없습니다.{editable && ' 벤치마크 설정에서 비교할 ETF를 추가하세요.'}</p> : <>
+    {symbols.length === 0 ? <p className="empty">등록한 벤치마크가 없습니다. 벤치마크 설정에서 비교할 ETF를 추가하세요.</p> : <>
       <div className="tabs" role="tablist" aria-label="섹터 벤치마크 ETF">
         {symbols.map((symbol, i) => <button type="button" key={symbol} role="tab" id={`etf-tab-${symbol}`}
           ref={active === symbol ? activeTab : null}
