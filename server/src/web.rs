@@ -279,10 +279,15 @@ async fn api_upsert_holdings(db: Scope, data: Data<'_>) -> JsonApiResult {
     let res = ops::upsert_holdings(db.inner(), req.holdings)
         .await
         .map_err(|e| (Status::BadRequest, format!("{e:#}")))?;
-    let portfolio =
-        db.portfolio()
-            .await
-            .map_err(|e| (Status::InternalServerError, format!("{e:#}")))?;
+    let portfolio = if db.combined {
+        db.portfolio().await.map_err(auth::internal)?
+    } else {
+        // 개인 화면에서 숨긴 빈 잔고도 저장 응답에는 ID가 있어야 이후 갱신할 수 있다.
+        let txn = db.inner().begin().await.map_err(auth::internal)?;
+        let ledger = crate::model::load_with_classifications(&txn).await.map_err(auth::internal)?;
+        txn.commit().await.map_err(auth::internal)?;
+        ledger
+    };
     let saved: Vec<_> = summary::holding_views(&portfolio)
         .into_iter()
         .filter(|h| res.ids.contains(&h.id))
@@ -371,9 +376,7 @@ async fn api_delete_stock_one(db: Scope, id: i64) -> JsonApiResult {
 async fn delete_view_stocks(db: Scope, ids: &[i64]) -> JsonApiResult {
     let portfolio = db.portfolio().await.map_err(auth::internal)?;
     if portfolio.holdings.iter().any(|h| {
-        h.id < 0
-            && ids.contains(&h.stock_id)
-            && (h.market_value.abs() > 1e-9 || h.quantity.is_some_and(|q| q.abs() > 1e-9))
+        h.id < 0 && ids.contains(&h.stock_id) && summary::holding_is_nonzero(h)
     }) {
         return Err((Status::BadRequest, "가족 계좌에 보유 중인 종목입니다".into()));
     }

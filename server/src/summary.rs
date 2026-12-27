@@ -377,7 +377,7 @@ pub(crate) fn value_krw(p: &Portfolio, h: &Holding) -> f64 {
 }
 
 pub(crate) fn holding_is_nonzero(h: &Holding) -> bool {
-    h.market_value.abs() > EPS || h.quantity.is_some_and(|q| q.abs() > EPS)
+    model::has_balance(h.quantity, h.market_value)
 }
 
 fn totals(p: &Portfolio) -> (f64, f64) {

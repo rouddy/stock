@@ -10,7 +10,7 @@ use async_graphql::SimpleObject;
 use sea_orm::ActiveValue::{NotSet, Set};
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, ConnectionTrait, DatabaseTransaction, EntityTrait, QueryFilter, QueryOrder, QuerySelect,
-    QueryTrait,
+    QueryTrait, Statement,
 };
 use serde::{Deserialize, Deserializer, Serialize};
 
@@ -469,27 +469,34 @@ pub async fn delete_stocks(db: &PortfolioDb, ids: &[i64]) -> Result<Vec<String>>
     let mut deleted = Vec::new();
     for &id in ids {
         let s = model::load_stock(&txn, id).await?.ok_or_else(|| anyhow!("id={id} 종목이 없습니다"))?;
-        let rows = holding::Entity::find().filter(holding::Column::PortfolioId.eq(txn.id)).filter(holding::Column::StockId.eq(id)).all(&txn.conn).await?;
-        let nonzero: Vec<&holding::Model> = rows
-            .iter()
-            .filter(|h| h.market_value.abs() > 1e-9 || h.quantity.is_some_and(|q| q.abs() > 1e-9))
-            .collect();
-        if !nonzero.is_empty() {
-            bail!(
-                "종목 '{}' (id={id})에 보유 잔고 {}건이 남아 있어 삭제할 수 없습니다. 보유 주식이 0일 때만 삭제할 수 있습니다",
-                s.name,
-                nonzero.len()
-            );
-        }
-        // 수량·평가액이 모두 0인 잔여 행이 있으면 함께 정리한 뒤 종목 삭제 (FK ON DELETE RESTRICT 충족)
-        if !rows.is_empty() {
-            holding::Entity::delete_many().filter(holding::Column::PortfolioId.eq(txn.id)).filter(holding::Column::StockId.eq(id)).exec(&txn.conn).await?;
-        }
-        stock::Entity::delete_by_id((txn.id, id)).exec(&txn.conn).await?;
+        delete_unheld_stock(&txn, &s).await?;
         deleted.push(format!("{} (id={id})", s.name));
     }
     txn.commit().await?;
     Ok(deleted)
+}
+
+/// 보유분을 보호하고 FK가 걸린 빈 잔고 행만 종목과 함께 정리한다.
+async fn delete_unheld_stock(txn: &PortfolioDb<DatabaseTransaction>, stock: &Stock) -> Result<()> {
+    let rows = holding::Entity::find()
+        .filter(holding::Column::PortfolioId.eq(txn.id))
+        .filter(holding::Column::StockId.eq(stock.id))
+        .all(&txn.conn).await?;
+    let count = rows.iter().filter(|h| model::has_balance(h.quantity, h.market_value)).count();
+    if count > 0 {
+        bail!(
+            "종목 '{}' (id={})에 보유 잔고 {}건이 남아 있어 삭제할 수 없습니다. 보유 주식이 0일 때만 삭제할 수 있습니다",
+            stock.name, stock.id, count
+        );
+    }
+    if !rows.is_empty() {
+        holding::Entity::delete_many()
+            .filter(holding::Column::PortfolioId.eq(txn.id))
+            .filter(holding::Column::StockId.eq(stock.id))
+            .exec(&txn.conn).await?;
+    }
+    stock::Entity::delete_by_id((txn.id, stock.id)).exec(&txn.conn).await?;
+    Ok(())
 }
 
 /// 매도·탈퇴 등으로 화면에서 사라진 종목도 내가 저장한 분류는 정리할 수 있다.
@@ -522,13 +529,12 @@ pub async fn family_classifications(db: &PortfolioDb) -> Result<Vec<FamilyClassi
 pub async fn forget_family_classification(db: &PortfolioDb, id: i64) -> Result<bool> {
     let txn = db.begin_write().await?;
     // 조회한 뒤 본인이 매수하거나 관심 종목으로 전환한 경우에는 삭제하지 않는다.
-    let result = stock::Entity::delete_many()
-        .filter(stock::Column::PortfolioId.eq(txn.id))
-        .filter(stock::Column::Id.eq(id))
-        .filter(stock::Column::FamilyOnly.eq(true))
-        .exec(&txn.conn).await?;
+    let Some(stock) = model::load_stock(&txn, id).await?.filter(|s| s.family_only) else {
+        return Ok(false);
+    };
+    delete_unheld_stock(&txn, &stock).await?;
     txn.commit().await?;
-    Ok(result.rows_affected == 1)
+    Ok(true)
 }
 
 #[derive(Debug, Deserialize)]
@@ -721,10 +727,14 @@ pub async fn upsert_holdings(db: &PortfolioDb, items: Vec<HoldingInput>) -> Resu
 
 /// 분류만 만든 종목을 본인이 매수하면 내 관리 종목으로 전환한다. 매도 후에도 기존 전략을 보존한다.
 pub(crate) async fn promote_held_stocks(db: &PortfolioDb<DatabaseTransaction>) -> Result<()> {
-    db.conn.execute_raw(db.statement(
+    // model::has_balance와 같은 기준으로, 한 계좌라도 실제 수량 또는 평가액이 있어야 전환한다.
+    db.conn.execute_raw(Statement::from_sql_and_values(
+        db.conn.get_database_backend(),
         "UPDATE portfolio_stocks SET family_only=FALSE WHERE portfolio_id=? AND family_only=TRUE
          AND EXISTS (SELECT 1 FROM portfolio_holdings h WHERE h.portfolio_id=portfolio_stocks.portfolio_id
-                     AND h.stock_id=portfolio_stocks.id)"
+                     AND h.stock_id=portfolio_stocks.id
+                     AND (ABS(h.market_value)>? OR ABS(COALESCE(h.quantity, 0))>?))",
+        [db.id.into(), model::HOLDING_EPSILON.into(), model::HOLDING_EPSILON.into()],
     )).await?;
     Ok(())
 }
@@ -754,15 +764,18 @@ async fn upsert_holding_in_txn(db: &PortfolioDb<DatabaseTransaction>, input: Hol
                 .map(|s| s.to_ascii_uppercase());
             let req_name = input.name.as_deref().map(str::trim).filter(|s| !s.is_empty());
 
+            let by_name_without_symbol = || {
+                req_name.and_then(|name| stocks.iter().find(|s| s.symbol.is_none() && s.name.eq_ignore_ascii_case(name)))
+            };
             let matched = if let Some(sym) = &req_sym {
                 stocks
                     .iter()
                     .find(|s| s.symbol.as_deref().is_some_and(|x| x.eq_ignore_ascii_case(sym)))
+                    // 자동 등록이 이름만 같은 가족 분류를 관심 종목으로 덮어쓰지 않도록 먼저 연결한다.
+                    .or_else(|| by_name_without_symbol().filter(|s| s.family_only))
                     .map(|s| s.id)
             } else if let Some(n) = req_name {
-                stocks
-                    .iter()
-                    .find(|s| s.symbol.is_none() && s.name.eq_ignore_ascii_case(n))
+                by_name_without_symbol()
                     .or_else(|| {
                         let by_name: Vec<&Stock> = stocks.iter().filter(|s| s.name.eq_ignore_ascii_case(n)).collect();
                         (by_name.len() == 1).then(|| by_name[0])

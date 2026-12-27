@@ -174,18 +174,19 @@ pub async fn snapshot(db: &PortfolioDb) -> Result<(Portfolio, usize)> {
 pub async fn combined_in_txn(db: &PortfolioDb<DatabaseTransaction>) -> Result<(Portfolio, usize)> {
     let family = members(db).await?;
     let me = family.iter().find(|u| u.portfolio_id == db.id).context("사용자와 연결된 원장이 필요합니다")?;
+    if family.len() == 1 {
+        return Ok((model::load_portfolio(db).await?, 1));
+    }
     let mut combined = model::load_with_classifications(db).await?;
-    if family.len() > 1 {
-        combined.holdings.retain(crate::summary::holding_is_nonzero);
-        for account in &mut combined.accounts {
-            account.portfolio_owner = Some(me.email.clone());
-        }
-        for h in &mut combined.holdings {
-            h.owner = owner(me, &h.owner);
-        }
-        for other in family.iter().filter(|u| u.id != me.id) {
-            append_member(&mut combined, other, &db.conn).await?;
-        }
+    combined.holdings.retain(crate::summary::holding_is_nonzero);
+    for account in &mut combined.accounts {
+        account.portfolio_owner = Some(me.email.clone());
+    }
+    for h in &mut combined.holdings {
+        h.owner = owner(me, &h.owner);
+    }
+    for other in family.iter().filter(|u| u.id != me.id) {
+        append_member(&mut combined, other, &db.conn).await?;
     }
     // 매도·탈퇴 후에도 내 분류는 남기되 보유분이 없으면 목표와 알림에 포함하지 않는다.
     combined.stocks.retain(|s| !s.family_only || combined.holdings.iter().any(|h| h.stock_id == s.id));

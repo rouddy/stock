@@ -1759,6 +1759,42 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn imported_family_classification_needs_a_nonzero_balance_in_any_account() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = crate::db::connect(&dir.path().join("portfolio.db")).await.unwrap();
+        let txn = db.begin_write().await.unwrap();
+        let id = txn.next_id(LocalId::Stock).await.unwrap();
+        stock::ActiveModel {
+            portfolio_id: Set(txn.id),
+            id: Set(id),
+            family_only: Set(true),
+            name: Set("엔비디아".into()),
+            symbol: Set(Some("NVDA".into())),
+            asset_class: Set(EQUITY.into()),
+            target_weight: Set(Some(15.0)),
+            ..Default::default()
+        }.insert(&txn.conn).await.unwrap();
+        txn.commit().await.unwrap();
+
+        // 첫 계좌에는 빈 잔고가 남아 있고 두 번째 계좌에 나중에 평가액만 들어온다.
+        for (account, quantity, value, family_only) in [
+            ("111", Some(0.0), 0.0, true),
+            ("222", Some(1e-9), -1e-9, true),
+            ("222", None, -1.0, false),
+        ] {
+            let row = ParsedHolding { quantity, price: None, ..sample_nvda_holding(value) };
+            let txn = db.begin_write().await.unwrap();
+            apply_import(&txn, BrokerFormat::Kb, sample_parsed(account, vec![row]),
+                &ImportOptions::default(), SnapshotTime::AtApply).await.unwrap();
+            txn.commit().await.unwrap();
+            let stock = model::load_stock(&db, id).await.unwrap().unwrap();
+            assert_eq!(stock.family_only, family_only);
+            assert_eq!(stock.target_weight, Some(15.0));
+        }
+        assert_eq!(model::load_holdings(&db).await.unwrap().len(), 2);
+    }
+
+    #[tokio::test]
     async fn path_import_uses_apply_time_for_an_older_file_name() {
         let dir = tempfile::tempdir().unwrap();
         let db = crate::db::connect(&dir.path().join("portfolio.db")).await.unwrap();

@@ -173,6 +173,7 @@ async fn mysql_family_and_tokens() {
     super::tests::check_token_lifecycle(&client, owner.clone()).await;
     check_management(&client).await;
     check_templates(&client).await;
+    check_zero_balance_classification(&client).await;
     super::mcp_oauth_tests::check_oauth(&client, owner).await;
 }
 
@@ -419,6 +420,62 @@ async fn classification_is_private_and_keeps_the_full_equity_denominator() {
     assert_eq!(private["stocks"][0]["sector"], "기술");
     assert_eq!(private["stocks"][0]["valueKrw"], 50.0);
     assert_eq!(dashboard(&client, &viewer, "combined").await["stocks"][0]["valueKrw"], 250.0);
+}
+
+#[tokio::test]
+async fn zero_balance_does_not_promote_family_classifications() {
+    let (client, _dir, _) = test_client(false).await;
+    check_zero_balance_classification(&client).await;
+}
+
+async fn check_zero_balance_classification(client: &Client) {
+    let admin = login(client, "zero-admin", "zero-admin@example.com").await;
+    let viewer = login(client, "zero-viewer", "zero-viewer@example.com").await;
+    join(client, &admin, &viewer).await;
+    save(client, &admin, "/api/holdings", json!({"holdings":[
+        {"name":"가족 보유분","symbol":"ZERO","asset_class":"equity","market_value":100},
+        {"name":"이름만 있는 종목","asset_class":"equity","market_value":75},
+        {"name":"소수점 종목","symbol":"DUST","asset_class":"equity","market_value":25}
+    ]}), "personal").await;
+    let family = dashboard(client, &viewer, "combined").await;
+    let allocations: Vec<_> = family["stocks"].as_array().unwrap().iter()
+        .map(|s| json!({"id":s["id"],"asset_class":"equity","target_weight":15})).collect();
+    save(client, &viewer, "/api/allocation/stocks", json!({"stocks":allocations}), "combined").await;
+
+    let query = json!({"query":"{ summary { stockCount unheldStockCount holdingCount alerts { subject message } } stocks { name } holdings { id } }"});
+    let (status, before) = post(client, &viewer, "/api/graphql", query.clone(), "personal").await;
+    assert_eq!(status, Status::Ok);
+    assert!(before.get("errors").is_none(), "{before}");
+    let (status, result) = post(client, &viewer, "/api/holdings", json!({"holdings":[
+        {"symbol":"ZERO","quantity":0,"market_value":0},
+        {"name":"이름만 있는 종목","symbol":"NEW","quantity":null,"market_value":0},
+        {"symbol":"DUST","quantity":1e-9,"market_value":0}
+    ]}), "personal").await;
+    assert_eq!(status, Status::Ok, "{result}");
+    let saved = result["saved"].as_array().unwrap();
+    assert_eq!(saved.len(), 3);
+    let (_, after) = post(client, &viewer, "/api/graphql", query, "personal").await;
+    assert_eq!(after, before, "빈 잔고로 개인 관심 종목과 알림이 바뀌면 안 된다");
+    let path = "/api/allocation/family-classifications";
+    let list = client.get(path).cookie(viewer.clone()).dispatch().await.into_json::<Vec<Value>>().await.unwrap();
+    assert_eq!(list.len(), 3);
+    let combined = dashboard(client, &viewer, "combined").await;
+    assert_eq!(combined["summary"]["holdingCount"], 3);
+    assert_eq!(combined["stocks"].as_array().unwrap().len(), 3);
+    assert!(combined["stocks"].as_array().unwrap().iter().all(|s| s["targetWeight"] == 15.0));
+    let zero = list.iter().find(|s| s["symbol"] == "ZERO").unwrap();
+    assert_eq!(remove(client, &viewer, &format!("{path}/{}", zero["id"])).await, Status::NoContent);
+    assert_eq!(dashboard(client, &admin, "personal").await["summary"]["totalValue"], 200.0);
+
+    // 같은 잔고에 수량만 생겨도 분류를 유지한 채 전환하고, 매도 후에는 관심 종목으로 남긴다.
+    let id = saved.iter().find(|h| h["name"] == "이름만 있는 종목").unwrap()["id"].as_i64().unwrap();
+    for quantity in [0.5, 0.0] {
+        save(client, &viewer, "/api/holdings", json!({"holdings":[{"id":id,"quantity":quantity}]}), "personal").await;
+        let personal = dashboard(client, &viewer, "personal").await;
+        assert_eq!(personal["stocks"].as_array().unwrap().len(), 1);
+        assert_eq!(personal["stocks"][0]["targetWeight"], 15.0);
+        assert_eq!(personal["summary"]["holdingCount"], 1);
+    }
 }
 
 #[tokio::test]
@@ -763,8 +820,13 @@ async fn saved_family_classifications_can_be_cleared_but_not_after_watchlist_pro
         {"id":all["stocks"][0]["id"],"asset_class":"equity","sector":"분류","target_weight":12,"sector_change_reason":"내 기준"},
         {"id":all["stocks"][1]["id"],"asset_class":"equity","sector":"삭제 예정","sector_change_reason":"내 기준"}
     ]}), "combined").await;
+    save(&client, &viewer, "/api/holdings", json!({"holdings":[
+        {"symbol":"MAPA","quantity":0,"market_value":0}
+    ]}), "personal").await;
     assert_eq!(post(&client, &viewer, "/api/family/leave", json!({}), "personal").await.0, Status::NoContent);
-    assert_eq!(dashboard(&client, &viewer, "combined").await["stocks"], json!([]));
+    let alone = dashboard(&client, &viewer, "combined").await;
+    assert_eq!(alone["stocks"], json!([]));
+    assert_eq!(alone["summary"]["holdingCount"], 0);
     let path = "/api/allocation/family-classifications";
     let list = client.get(path).cookie(viewer.clone()).dispatch().await.into_json::<Vec<Value>>().await.unwrap();
     assert_eq!(list.len(), 2);
