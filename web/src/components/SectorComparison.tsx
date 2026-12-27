@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useState, type ReactNode } from 'react'
-import { api, type HoldingBreakdown, type PortfolioView } from '../api'
+import { api, type HoldingBreakdown, type PortfolioView, type SectorView, type StockView } from '../api'
 import { fmtKrw, fmtNum, fmtPp, fmtWeight } from '../format'
 
 type Read<T> = (signal: AbortSignal) => Promise<T>
@@ -45,6 +45,13 @@ export function useEtfNames(view: PortfolioView, symbols: string[]) {
     ? api.etfListings(view, codes.split(','), signal) : Promise.resolve([]), [view, codes])
   const { result } = useSectorQuery(read)
   return useMemo(() => new Map(result?.map((item) => [item.symbol, item.name])), [result])
+}
+
+export interface ComparisonProps {
+  view: PortfolioView
+  sector: SectorView
+  stocks: Map<number, StockView>
+  applyContribution: boolean
 }
 
 interface ComparisonRow {

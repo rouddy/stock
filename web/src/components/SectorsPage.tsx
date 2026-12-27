@@ -1,10 +1,8 @@
 import { useEffect, useState } from 'react'
 import type { Dashboard, PortfolioView, SectorView, StockView } from '../api'
-import { fmtKrw, fmtPct, fmtPp, fmtWeight } from '../format'
-import { Card } from './Cards'
-import { EtfComparison } from './EtfComparison'
-import { MarketCapComparison } from './MarketCapComparison'
-import { SectorDonut, type SectorHolding } from './SectorDonut'
+import { fmtKrw, fmtPct, fmtPp } from '../format'
+import { BenchmarkComparison } from './BenchmarkComparison'
+import { SectorHoldings, SectorWatchlist } from './SectorHoldings'
 import { StatusBadge } from './StatusBadge'
 
 interface Props {
@@ -12,82 +10,6 @@ interface Props {
   view: PortfolioView
   sectorId: string | null
   onSaved: () => Promise<void>
-}
-
-function allocation(stock: StockView, sector: SectorView) {
-  return stock.sectorAllocations.find((a) => a.sector === sector.name)?.weight
-}
-
-function StockName({ stock }: { stock: StockView }) {
-  return <span className="sector-stock-name">
-    <strong>{stock.name}</strong>
-    {stock.symbol && <small>{stock.symbol}</small>}
-  </span>
-}
-
-// 시총 확인 여부와 관계없이 도넛과 보유 종목 표에 같은 금액·비중·순서를 사용한다.
-function sectorHoldings(sector: SectorView, stocks: Map<number, StockView>, applyContribution: boolean) {
-  const holdings = sector.positions.flatMap((position, index) => {
-    const stock = stocks.get(position.stockId)
-    if (!stock) return []
-    return [{
-      stock,
-      weight: applyContribution ? position.weight : position.fullWeight,
-      valueKrw: applyContribution ? position.valueKrw : stock.valueKrw,
-      colorIndex: index,
-    }]
-  })
-  if (!applyContribution) holdings.sort((a, b) => (b.weight ?? 0) - (a.weight ?? 0) || a.stock.id - b.stock.id)
-  return holdings
-}
-
-function SectorStocks({ sector, holdings, watched, applyContribution }: {
-  sector: SectorView
-  holdings: SectorHolding[]
-  watched: StockView[]
-  applyContribution: boolean
-}) {
-  return <div className="grid two sector-stocks">
-    <Card title={`보유 종목 ${holdings.length}개`} sub={applyContribution
-      ? '계좌별 보유액을 합산한 뒤 이 섹터의 기여율을 적용했습니다.'
-      : '이 섹터에 속한 종목의 계좌별 보유액을 전액 합산했습니다.'}>
-      {holdings.length === 0 ? <p className="empty">보유 종목이 없습니다.</p> :
-        <div className="table-wrap">
-          <table className="data">
-            <thead><tr>
-              <th>종목</th>
-              {applyContribution && <th className="num">기여율</th>}
-              <th className="num">{applyContribution ? '배정액' : '보유액'}</th>
-              <th className="num">섹터 내 비중</th>
-            </tr></thead>
-            <tbody>
-              {holdings.map(({ stock, weight, valueKrw }) => {
-                const portion = allocation(stock, sector)
-                return <tr key={stock.id}>
-                  <td><StockName stock={stock} /></td>
-                  {applyContribution && <td className="num">{portion == null ? '—' : fmtPct(portion, portion % 1 ? 2 : 0)}</td>}
-                  <td className="num">{fmtKrw(valueKrw)}</td>
-                  <td className="num strong">{weight == null ? '—' : fmtWeight(weight)}</td>
-                </tr>
-              })}
-            </tbody>
-          </table>
-        </div>}
-    </Card>
-    <Card title={`관심종목 ${watched.length}개`} sub="이 섹터에 등록한 미보유 종목입니다.">
-      {watched.length === 0 ? <p className="empty">등록한 관심종목이 없습니다.</p> :
-        <div className="table-wrap">
-          <table className="data">
-            <thead><tr><th>종목</th><th className="num">전체 자산 내 목표</th><th>메모</th></tr></thead>
-            <tbody>{watched.map((stock) => <tr key={stock.id}>
-              <td><StockName stock={stock} /></td>
-              <td className="num">{stock.targetWeight == null ? '—' : fmtPct(stock.targetWeight)}</td>
-              <td className="sector-note">{stock.note || '—'}</td>
-            </tr>)}</tbody>
-          </table>
-        </div>}
-    </Card>
-  </div>
 }
 
 function SectorHeading({ sector, applyContribution }: { sector: SectorView; applyContribution: boolean }) {
@@ -127,8 +49,6 @@ export function SectorsPage({ data, sectorId, view, onSaved }: Props) {
     const back = <a className="text-link sector-back" href="#sectors">← 섹터 목록</a>
     if (!sector) return <>{back}<p role="status">이 포트폴리오에서 섹터를 찾을 수 없습니다.</p></>
     const byId = new Map(stocks.map((stock) => [stock.id, stock]))
-    const holdings = sectorHoldings(sector, byId, applyContribution)
-    const comparison = { view, sector, stocks: byId, applyContribution }
     return <>
       <div className="sector-toolbar">
         {back}
@@ -139,13 +59,11 @@ export function SectorsPage({ data, sectorId, view, onSaved }: Props) {
       </div>
       <SectorHeading sector={sector} applyContribution={applyContribution} />
       <div className="sector-overview">
-        <SectorDonut key={sector.id} holdings={holdings} applyContribution={applyContribution}
-          total={applyContribution ? sector.currentValue : sector.fullHoldings.currentValue} />
-        <MarketCapComparison {...comparison} />
+        <SectorHoldings key={sector.id} sector={sector} stocks={byId} applyContribution={applyContribution} />
+        <SectorWatchlist watched={watched.get(sector.name) ?? []} />
       </div>
-      <SectorStocks sector={sector} holdings={holdings} applyContribution={applyContribution} watched={watched.get(sector.name) ?? []} />
-      <EtfComparison key={sector.id} {...comparison} symbols={benchmarkCodes.get(sector.id) ?? []}
-        valuationDate={summary.settings.valuationDate} onSaved={onSaved} />
+      <BenchmarkComparison key={sector.id} view={view} sector={sector} stocks={byId} applyContribution={applyContribution}
+        symbols={benchmarkCodes.get(sector.id) ?? []} valuationDate={summary.settings.valuationDate} onSaved={onSaved} />
     </>
   }
 

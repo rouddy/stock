@@ -87,10 +87,11 @@ web/
       SettingsPage.tsx    설정 탭과 자산배분 편집
       BenchmarkEditor.tsx 섹터별 벤치마크 검색·등록·제거
       SectorsPage.tsx     섹터 목록과 상세, 보유·관심종목
-      SectorDonut.tsx     ETF와 시총 미확인 종목을 포함한 섹터 구성
+      SectorHoldings.tsx  보유 비중 도넛, 보유 종목 표와 관심종목 목록
       SectorComparison.tsx 비교 요청과 비중 막대 공통 컴포넌트
+      BenchmarkComparison.tsx 시가총액과 등록한 ETF별 보유 비중 비교 탭
       MarketCapComparison.tsx 시총 비중과 섹터 배정액 비중 비교
-      EtfComparison.tsx   ETF별 상위 구성종목 비교 탭과 관심종목 추가
+      EtfComparison.tsx   ETF 상위 구성종목 비교와 관심종목 추가
       Charts.tsx          차트 공통 컴포넌트 (분할 막대, 목표 미터, 순위 막대)
       Tooltip.tsx         툴팁 Provider와 hover·focus 훅
       StatusBadge.tsx     상태·경고 배지 (아이콘 + 라벨)
@@ -105,7 +106,7 @@ web/
 3. 받은 데이터를 상태(`data`)에 넣고 화면 전체를 그립니다. 계산(비중·목표 금액·상태·경고)은 모두 서버가 하고, 웹은 표시만 합니다.
 4. 조회 화면에서는 **30초마다 다시 읽습니다**(`POLL_MS`). 브라우저 탭이 보이지 않거나 설정 화면을 열고 있을 때는 건너뜁니다.
    헤더의 '새로고침' 버튼으로 즉시 다시 읽을 수 있습니다.
-5. 섹터 상세에서는 `sectorMarketCaps`와 선택한 탭의 `sectorEtf`를 독립적으로 조회합니다. 국내 ETF 상품명은 `etfListings`로 한 번에 조회합니다. 설정 검색은 입력이 250ms 동안 멈추면 `etfBenchmarks`를 호출합니다. 화면·ETF·검색어가 바뀌면 이전 요청을 취소합니다.
+5. 섹터 상세에서는 선택한 비교 탭에 따라 `sectorMarketCaps` 또는 `sectorEtf`를 조회합니다. 국내 ETF 상품명은 `etfListings`로 한 번에 조회합니다. 설정 검색은 입력이 250ms 동안 멈추면 `etfBenchmarks`를 호출합니다. 화면·비교 탭·검색어가 바뀌면 이전 조회를 취소합니다.
 
 | 상황 | 화면 |
 |---|---|
@@ -152,10 +153,11 @@ web/
 - `#sectors` 목록과 대시보드의 섹터명을 누르면 `#sectors?view=combined&sector=1` 같은 상세 경로가 열립니다. 개인과 가족 모두 내 섹터 ID를 사용하므로 조회 범위를 전환해도 같은 섹터가 열립니다. 계좌 필터는 같은 범위에서만 적용됩니다.
 - 섹터 상세 상단의 **섹터 기여율 적용** 스위치는 기본적으로 켜져 있습니다. 섹터 탭 안에서는 다른 섹터나 ETF를 선택하거나 데이터를 갱신해도 선택이 유지됩니다. 다른 화면으로 나가거나 브라우저를 새로고침하면 기본값으로 돌아옵니다.
 - 켜면 `summary.sectors[].positions`의 `valueKrw`와 `weight`로 배정액과 비중을 표시합니다. 끄면 `fullHoldings`로 평가액과 목표 대비 상태를 표시하고, 보유 종목 표는 `stocks[].valueKrw`와 `positions[].fullWeight`를 사용합니다. 관심종목은 같은 섹터에 배정된 `held: false` 종목입니다.
-- **섹터 내 보유 비중** 도넛은 보유 종목 표와 같은 데이터를 사용하므로 시총 조회가 늦거나 실패해도 ETF를 포함한 전체 구성을 보여 줍니다. 시총 비교 왼쪽에 배치하고 화면 폭이 980px 이하면 위에 배치합니다.
+- **보유 종목** 카드에서 도넛을 표 위에 배치합니다. 시총 조회가 늦거나 실패해도 ETF를 포함한 전체 구성을 볼 수 있습니다. 넓은 화면에서는 보유 종목과 관심종목 카드의 너비를 3 대 2로 배분하고, 화면 폭이 980px 이하면 관심종목을 보유 종목 카드 아래에 배치합니다. **보유 비중 비교**는 두 카드 아래에서 전체 너비를 사용합니다.
+- **보유 비중 비교**는 항상 첫 탭인 **시가총액**으로 열리고, 등록한 벤치마크 ETF가 그 뒤에 표시됩니다. 좌우 방향키와 Home·End 키로 탭을 전환할 수 있습니다. ETF를 보고 돌아와도 시가총액 정렬 순서가 유지됩니다.
 - 시총 비교에는 시총을 확인한 보유 기업만 포함하고 ETF 비교에는 섹터의 모든 보유 종목을 포함합니다. 두 기준의 값을 한 번에 받아 스위치를 바꾸면 추가 조회 없이 금액, 비중, 시총 반영률, 차이, 배수와 정렬을 함께 전환합니다. [비중 계산과 자료 누락 처리](../docs/graphql.md#sectormarketcaps)
 - 설정 → 자산배분에서 섹터명 아래 **벤치마크 ETF**를 누르면 해당 섹터의 검색창으로 이동합니다. 등록·제거는 섹터 초안에 반영됩니다. **섹터 저장**으로 변경을 확정하고 **되돌리기**로 취소합니다.
-- ETF 탭은 좌우 방향키와 Home·End 키로 전환할 수 있습니다. 아직 등록되지 않은 종목을 **+ 관심종목**으로 바로 저장하면 보유·관심 목록과 비교 결과를 다시 읽습니다. 개인 화면에서 가족 전용 분류가 있는 종목을 관심 종목에 추가하면 기존 분류와 목표를 유지합니다.
+- ETF 탭에서 아직 등록되지 않은 종목을 **+ 관심종목**으로 바로 저장하면 보유·관심 목록과 비교 결과를 다시 읽습니다. 개인 화면에서 가족 전용 분류가 있는 종목을 관심 종목에 추가하면 기존 분류와 목표를 유지합니다.
 
 **개인 전략을 만들고 가족과 공유하기**
 
@@ -171,14 +173,14 @@ HTML로 바꾸지 않고 React 요소로 만들기 때문에 메모에 HTML이 �
 
 ## 6. 차트 컴포넌트
 
-[Charts.tsx](src/components/Charts.tsx), [SectorDonut.tsx](src/components/SectorDonut.tsx), [SectorComparison.tsx](src/components/SectorComparison.tsx)에서 HTML, SVG와 CSS로 차트를 그립니다. 차트마다 같은 값을 표나 숫자로도 볼 수 있게 해 두었습니다.
+[Charts.tsx](src/components/Charts.tsx), [SectorHoldings.tsx](src/components/SectorHoldings.tsx), [SectorComparison.tsx](src/components/SectorComparison.tsx)에서 HTML, SVG와 CSS로 차트를 그립니다. 차트마다 같은 값을 표나 숫자로도 볼 수 있게 해 두었습니다.
 
 | 컴포넌트 | 쓰는 곳 | 규칙 |
 |---|---|---|
 | `SegmentedBar` + `SegmentLegend` | 자산군 현재/목표 | 하나의 전체를 나눈 막대(높이 28px). 조각 사이 2px 간격, 모서리 4px. 0인 조각은 그리지 않음. 비중 라벨은 조각 안에 들어갈 때만 표시(폭 추정: 글자 수 × 7.4 + 16px) |
 | `TargetMeterList` + `MeterLegend` | 섹터, 섹터 그룹 | 행마다 현재 막대(14px, 끝만 둥글게) + 목표 눈금(검정 2px) + 점검 상한 눈금(빨강). **한 목록의 모든 행이 같은 척도**를 쓰도록 축 최댓값을 공통으로 계산(`niceMax`)하고 수치 열 폭을 236px로 고정 |
 | `WeightComparison` | 섹터 시총·ETF 비교 | 선택한 보유 비중과 시총·ETF 비중에 같은 척도를 사용하고 차이(%p)를 표시 |
-| `SectorDonut` | 섹터 내 보유 비중 | 반올림 전 비중으로 조각을 그립니다. 조각이나 범례를 선택하면 종목별 비중과 금액이 표시되고, 같은 항목을 다시 선택하면 고정이 풀립니다. |
+| `SectorHoldings` | 섹터 내 보유 비중 | 반올림 전 비중으로 도넛을 그립니다. 조각이나 표의 종목명을 선택하면 해당 종목의 비중과 금액이 표시되고, 같은 항목을 다시 선택하면 고정이 풀립니다. |
 | `RankedBars` | 상위 종목, 보조 노출 | 단일 색 막대, 값 라벨은 막대 끝(오른쪽 64px 확보). 선택적으로 기준선(예: 단일 종목 한도 30%) |
 
 - **툴팁**: [Tooltip.tsx](src/components/Tooltip.tsx)의 `TooltipProvider`가 화면에 툴팁 하나를 두고, `useTip()`이 마크에 붙일 props를 만듭니다.
