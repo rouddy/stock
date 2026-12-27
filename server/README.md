@@ -68,7 +68,7 @@ stock-portfolio [명령] [옵션]
 | `mcp` | MCP stdio 서버 실행. stdin이 닫히면 종료 | stdout에는 MCP 메시지만, 로그는 stderr |
 | `seed` | 예제 문서(2026-11-06 기준) 데이터 입력. **데이터가 있으면 거부** | 완료 메시지(종목 수) |
 | `seed --force` | 종목·계좌·섹터·그룹·변경 이력·추가 자산군·추가 환율을 지우고 다시 입력 | 같음 |
-| `import <path..>` | 증권사 엑셀(.xlsx) 파일/디렉터리에서 보유종목 가져오기 (동일 계좌 완전 덮어쓰기) | 계좌별 가져오기 결과 요약 |
+| `import <path..>` | 증권사 잔고 파일(.xlsx, .xls, .csv) 또는 디렉터리에서 보유종목 가져오기 (동일 계좌 완전 덮어쓰기) | 계좌별 가져오기 결과 요약 |
 | `schema` | GraphQL 스키마(SDL) 출력. DB에 접근하지 않음 | SDL |
 | `help`, `-h`, `--help` | 사용법 출력 | 사용법 |
 
@@ -268,7 +268,7 @@ flowchart LR
 | `DELETE` | `/api/holdings`, `/api/holdings/<id>` | `api_delete_holdings`, `api_delete_holding_one` | 보유 잔고 행 삭제 (`stocks` 마스터 행은 유지) |
 | `POST` | `/api/stocks` | `api_upsert_stocks` | 모니터링·목표 종목 추가/수정 (`{"stocks":[...]}`) |
 | `DELETE` | `/api/stocks`, `/api/stocks/<id>` | `api_delete_stocks`, `api_delete_stock_one` | 모니터링 종목 삭제 (보유 주식 0일 때만 성공) |
-| `POST` | `/api/import-xlsx` | `import_xlsx_upload` | 증권사 엑셀(`.xlsx`) multipart 업로드 동기화 (`dry_run`, `allow_new_account`, `valuation_date` 지원) |
+| `POST` | `/api/import-xlsx` | `import_xlsx_upload` | 증권사 잔고 파일(`.xlsx`, `.xls`, `.csv`) multipart 업로드 동기화 (`dry_run`, `allow_new_account`, `valuation_date` 지원) |
 | `GET`, `POST`, `DELETE` | `/api/auth/mcp-token` | 상태 조회, 발급·교체, 폐기 | 개인 전용이 기본값. `POST /api/auth/mcp-token?family_read=true`로 해당 토큰에 가족 조회 허용 |
 | `GET` | `/api/auth/session` | `session` | 로그인 사용자, 가족 구성원, 받은 초대, 관리자가 보낸 초대 |
 | `POST` | `/api/family/invitations` | `invite` | 관리자가 `{"email":"member@example.com"}`으로 7일간 유효한 초대 생성 |
@@ -295,7 +295,9 @@ flowchart LR
 
 정적 파일 서버는 rank 10이라 `/api/*`, `/mcp` 라우트가 먼저 매칭됩니다.
 
-`POST /api/import-xlsx`의 계좌 동기화 시각은 파일명에 있는 `YYYY-MM-DD` 날짜의 한국 시간 자정과 엑셀 문서의 생성 시각 순으로 확인합니다. 둘 다 확인할 수 없으면 서버가 업로드를 받은 시각을 사용합니다. 파일에 포함된 계좌 중 하나라도 마지막 동기화 시각이 업로드 기준 시각보다 최신이면 파일 전체를 거절합니다. `POST /api/import-xlsx-path`와 CLI의 `import` 명령은 서버가 잔고를 반영한 시각을 기록합니다.
+KB증권은 XLSX와 CSV(CP949 또는 UTF-8), 미래에셋증권은 XLS, 메리츠증권·삼성증권·신한투자증권 및 일반 서식은 XLSX를 지원합니다.
+
+`POST /api/import-xlsx`의 계좌 동기화 시각은 파일명에 있는 `YYYY-MM-DD` 날짜의 한국 시간 자정과 엑셀 문서의 생성 시각 순으로 확인합니다. CSV는 파일명의 날짜를 확인합니다. 기준 시각을 확인할 수 없으면 서버가 업로드를 받은 시각을 사용합니다. 파일에 포함된 계좌 중 하나라도 마지막 동기화 시각이 업로드 기준 시각보다 최신이면 파일 전체를 거절합니다. `POST /api/import-xlsx-path`와 CLI의 `import` 명령은 서버가 잔고를 반영한 시각을 기록합니다.
 
 `POST /api/allocation/sectors`의 `upsert[]`에 `benchmark_etfs`를 지정하면 그 섹터의 비교 탭을 입력 순서대로 교체합니다. 예를 들어 `{"upsert":[{"id":1,"name":"반도체","benchmark_etfs":["SOXX","091160"]}]}`입니다. 코드의 앞뒤 공백 제거와 대문자 변환 후 형식과 중복을 검사합니다. 국내 코드는 첫 글자가 숫자인 영숫자 6자, 미국 코드는 영문자 1~5자입니다. 목록을 생략하면 기존 값이 유지되며 `[]`는 전체 해제입니다. 웹은 검색 결과에서 선택하며 외부 명부의 상품 존재 여부는 조회 시 확인합니다.
 
