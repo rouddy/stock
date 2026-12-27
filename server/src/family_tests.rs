@@ -476,6 +476,12 @@ async fn check_zero_balance_classification(client: &Client) {
         assert_eq!(personal["stocks"][0]["targetWeight"], 15.0);
         assert_eq!(personal["summary"]["holdingCount"], 1);
     }
+
+    // 수량이 경계값에 걸려도 시세 갱신으로 평가액이 생기면 보유분이다.
+    save(client, &viewer, "/api/market-data", json!({"prices":[{"symbol":"DUST","price":1e9}]}), "personal").await;
+    let personal = dashboard(client, &viewer, "personal").await;
+    assert_eq!(personal["stocks"].as_array().unwrap().len(), 2);
+    assert_eq!(personal["summary"]["totalValue"], 1.0);
 }
 
 #[tokio::test]

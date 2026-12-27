@@ -1270,6 +1270,10 @@ pub async fn update_market_data(db: &PortfolioDb, input: MarketDataInput) -> Res
         }
     }
 
+    // 극소 수량도 시세 갱신 후에는 평가액이 보유 기준을 넘을 수 있다.
+    if !updates.is_empty() && stocks.iter().any(|s| s.family_only) {
+        promote_held_stocks(&txn).await?;
+    }
     let valuation_date = model::load_settings(&txn).await?.valuation_date;
     let fx_rates = model::load_fx_rates(&txn).await?;
     txn.commit().await?;
