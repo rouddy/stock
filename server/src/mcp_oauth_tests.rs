@@ -73,6 +73,7 @@ async fn authorize_code(
     id: &str,
     callback: &str,
     approve: bool,
+    family_read: bool,
 ) -> Url {
     let query = form(&[
         ("response_type", "code"),
@@ -121,6 +122,7 @@ async fn authorize_code(
     );
     let prompt = prompt.into_string().await.unwrap();
     assert!(prompt.contains("mcp-member@example.com"));
+    assert!(prompt.contains(r#"name="family_read" value="true""#));
     assert!(prompt.contains(&callback.replace('&', "&amp;")));
     let invalid_consent = client
         .post("/oauth/consent")
@@ -140,15 +142,16 @@ async fn authorize_code(
         .dispatch()
         .await;
     assert_eq!(invalid_origin.status(), Status::Forbidden);
+    let mut consent = vec![("csrf", csrf.as_str()), ("approve", if approve { "true" } else { "false" })];
+    if family_read {
+        consent.push(("family_read", "true"));
+    }
     let approval = client
         .post("/oauth/consent")
         .cookie(member.clone())
         .header(ContentType::Form)
         .header(Header::new("Origin", ISSUER))
-        .body(form(&[
-            ("csrf", &csrf),
-            ("approve", if approve { "true" } else { "false" }),
-        ]))
+        .body(form(&consent))
         .dispatch()
         .await;
     assert_eq!(approval.status(), Status::SeeOther);
@@ -246,13 +249,13 @@ pub(super) async fn check_oauth(client: &Client, owner: Cookie<'static>) {
     );
 
     let member = super::tests::login(client, "mcp-member", "mcp-member@example.com").await;
-    let denied = authorize_code(client, &member, id, REDIRECT, false).await;
+    let denied = authorize_code(client, &member, id, REDIRECT, false, false).await;
     assert!(
         denied
             .query_pairs()
             .any(|(k, v)| k == "error" && v == "access_denied")
     );
-    let approved = authorize_code(client, &member, id, REDIRECT, true).await;
+    let approved = authorize_code(client, &member, id, REDIRECT, true, true).await;
     let params: std::collections::HashMap<_, _> = approved.query_pairs().collect();
     let grant = |resource, verifier| {
         [
@@ -296,7 +299,7 @@ pub(super) async fn check_oauth(client: &Client, owner: Cookie<'static>) {
         .await
         .unwrap();
     let tools = tools["result"]["tools"].as_array().unwrap();
-    assert!(!tools.is_empty());
+    assert!(tools.iter().any(|t| t["name"] == "list_family_positions"));
     assert!(tools.iter().all(
         |tool| tool["securitySchemes"] == json!([{"type": "oauth2", "scopes": ["portfolio"]}])
     ));
@@ -364,6 +367,8 @@ pub(super) async fn check_oauth(client: &Client, owner: Cookie<'static>) {
             .status(),
         Status::Ok
     );
+    let after = rpc(client, Some(rotated_access), "tools/list", json!({})).await.into_json::<Value>().await.unwrap();
+    assert!(after["result"]["tools"].as_array().unwrap().iter().any(|t| t["name"] == "list_family_positions"));
     let replay = post(client, "/oauth/token", &refresh_fields).await;
     assert_eq!(replay.status(), Status::BadRequest);
     assert_eq!(replay.into_json::<Value>().await.unwrap(), json!({"error": "invalid_grant"}));
@@ -375,7 +380,7 @@ pub(super) async fn check_oauth(client: &Client, owner: Cookie<'static>) {
     );
 
     for replay in [true, false] {
-        let approved = authorize_code(client, &member, id, REDIRECT, true).await;
+        let approved = authorize_code(client, &member, id, REDIRECT, true, false).await;
         let code = approved
             .query_pairs()
             .find(|(key, _)| key == "code")
@@ -393,6 +398,9 @@ pub(super) async fn check_oauth(client: &Client, owner: Cookie<'static>) {
         assert_eq!(response.status(), Status::Ok);
         let tokens: Value = response.into_json().await.unwrap();
         let access = tokens["access_token"].as_str().unwrap();
+        let blocked = rpc(client, Some(access), "tools/call", json!({"name":"list_family_positions"}))
+            .await.into_json::<Value>().await.unwrap();
+        assert_eq!(blocked["result"]["isError"], true);
         assert_eq!(
             rpc(client, Some(access), "tools/list", json!({}))
                 .await
@@ -525,7 +533,7 @@ async fn dynamic_callbacks_are_bound_to_client_and_user_consent() {
 
     let member = super::tests::login(&client, "mcp-member", "mcp-member@example.com").await;
     for target in [callback, local_callback] {
-        let approved = authorize_code(&client, &member, id, target, true).await;
+        let approved = authorize_code(&client, &member, id, target, true, false).await;
         let code = approved
             .query_pairs()
             .find(|(key, _)| key == "code")

@@ -185,6 +185,9 @@ export interface Summary {
   sectors: SectorView[]
   sectorTargetSum: number
   unclassifiedEquityValue: number
+  sectorCoverage: number | null
+  unclassifiedValue: number
+  unclassifiedStockCount: number
   sectorGroups: SectorGroupView[]
   owners: OwnerView[]
   accounts: AccountView[]
@@ -364,6 +367,9 @@ const DASHBOARD_QUERY = /* GraphQL */ `
       }
       sectorTargetSum
       unclassifiedEquityValue
+      sectorCoverage
+      unclassifiedValue
+      unclassifiedStockCount
       sectorGroups {
         id
         name
@@ -516,6 +522,7 @@ export interface FamilySession {
   user: User
   members: User[]
   invitations: { id: number; from: string }[]
+  sent_invitations: { id: number; email: string }[]
 }
 export type Session = FamilySession | { user: null; configured: boolean; login_url: string }
 
@@ -537,6 +544,15 @@ async function graphql<T>(view: PortfolioView, query: string, variables?: Record
   if (body.errors?.length) throw new Error(body.errors.map((e) => e.message).join('; '))
   if (!body.data) throw new Error('빈 응답')
   return body.data
+}
+
+export interface StrategySettingsPatch {
+  notes?: string
+  strategy_revised_at?: string | null
+  single_holding_max_weight?: number
+  rebalance_band_pp?: number
+  holding_buy_stop_pp?: number
+  holding_rebalance_pp?: number
 }
 
 export interface AssetClassSavePayload {
@@ -603,7 +619,41 @@ export interface DeleteResult {
   deleted: string[]
 }
 
-async function requestJson<T>(method: 'POST' | 'DELETE', url: string, body: unknown, view?: PortfolioView): Promise<T> {
+export interface FamilyClassification {
+  id: number
+  name: string
+  symbol: string | null
+  asset_class: string
+  sector_allocations: SectorAllocation[]
+  target_weight: number | null
+}
+
+export interface StrategyTemplate {
+  revision: string
+  author: string | null
+  mine: boolean
+  shared_at: string | null
+  strategy: {
+    settings: StrategySettingsPatch
+    asset_classes: AssetClassSavePayload[]
+    sectors: { name: string; target_weight: number; description: string; benchmark_etfs: string[] | null }[]
+    sector_groups: { name: string }[]
+    stocks: { name: string; symbol: string | null; target_weight: number | null; sector_allocations: SectorAllocation[] }[]
+  }
+}
+
+export interface TemplateOptions {
+  include_notes: boolean
+  include_stocks: boolean
+}
+
+export interface StrategyCopyResult {
+  stocks_copied: number
+  stocks_skipped: number
+  warnings: string[]
+}
+
+async function requestJson<T>(method: 'GET' | 'POST' | 'DELETE', url: string, body?: unknown, view?: PortfolioView): Promise<T> {
   const res = await portfolioFetch(url, {
     method,
     headers: { 'Content-Type': 'application/json', Accept: 'application/json', ...(view && { 'X-Portfolio-View': view }) },
@@ -613,7 +663,7 @@ async function requestJson<T>(method: 'POST' | 'DELETE', url: string, body: unkn
     const text = await res.text()
     throw new Error(text || `${res.status} ${res.statusText}`)
   }
-  return (await res.json()) as T
+  return res.status === 204 ? undefined as T : await res.json() as T
 }
 
 export const api = {
@@ -667,14 +717,23 @@ export const api = {
   createAccount: (account: AccountCreatePayload) =>
     requestJson<unknown>('POST', '/api/accounts', { accounts: [{ ...account, create_only: true }] }),
   deleteAccount: (id: number) => requestJson<DeleteResult>('DELETE', '/api/accounts', { ids: [id] }),
+  familyClassifications: () => requestJson<FamilyClassification[]>('GET', '/api/allocation/family-classifications'),
+  forgetFamilyClassification: (id: number) => requestJson<void>('DELETE', `/api/allocation/family-classifications/${id}`),
+  strategyTemplates: () => requestJson<StrategyTemplate[]>('GET', '/api/strategy/templates'),
+  shareStrategy: (options: TemplateOptions) => requestJson<void>('POST', '/api/family/strategy', options),
+  unshareStrategy: () => requestJson<void>('DELETE', '/api/family/strategy'),
+  copyStrategy: (revision: string, options: TemplateOptions) =>
+    requestJson<StrategyCopyResult>('POST', '/api/strategy/copy', { revision, ...options }),
+  saveStrategySettings: (patch: StrategySettingsPatch) =>
+    requestJson<unknown>('POST', '/api/strategy/settings', patch),
   saveAssetClasses: (payload: { upsert: AssetClassSavePayload[]; delete: string[] }) =>
     requestJson<SaveAllocationResult>('POST', '/api/allocation/asset-classes', payload),
   saveSectors: (payload: { upsert: SectorSavePayload[]; delete_ids: number[] }) =>
     requestJson<SaveAllocationResult>('POST', '/api/allocation/sectors', payload),
-  saveStocksAllocation: (stocks: StockAllocationPayload[]) =>
-    requestJson<SaveStocksAllocationResult>('POST', '/api/allocation/stocks', { stocks }),
+  saveStocksAllocation: (view: PortfolioView, stocks: StockAllocationPayload[]) =>
+    requestJson<SaveStocksAllocationResult>('POST', '/api/allocation/stocks', { stocks }, view),
   upsertStocks: (stocks: StockUpsertPayload[]) =>
     requestJson<UpsertStocksResult>('POST', '/api/stocks', { stocks }),
-  deleteStocks: (ids: number[]) =>
-    requestJson<DeleteResult>('DELETE', '/api/stocks', { ids }),
+  deleteStocks: (view: PortfolioView, ids: number[]) =>
+    requestJson<DeleteResult>('DELETE', '/api/stocks', { ids }, view),
 }

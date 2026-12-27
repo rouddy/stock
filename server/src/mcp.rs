@@ -24,7 +24,8 @@ const SUPPORTED_PROTOCOL_VERSIONS: &[&str] = &["2025-11-25", "2025-06-18", "2025
 const INSTRUCTIONS: &str = "가족 투자 포트폴리오의 현황을 조회하고, 종목(모니터링·분류·목표)과 자산배분 전략을 관리하는 서버입니다. \
 실제 매매·주문 기능은 없습니다.\n\
 - 금액은 원화(KRW) 환산 기준, 비중은 % 단위(0~100)입니다.\n\
-- 3단계 구조: 자산군(가족 전체 대비 목표) → 주 섹터(주식 위험자산 내부 목표) → 개별 종목 한도 및 목표.\n\
+- 3단계 구조: 자산군(조회 범위 전체 대비 목표) → 주 섹터(주식 위험자산 내부 목표) → 개별 종목 한도 및 목표.\n\
+- 기본 조회와 모든 전략 변경은 본인 원장에 적용됩니다. 내 종목별 수량은 list_my_positions를 사용하세요. quantity_complete가 false이면 확인된 부분만 known_quantity로 보고하세요.\n\
 - 종목(stocks)과 보유 잔고(holdings)의 분리:\n\
   · stocks는 모니터링·분류·목표 비중 관리 단위(1종목 1행)입니다. 보유 종목은 자동으로 stocks에 포함되며, 미보유 관심·목표 종목도 upsert_stocks로 추가할 수 있습니다.\n\
   · delete_stocks는 연결된 보유 주식이 0일 때만 성공합니다(보유 중인 종목은 삭제 불가).\n\
@@ -44,8 +45,16 @@ fn error_response(id: Value, code: i64, message: &str) -> Value {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Transport {
-    Http { oauth: bool },
-    Stdio,
+    Http { oauth: bool, family_read: bool },
+    Stdio { family_read: bool },
+}
+
+impl Transport {
+    fn family_read(self) -> bool {
+        match self {
+            Self::Http { family_read, .. } | Self::Stdio { family_read } => family_read,
+        }
+    }
 }
 
 const LOCAL_XLSX_TOOL: &str = "import_holdings_xlsx";
@@ -111,6 +120,13 @@ fn initialize(params: &Value, transport: Transport) -> Value {
     let version = requested
         .filter(|v| SUPPORTED_PROTOCOL_VERSIONS.contains(v))
         .unwrap_or(SUPPORTED_PROTOCOL_VERSIONS[0]);
+    let mut instructions = INSTRUCTIONS.to_owned();
+    if matches!(transport, Transport::Stdio { .. }) {
+        instructions.push_str("\n- 등록된 계좌의 잔고는 import_holdings_xlsx로 동기화할 수 있습니다. 먼저 dry_run: true로 확인하세요.");
+    }
+    if transport.family_read() {
+        instructions.push_str("\n- 본인을 포함한 가족 전체 수량은 list_family_positions, 내 전략 기준 가족 현황은 get_family_portfolio_summary를 사용하세요. 가족 도구는 읽기 전용입니다.");
+    }
     json!({
         "protocolVersion": version,
         "capabilities": { "tools": { "listChanged": false }, "prompts": { "listChanged": false } },
@@ -119,11 +135,7 @@ fn initialize(params: &Value, transport: Transport) -> Value {
             "title": "가족 포트폴리오",
             "version": env!("CARGO_PKG_VERSION"),
         },
-        "instructions": if transport == Transport::Stdio {
-            format!("{INSTRUCTIONS}\n- 등록된 계좌의 잔고는 import_holdings_xlsx로 동기화할 수 있습니다. 먼저 dry_run: true로 확인하세요.")
-        } else {
-            INSTRUCTIONS.to_owned()
-        },
+        "instructions": instructions,
     })
 }
 
@@ -197,19 +209,6 @@ struct ImportXlsxArgs {
     valuation_date: Option<String>,
 }
 
-/// MCP용 설정 변경 인자 (사실 데이터인 valuation_date는 제외)
-#[derive(Deserialize)]
-struct McpSettingsArgs {
-    title: Option<String>,
-    #[serde(default, deserialize_with = "ops::nullable")]
-    strategy_revised_at: Option<Option<String>>,
-    single_holding_max_weight: Option<f64>,
-    holding_buy_stop_pp: Option<f64>,
-    holding_rebalance_pp: Option<f64>,
-    rebalance_band_pp: Option<f64>,
-    notes: Option<String>,
-}
-
 /// None이면 알 수 없는 도구
 async fn run_tool(db: &PortfolioDb, kb: Option<&Kb>, name: &str, args: Value, transport: Transport) -> Option<Result<Value>> {
     Some(match name {
@@ -233,13 +232,30 @@ async fn run_tool(db: &PortfolioDb, kb: Option<&Kb>, name: &str, args: Value, tr
         }
         "get_portfolio_summary" => get_portfolio_summary(db).await,
         "list_stocks" => list_stocks(db, args).await,
+        "list_family_positions" | "get_family_portfolio_summary" => async {
+            if !transport.family_read() {
+                bail!("이 연결에는 가족 조회 권한이 없습니다. 가족 조회를 허용해 다시 연결하세요");
+            }
+            let (portfolio, count) = crate::family::snapshot(db).await?;
+            if name == "list_family_positions" {
+                positions(&portfolio, args, "family", count)
+            } else {
+                if args != json!({}) {
+                    bail!("가족 요약에는 인자를 지정할 수 없습니다");
+                }
+                Ok(family_summary(&portfolio, count))
+            }
+        }.await,
+        "list_my_positions" => async {
+            positions(&model::load_snapshot(db).await?, args, "personal", 1)
+        }.await,
         "list_holdings" => list_holdings(db, args).await,
         "get_strategy" => get_strategy(db).await,
         "get_sector_change_history" => get_sector_change_history(db, args).await,
         "list_accounts" => list_accounts(db).await,
         "upsert_stocks" => upsert_stocks(db, args).await,
         "delete_stocks" => delete_stocks(db, args).await,
-        LOCAL_XLSX_TOOL if transport == Transport::Stdio => import_holdings_xlsx(db, args).await,
+        LOCAL_XLSX_TOOL if matches!(transport, Transport::Stdio { .. }) => import_holdings_xlsx(db, args).await,
         "upsert_asset_classes" => upsert_asset_classes(db, args).await,
         "upsert_sectors" => upsert_sectors(db, args).await,
         "upsert_sector_groups" => upsert_sector_groups(db, args).await,
@@ -267,6 +283,40 @@ async fn list_stocks(db: &PortfolioDb, args: Value) -> Result<Value> {
         "total_value_krw": total,
         "stocks": views
     }))
+}
+
+/// 가족 도구에 허용한 합산 필드만 내보낸다. 특히 계좌, 소유자, 개별 잔고 ID는 제외한다.
+fn family_summary(portfolio: &model::Portfolio, member_count: usize) -> Value {
+    let s = summary::compute(portfolio);
+    let top: Vec<_> = s.top_holdings.iter().map(|item| json!({
+        "name":item.name, "sector_allocations":item.sector_allocations,
+        "weight":item.weight, "value_krw":item.value_krw,
+    })).collect();
+    json!({
+        "scope":"family", "strategy_basis":"personal", "member_count":member_count,
+        "total_value":s.total_value, "equity_value":s.equity_value,
+        "holding_count":s.holding_count, "held_stock_count":s.stock_count - s.unheld_stock_count,
+        "asset_classes":s.asset_classes, "asset_class_target_sum":s.asset_class_target_sum,
+        "sectors":s.sectors, "sector_groups":s.sector_groups, "sector_target_sum":s.sector_target_sum,
+        "unclassified_equity_value":s.unclassified_equity_value, "unclassified_value":s.unclassified_value,
+        "sector_coverage":s.sector_coverage, "unclassified_stock_count":s.unclassified_stock_count,
+        "top_holdings":top, "alerts":s.alerts,
+    })
+}
+
+fn positions(p: &model::Portfolio, args: Value, scope: &str, member_count: usize) -> Result<Value> {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Filter {
+        symbol: Option<String>,
+    }
+    let filter: Filter = parse(args)?;
+    let symbol = filter.symbol.as_deref().map(str::trim);
+    if symbol == Some("") {
+        bail!("조회할 티커를 입력하세요");
+    }
+    let rows = summary::positions(p, symbol);
+    Ok(json!({ "scope":scope, "member_count":member_count, "count":rows.len(), "positions":rows }))
 }
 
 async fn list_holdings(db: &PortfolioDb, args: Value) -> Result<Value> {
@@ -347,17 +397,7 @@ async fn update_settings(db: &PortfolioDb, args: Value) -> Result<Value> {
     if args.get("valuation_date").is_some() {
         bail!("valuation_date는 사실 데이터이므로 update_settings로 수정할 수 없습니다. 시세·환율 API(/api/market-data) 또는 엑셀 임포트를 사용하세요");
     }
-    let a: McpSettingsArgs = parse(args)?;
-    let input = ops::SettingsInput {
-        title: a.title,
-        valuation_date: None,
-        strategy_revised_at: a.strategy_revised_at,
-        single_holding_max_weight: a.single_holding_max_weight,
-        holding_buy_stop_pp: a.holding_buy_stop_pp,
-        holding_rebalance_pp: a.holding_rebalance_pp,
-        rebalance_band_pp: a.rebalance_band_pp,
-        notes: a.notes,
-    };
+    let input = parse(args)?;
     Ok(json!({ "settings": ops::update_settings(db, input).await? }))
 }
 
@@ -369,6 +409,18 @@ fn read_only() -> Value {
 
 fn write(destructive: bool, idempotent: bool) -> Value {
     json!({ "readOnlyHint": false, "destructiveHint": destructive, "idempotentHint": idempotent, "openWorldHint": false })
+}
+
+fn positions_tool(name: &str, title: &str) -> Value {
+    json!({
+        "name": name,
+        "title": title,
+        "description": format!("{title}. 보유 중인 종목을 계좌별 수량까지 합산해 한 종목당 한 행으로 반환한다. quantity는 합계, my_quantity는 내 수량이다. 수량 누락 시 quantity는 null이고 quantity_complete=false이며 알려진 부분만 known_quantity에 담는다. 계좌번호와 개인 메모는 포함하지 않는다."),
+        "inputSchema": {"type":"object","additionalProperties":false,"properties":{
+            "symbol":{"type":"string","minLength":1,"description":"조회할 종목의 정확한 티커. 생략하면 보유 전 종목"}
+        }},
+        "annotations": read_only(),
+    })
 }
 
 fn tool_definitions(transport: Transport) -> Vec<Value> {
@@ -403,9 +455,10 @@ fn tool_definitions(transport: Transport) -> Vec<Value> {
             "inputSchema":{"type":"object","required":["sector","stocks"],"additionalProperties":false,"properties":plan_properties},"annotations":read_only()}),
         json!({"name":"apply_sector_allocation","title":"승인한 섹터 목표 적용","description":"사용자가 승인한 미리보기와 동일한 sector, stocks, preview_id를 받아 한 트랜잭션으로 반영한다. 미리보기 전제가 바뀌면 새 승인이 필요하다.",
             "inputSchema":{"type":"object","required":["sector","stocks","preview_id"],"additionalProperties":false,"properties":apply_properties},"annotations":write(false,false)}),
+        positions_tool("list_my_positions", "내 보유 종목별 합산 수량 조회"),
         json!({
             "name": "get_portfolio_summary",
-            "title": "포트폴리오 현황 요약",
+            "title": "내 포트폴리오 현황 요약",
             "description": "총 평가액(KRW), 자산군·섹터별 현재 비중과 목표, 섹터 그룹, 미분류 금액, 계좌와 소유자별 금액, 보유·모니터링 종목 수, 보조 노출 태그, 상위 10개 종목, 경고를 반환한다. 섹터 평가액은 각 종목의 섹터 기여 비중만큼 합산한다. gap_value가 양수이면 목표 대비 부족하다. status 값: ok | over | under | over_max.",
             "inputSchema": { "type": "object", "properties": {} },
             "annotations": read_only(),
@@ -428,7 +481,7 @@ fn tool_definitions(transport: Transport) -> Vec<Value> {
         }),
         json!({
             "name": "list_holdings",
-            "title": "계좌별 보유 잔고 목록",
+            "title": "내 계좌별 보유 잔고 목록",
             "description": "실제 보유 잔고를 평가액 내림차순으로 조회한다(계좌별 한 행). 각 행에 종목과 계좌 정보, 평가액, 수량, 가격, 손익, 환율, sector_allocations와 태그를 포함한다. 섹터 필터는 배정된 종목을 선택하고 평가액은 각 보유 행 전체 금액을 반환한다.",
             "inputSchema": {
                 "type": "object",
@@ -447,7 +500,7 @@ fn tool_definitions(transport: Transport) -> Vec<Value> {
         json!({
             "name": "get_strategy",
             "title": "자산배분 전략 조회",
-            "description": "목표 설정을 조회한다: 자산군 목표(가족 전체 대비 %), 주 섹터 목표(주식 위험자산 내부 %, max_weight=점검 상한), 섹터 그룹(합산 목표/상한), 환율, 종목 한도 규칙과 전략 원칙 메모(settings.notes, markdown). 투자 조언 전에 notes의 원칙을 확인할 것.",
+            "description": "목표 설정을 조회한다: 자산군 목표(포트폴리오 전체 대비 %), 주 섹터 목표(주식 위험자산 내부 %, max_weight=점검 상한), 섹터 그룹(합산 목표/상한), 환율, 종목 한도 규칙과 전략 원칙 메모(settings.notes, markdown). 투자 조언 전에 notes의 원칙을 확인할 것.",
             "inputSchema": { "type": "object", "properties": {} },
             "annotations": read_only(),
         }),
@@ -504,7 +557,7 @@ fn tool_definitions(transport: Transport) -> Vec<Value> {
                                         }
                                     }
                                 },
-                                "target_weight": nullable_number("종목 목표 비중 (가족 전체 대비 %, 0~100). 미보유 종목도 목표 금액·부족액 계산에 사용"),
+                                "target_weight": nullable_number("종목 목표 비중 (포트폴리오 전체 대비 %, 0~100). 미보유 종목도 목표 금액·부족액 계산에 사용"),
                                 "exposures": string_array("보조 노출 태그 (예: Cloud Infrastructure). 전달 시 전체 교체"),
                                 "strategy_tags": string_array("전략 태그 (예: Income / Covered Call). 전달 시 전체 교체"),
                                 "note": nullable_string("분류 이유·투자 논리·모니터링 메모"),
@@ -547,7 +600,7 @@ fn tool_definitions(transport: Transport) -> Vec<Value> {
         json!({
             "name": "upsert_asset_classes",
             "title": "자산군 목표 설정",
-            "description": "Level 1 자산군의 목표 비중(가족 전체 대비 %)을 설정하거나 새 자산군을 추가한다. code가 없으면 생성(name 필요). 목표 합계가 100%가 아니면 warnings로 알려준다(저장은 됨). equity는 주 섹터를 가지는 주식 위험자산이다.",
+            "description": "Level 1 자산군의 목표 비중(포트폴리오 전체 대비 %)을 설정하거나 새 자산군을 추가한다. code가 없으면 생성(name 필요). 목표 합계가 100%가 아니면 warnings로 알려준다(저장은 됨). equity는 주 섹터를 가지는 주식 위험자산이다.",
             "inputSchema": {
                 "type": "object",
                 "required": ["asset_classes"],
@@ -653,7 +706,7 @@ fn tool_definitions(transport: Transport) -> Vec<Value> {
                 "properties": {
                     "title": { "type": "string" },
                     "strategy_revised_at": nullable_string("자산배분 전략 개정일 YYYY-MM-DD"),
-                    "single_holding_max_weight": { "type": "number", "minimum": 0, "maximum": 100, "description": "단일 종목 가족 전체 비중 상한(%)" },
+                    "single_holding_max_weight": { "type": "number", "minimum": 0, "maximum": 100, "description": "단일 종목 포트폴리오 전체 비중 상한(%)" },
                     "holding_buy_stop_pp": { "type": "number", "minimum": 0, "maximum": 100, "description": "종목 목표 대비 초과 시 신규 매수 중단 검토 기준(%p)" },
                     "holding_rebalance_pp": { "type": "number", "minimum": 0, "maximum": 100, "description": "종목 목표 대비 초과 시 리밸런싱 검토 기준(%p)" },
                     "rebalance_band_pp": { "type": "number", "minimum": 0, "maximum": 100, "description": "자산군·섹터 기본 허용 범위(%p)" },
@@ -663,7 +716,17 @@ fn tool_definitions(transport: Transport) -> Vec<Value> {
             "annotations": write(false, true),
         }),
     ];
-    if let Transport::Http { oauth } = transport {
+    if transport.family_read() {
+        tools.push(positions_tool("list_family_positions", "본인을 포함한 가족 전체 보유 종목별 합산 수량 조회"));
+        tools.push(json!({
+            "name":"get_family_portfolio_summary",
+            "title":"내 전략 기준 가족 전체 현황 요약",
+            "description":"본인을 포함한 가족 잔고를 원장별 환율로 환산하고 내 자산군·섹터·목표 기준으로 요약한다. 계좌번호, 이메일, 타인의 전략과 메모는 제공하지 않는다.",
+            "inputSchema":{"type":"object","additionalProperties":false,"properties":{}},
+            "annotations":read_only(),
+        }));
+    }
+    if let Transport::Http { oauth, .. } = transport {
         tools.retain(|tool| tool["name"] != LOCAL_XLSX_TOOL);
         if oauth {
             let schemes = json!([{ "type": "oauth2", "scopes": [crate::mcp_oauth::SCOPE] }]);
@@ -680,7 +743,7 @@ fn tool_definitions(transport: Transport) -> Vec<Value> {
 
 /// 표준 입력에서 줄 단위 JSON-RPC 메시지를 읽고 표준 출력으로 응답한다.
 /// stdout에는 MCP 메시지만 써야 하므로 로그는 stderr로 보낸다.
-pub async fn run_stdio(db: &PortfolioDb, kb: &Kb) -> Result<()> {
+pub async fn run_stdio(db: &PortfolioDb, kb: &Kb, family_read: bool) -> Result<()> {
     eprintln!("[stock-portfolio] MCP stdio 서버 시작");
     let mut lines = BufReader::new(tokio::io::stdin()).lines();
     let mut stdout = tokio::io::stdout();
@@ -688,7 +751,7 @@ pub async fn run_stdio(db: &PortfolioDb, kb: &Kb) -> Result<()> {
         if line.trim().is_empty() {
             continue;
         }
-        if let Some(response) = handle_raw(db, Some(kb), &line, Transport::Stdio).await {
+        if let Some(response) = handle_raw(db, Some(kb), &line, Transport::Stdio { family_read }).await {
             stdout.write_all(response.as_bytes()).await?;
             stdout.write_all(b"\n").await?;
             stdout.flush().await?;
@@ -703,7 +766,7 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     async fn rpc(db: &PortfolioDb, req: Value) -> Value {
-        let raw = handle_raw(db, None, &req.to_string(), Transport::Stdio).await.expect("응답 필요");
+        let raw = handle_raw(db, None, &req.to_string(), Transport::Stdio { family_read: false }).await.expect("응답 필요");
         serde_json::from_str(&raw).unwrap()
     }
 
@@ -723,7 +786,7 @@ mod tests {
 
         let params = json!({"name":"find_sector_etfs","arguments":{"sector":" ai "}});
         let request = |params: Value| json!({"jsonrpc":"2.0","id":3,"method":"prompts/get","params":params});
-        for transport in [Transport::Stdio, Transport::Http { oauth: false }, Transport::Http { oauth: true }] {
+        for transport in [Transport::Stdio { family_read: false }, Transport::Http { oauth: false, family_read: false }, Transport::Http { oauth: true, family_read: true }] {
             let messages = json!([
                 {"jsonrpc":"2.0","id":1,"method":"initialize"},
                 {"jsonrpc":"2.0","id":2,"method":"prompts/list"},
@@ -807,6 +870,40 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn my_positions_aggregate_fractional_quantities_and_flag_missing_units() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = crate::db::connect(&dir.path().join("positions.db")).await.unwrap();
+        upsert_stocks(&db, json!({"stocks":[
+            {"name":"보유","symbol":"AAA","asset_class":"equity","note":"비공개"},
+            {"name":"평가액만","symbol":"BBB","asset_class":"equity"},
+            {"name":"관심","symbol":"CCC","asset_class":"equity"}
+        ]})).await.unwrap();
+        let rows = json!([
+            {"stock_id":1,"quantity":1.25,"price":300},
+            {"stock_id":1,"quantity":0.5,"price":400},
+            {"stock_id":2,"market_value":100},
+            {"stock_id":3,"market_value":0}
+        ]);
+        ops::upsert_holdings(&db, serde_json::from_value(rows).unwrap()).await.unwrap();
+        let query = |args| json!({"jsonrpc":"2.0","id":1,"method":"tools/call",
+            "params":{"name":"list_my_positions","arguments":args}});
+        let value = rpc(&db, query(json!({}))).await;
+        let value: Value = serde_json::from_str(value["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(value["count"], 2);
+        assert_eq!(value["scope"], "personal");
+        assert_eq!(value["positions"][0]["quantity"], 1.75);
+        assert_eq!(value["positions"][0]["my_quantity_complete"], true);
+        assert_eq!(value["positions"][1]["quantity"], Value::Null);
+        assert_eq!(value["positions"][1]["known_quantity"], Value::Null);
+        assert_eq!(value["positions"][1]["quantity_complete"], false);
+        assert!(!value.to_string().contains("비공개"));
+        let filtered = rpc(&db, query(json!({"symbol":"aaa"}))).await;
+        assert!(!filtered.to_string().contains("BBB"));
+        let reject = rpc(&db, query(json!({"user_id":1}))).await;
+        assert_eq!(reject["result"]["isError"], true);
+    }
+
+    #[tokio::test]
     async fn mcp_exposes_only_allowed_tools_and_enforces_stock_delete_and_valuation_date_rules() {
         static CTR: AtomicUsize = AtomicUsize::new(0);
         let n = CTR.fetch_add(1, Ordering::Relaxed);
@@ -823,7 +920,7 @@ mod tests {
             .iter()
             .map(|t| t["name"].as_str().unwrap().to_string())
             .collect();
-        assert_eq!(names.len(), 19);
+        assert_eq!(names.len(), 20);
         for removed in ["upsert_accounts", "delete_accounts", "update_market_data", "upsert_holdings", "delete_holdings"] {
             assert!(!names.contains(&removed.to_string()), "제거되어야 할 도구가 남아 있음: {removed}");
             let res = rpc(
@@ -833,7 +930,7 @@ mod tests {
             .await;
             assert_eq!(res["error"]["code"], -32602);
         }
-        for present in ["list_stocks", "upsert_stocks", "delete_stocks", "import_holdings_xlsx"] {
+        for present in ["list_my_positions", "list_stocks", "upsert_stocks", "delete_stocks", "import_holdings_xlsx"] {
             assert!(names.contains(&present.to_string()), "필수 도구가 없음: {present}");
         }
 

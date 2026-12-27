@@ -110,41 +110,49 @@
   grid-template-columns: repeat(4, minmax(0, 1fr));
   gap: 12px 16px;
 }
-.sector-stats dt, .sector-stock-name small { color: var(--text-secondary); font-size: 12.5px; }
+.sector-stats dt, .sector-stock-name small, .sector-note { color: var(--text-secondary); font-size: 12.5px; }
 .sector-stats dd { font-weight: 600; font-size: 19px; margin: 3px 0 0; overflow-wrap: anywhere; }
 .sector-stats small { display: inline-block; }
-.sector-note { overflow-wrap: anywhere; white-space: pre-line; }
+.sector-note { display: block; margin-top: 4px; overflow-wrap: anywhere; white-space: pre-line; }
 .sector-stock-name { display: flex; flex-direction: column; min-width: 6em; overflow-wrap: anywhere; }
-.sector-stocks table.data td { vertical-align: middle; }
+.sector-holdings table.data td { vertical-align: middle; }
+.sector-watchlist th.num { width: 1%; }
+
+.sector-overview {
+  display: grid;
+  grid-template-columns: minmax(0, 3fr) minmax(0, 2fr);
+  align-items: start;
+  gap: 16px;
+}
 
 @media (max-width: 1080px) {
   .sector-grid, .sector-stats { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+
+@media (max-width: 980px) {
+  .sector-overview { grid-template-columns: minmax(0, 1fr); }
 }
 
 @media (max-width: 760px) {
   .sector-grid { grid-template-columns: minmax(0, 1fr); gap: 12px; }
   .sector-stats dd { font-size: 16px; }
   .sector-description { margin-bottom: 12px; }
-  .sector-stocks table.data :is(th, td) { padding-inline: 4px; }
+  .sector-overview table.data :is(th, td) { padding-inline: 4px; }
   .page-nav .tab-btn { flex: auto; text-align: center; padding-inline: 4px; }
 }
 
 @media (max-width: 480px) {
   .page:has(.sector-grid, .sector-heading) { padding-inline: 12px; }
-  .sector-heading, .sector-tile, .sector-donut, .sector-stocks .card { padding: 14px; }
-  .sector-stocks table.data { font-size: 12px; }
-  .sector-stocks table.data th { font-size: 11px; }
+  .sector-heading, .sector-tile, .sector-overview .card { padding: 14px; }
+  .sector-overview table.data { font-size: 12px; }
+  .sector-overview table.data th { font-size: 11px; }
 }
 
-/* 섹터 전체 구성과 시총을 확인한 기업의 비교를 나란히 표시한다. */
-.sector-overview {
+.sector-holdings-body {
   display: grid;
-  grid-template-columns: minmax(290px, 30%) minmax(0, 1fr);
-  align-items: start;
+  grid-template-columns: minmax(0, 1fr);
   gap: 16px;
 }
-.sector-donut { word-break: keep-all; }
-.sector-donut-body { display: grid; align-items: center; gap: 14px; }
 .sector-donut-ring {
   position: relative;
   width: min(100%, 212px);
@@ -166,57 +174,39 @@
 }
 .sector-donut-center span { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .sector-donut-center strong { color: var(--text-primary); font-size: 19px; }
-.sector-donut-legend {
-  list-style: none;
-  margin: 0;
-  padding: 0;
-  max-height: 288px;
-  overflow-y: auto;
-  scrollbar-width: thin;
-  /* 스크롤할 항목이 남은 쪽에만 그림자를 표시한다. */
-  background:
-    linear-gradient(var(--surface-1) 50%, transparent) top / 100% 28px local,
-    linear-gradient(transparent, var(--surface-1) 50%) bottom / 100% 28px local,
-    linear-gradient(var(--border), transparent) top / 100% 12px scroll,
-    linear-gradient(transparent, var(--border)) bottom / 100% 12px scroll;
-  background-repeat: no-repeat;
-}
-.sector-donut-legend button {
-  display: grid;
-  grid-template-columns: auto minmax(0, 1fr) auto;
+.sector-holding-name {
+  display: inline-flex;
   align-items: center;
-  gap: 9px;
-  width: 100%;
-  min-height: 36px;
-  padding: 6px;
+  gap: 8px;
+  max-width: 100%;
+  padding: 0;
   background: none;
   border: 0;
-  border-radius: 6px;
+  border-radius: 3px;
   font: inherit;
-  font-size: 13px;
-  color: var(--text-primary);
+  color: inherit;
   text-align: left;
   cursor: pointer;
-  overflow-wrap: anywhere;
-  outline-offset: -2px;
 }
-.sector-donut-legend button.active { background: var(--hover); }
-.sector-donut-legend .swatch { margin: 0; border-radius: 50%; }
-
-@media (min-width: 981px) {
-  .sector-overview .weight-comparison li {
-    grid-template-columns: minmax(146px, 1fr) minmax(205px, 1.6fr) 88px 82px;
-    gap: 16px;
-  }
-}
-@media (max-width: 980px) {
-  .sector-overview { grid-template-columns: minmax(0, 1fr); }
-}
-@media (min-width: 580px) and (max-width: 980px) {
-  .sector-donut-body { grid-template-columns: 40% minmax(0, 1fr); }
-}
+.sector-holdings tbody tr.active { background: var(--hover); }
+.sector-holding-name .swatch { flex: none; margin: 0; border-radius: 50%; }
+.sector-holding-name .sector-stock-name { min-width: 4em; }
 
 /* 시총·벤치마크 공통 비교표 */
+.sector-comparison .card-head { flex-direction: row; flex-wrap: wrap; align-items: center; margin-bottom: 8px; }
+.sector-comparison .card-actions { white-space: nowrap; font-size: 13px; }
+.sector-comparison .tabs { flex-wrap: nowrap; overflow-x: auto; scrollbar-width: thin; }
+.sector-comparison .tab-btn {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: none;
+  max-width: 100%;
+  margin-bottom: 0;
+  outline-offset: -2px;
+}
+.etf-tab-name { overflow: hidden; text-overflow: ellipsis; max-width: 12em; }
+.comparison-basis { margin: 12px 0; }
 .coverage-line, .sector-error {
   display: flex;
   align-items: center;
@@ -233,9 +223,9 @@
 .weight-comparison { list-style: none; padding: 0; margin: 0; font-size: 13px; }
 .weight-comparison li {
   display: grid;
-  grid-template-columns: minmax(155px, 1fr) minmax(220px, 1.7fr) 100px 128px;
+  grid-template-columns: minmax(146px, 1fr) minmax(205px, 1.6fr) 88px 104px;
   align-items: center;
-  gap: 24px;
+  gap: 12px;
   padding: 12px 0;
   border-top: 1px solid var(--grid);
 }
@@ -315,14 +305,9 @@
   .benchmark-fields { grid-template-columns: minmax(0, 1fr); }
 }
 
-.etf-comparison .card-actions { white-space: nowrap; font-size: 13px; }
-.etf-comparison .tabs { flex-wrap: nowrap; overflow-x: auto; scrollbar-width: thin; }
-.etf-comparison .tabs .tab-btn { flex: none; margin-bottom: 0; outline-offset: -2px; }
+/* ETF 구성종목 순위와 관심종목 추가 */
 .etf-loading { min-height: min(55vh, 480px); }
 .etf-dates > * { white-space: nowrap; }
-.etf-comparison .tab-btn { display: flex; align-items: center; gap: 6px; max-width: 100%; }
-.etf-tab-name { overflow: hidden; text-overflow: ellipsis; max-width: 12em; }
-.etf-comparison [role="tabpanel"] { padding-top: 16px; }
 .etf-comparison .coverage-line { margin-bottom: 4px; }
 .etf-coverage { margin-bottom: 12px; }
 .etf-comparison .comparison-name { display: grid; grid-template-columns: 1.6em minmax(0, 1fr); align-items: center; column-gap: 10px; }

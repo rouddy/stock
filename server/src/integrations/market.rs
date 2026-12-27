@@ -761,6 +761,9 @@ async fn save_quotes(
         }
     }
     if count > 0 {
+        if stocks.iter().any(|s| s.family_only) {
+            ops::promote_held_stocks(&txn).await?;
+        }
         settings::ActiveModel {
             portfolio_id: Set(txn.id),
             valuation_date: Set(Some(kst(Utc::now()).format("%Y-%m-%d").to_string())),
@@ -777,6 +780,32 @@ async fn save_quotes(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn quote_promotes_a_family_classification_only_after_valuation_becomes_nonzero() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("portfolio.db");
+        let store = Store::new(crate::db::connect(&path).await?, &path);
+        let db = &store.db;
+        db.conn.execute_raw(db.statement(
+            "INSERT INTO portfolio_stocks (portfolio_id,id,name,symbol,asset_class,family_only)
+             VALUES (?,1,'테스트','123456','equity',TRUE)"
+        )).await?;
+        let stock = QuotedStock::new(1, "123456".into()).unwrap();
+        let prices = [(stock, Price { value: 100.0, source: "test" })];
+        for (quantity, family_only) in [(0.0, true), (1e-9, false)] {
+            ops::upsert_holdings(db, vec![ops::HoldingInput {
+                stock_id: Some(1),
+                quantity: Some(Some(quantity)),
+                market_value: Some(0.0),
+                ..Default::default()
+            }]).await?;
+            assert!(model::load_stock(db, 1).await?.unwrap().family_only);
+            save_quotes(&store, &prices, &HashSet::new()).await?;
+            assert_eq!(model::load_stock(db, 1).await?.unwrap().family_only, family_only);
+        }
+        Ok(())
+    }
 
     #[test]
     fn kb_fx_prioritizes_krw_pairs_and_converts_usd_cross_rates() {

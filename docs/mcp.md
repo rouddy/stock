@@ -17,7 +17,7 @@
 
 - 도구와 [섹터별 ETF 탐색 프롬프트](#find_sector_etfs)를 제공합니다. resources와 sampling은 지원하지 않습니다.
 - **실제 매매·주문 기능은 없습니다.** 포트폴리오 현황 조회와 종목(모니터링·분류·목표)·자산배분 전략 관리, 증권사 엑셀 잔고 동기화를 제공합니다.
-- 읽기 도구 10개와 쓰기 도구 9개가 있습니다. HTTP에서는 로컬 엑셀 파일 임포트를 제외한 8개 쓰기 도구를 제공합니다. 쓰기 도구는 호출 하나가 하나의 DB 트랜잭션이라, 중간에 실패하면 그 호출의 변경이 모두 취소됩니다.
+- 기본 읽기 도구는 11개이고 가족 조회 허용 시 13개입니다. stdio는 쓰기 도구 9개를 제공합니다. HTTP에서는 로컬 엑셀 파일 임포트를 제외한 8개 쓰기 도구를 제공합니다. 쓰기 도구는 호출 하나가 하나의 DB 트랜잭션이라, 중간에 실패하면 그 호출의 변경이 모두 취소됩니다.
 - **사실(원장) 데이터와 전략 데이터의 분리**: 계좌 등록·삭제, 시세·환율·평가 기준일 직접 갱신, 보유 잔고 수량/평가액 직접 수정·삭제는 MCP에서 제공하지 않으며 REST API(`/api/accounts`, `/api/market-data`, `/api/holdings`)로 처리합니다.
 - 세션을 쓰지 않습니다(stateless). 요청마다 독립적으로 처리합니다.
 
@@ -126,7 +126,9 @@ curl -s -H "Authorization: Bearer <token>" -X POST http://127.0.0.1:8000/mcp \
 - **OAuth 2.1**은 Google 로그인과 계정별 연결 승인을 거쳐 토큰을 발급합니다. 서버는 `/.well-known/oauth-protected-resource/mcp`와 `/.well-known/oauth-authorization-server`에서 탐색 정보를 제공하고, 인가 코드 교환 시 PKCE S256과 `/mcp` 리소스 일치를 확인합니다. 액세스 토큰은 최대 1시간, 갱신 토큰은 최초 발급부터 최대 30일 유효합니다. OAuth 클라이언트에서 `/oauth/revoke`로 연결 토큰을 폐기할 수 있습니다.
 - **동적 콜백**을 허용하면 에이전트별 주소를 배포 설정에 추가하는 절차 없이 DCR을 사용할 수 있습니다. 서버는 인가 요청의 콜백을 해당 클라이언트가 등록한 전체 URI와 정확히 비교합니다. 연결 승인 화면에서 에이전트의 콜백 주소와 접근할 stock 계정을 확인하세요.
 - **직접 발급 토큰**은 Google 로그인 후 **설정 → MCP 토큰**에서 발급하고 `Authorization: Bearer <token>`으로 전달합니다. 토큰은 발급 시 한 번 표시되고, 서버에는 해시만 저장합니다. 계정마다 활성 수동 토큰은 하나이며 재발급이나 폐기 후 기존 토큰으로 요청하면 `401`을 반환합니다.
-- HTTP MCP는 토큰 소유자의 원장과 KB 연결을 사용합니다. 가족 통합 화면에서 다른 구성원의 원장을 볼 수 있는 계정도 HTTP MCP에서는 자기 원장만 사용합니다. 기존 공용 토큰을 쓰던 클라이언트는 계정별 토큰으로 교체합니다. 외부망에서 연결할 때는 HTTPS를 사용하세요.
+- HTTP MCP는 토큰 소유자의 원장과 KB 연결을 사용합니다. 웹 드롭다운은 MCP에 영향을 주지 않습니다. 모든 쓰기 도구와 `list_holdings`, `get_portfolio_summary`, `get_strategy`는 항상 개인 범위입니다. 기존 공용 토큰을 쓰던 클라이언트는 계정별 토큰으로 교체합니다. 외부망에서 연결할 때는 HTTPS를 사용하세요.
+- **가족 조회는 연결별 선택 사항입니다.** 수동 토큰은 설정에서 가족 조회를 선택해 발급하거나 재발급합니다. OAuth는 연결 승인 화면에서 선택하며 갱신 시 선택을 유지합니다. 기존 연결의 기본값은 개인 전용입니다. 개인 전용 연결에는 가족 도구가 표시되지 않고 직접 호출해도 `isError: true`를 반환합니다.
+- 관리자가 구성원을 해제하거나 구성원이 탈퇴하면 해당 사용자의 기존 수동 토큰과 OAuth 연결은 개인 전용으로 바뀝니다. 마지막 구성원이 나가면 관리자의 기존 연결도 개인 전용이 됩니다. 각 조회는 요청 시점의 가족 구성원만 포함합니다.
 
 #### 재로그인이 필요할 때 확인할 로그
 
@@ -149,6 +151,7 @@ kubectl -n stock logs deployment/stock -c server --since=24h | rg -F '[mcp-auth]
 - 표준 입력이 닫히면(EOF) 프로세스가 끝납니다.
 - `Rocket.toml`을 현재 디렉터리와 상위 디렉터리에서 찾고, `database_path`는 실행 위치 기준 상대 경로입니다. 클라이언트가 띄우는 프로세스는 작업 디렉터리가 정해져 있지 않으므로 **`--db`에 절대 경로를 주세요.**
 - 모든 원장은 같은 DB를 씁니다. stdio는 기본 원장을 사용하며, `mcp --db <경로 또는 URL> --user <이메일>`로 해당 Google 계정의 원장을 선택할 수 있습니다.
+- stdio에서 가족 조회도 필요하면 `server/`에서 `cargo run -- mcp --user me@example.com --family-read`로 시작합니다. `--family-read`는 `mcp`와 `--user`를 함께 지정할 때만 허용됩니다.
 - 웹 서버와 stdio 프로세스가 같은 SQLite 파일을 동시에 열어도 됩니다. SQLite WAL 모드와 busy_timeout(5초)으로 동시 접근을 처리합니다. 대시보드는 30초마다 다시 읽으므로 stdio로 바꾼 내용도 곧 화면에 반영됩니다.
 
 ## 4. JSON-RPC 처리 규칙
@@ -157,7 +160,7 @@ kubectl -n stock logs deployment/stock -c server --since=24h | rg -F '[mcp-auth]
 |---|---|
 | `initialize` | 프로토콜 버전 협상, `tools`와 `prompts` 기능(각각 `listChanged: false`), `serverInfo`, `instructions`(사용 안내문) 응답 |
 | `ping` | `{}` |
-| `tools/list` | stdio 19개, HTTP 18개 도구의 이름·제목·설명·입력 스키마(JSON Schema)·annotations |
+| `tools/list` | 개인 전용은 stdio 20개·HTTP 19개, 가족 조회 허용 시 stdio 22개·HTTP 21개 도구의 이름·제목·설명·입력 스키마(JSON Schema)·annotations |
 | `tools/call` | 도구 실행 ([6장](#6-도구-레퍼런스)) |
 | `prompts/list` | [`find_sector_etfs`](#find_sector_etfs) 이름·제목·설명과 필수 인자 |
 | `prompts/get` | 원장의 해당 섹터에 맞게 구성한 `messages` 반환 |
@@ -238,7 +241,10 @@ kubectl -n stock logs deployment/stock -c server --since=24h | rg -F '[mcp-auth]
 | [`compare_sector_etf`](#compare_sector_etf) | 읽기 | readOnly, openWorld | 운용사 보유내역과 섹터 내 현재·목표 비중 비교 |
 | [`preview_sector_allocation`](#preview_sector_allocation) | 읽기 | readOnly | 섹터 내부 % 변경안과 전체 자산 기준 환산값 |
 | [`apply_sector_allocation`](#apply_sector_allocation) | 쓰기 | | 승인한 변경안을 재검증 후 일괄 저장 |
-| [`get_portfolio_summary`](#get_portfolio_summary) | 읽기 | readOnly | 현재 상태 전체 계산 결과 |
+| [`list_my_positions`](#list_my_positions) | 읽기 | readOnly | 본인의 종목별 합산 보유 수량 |
+| [`list_family_positions`](#list_family_positions) | 읽기 | readOnly | 가족 조회 허용 시 본인을 포함한 가족 합산 수량 |
+| [`get_family_portfolio_summary`](#get_family_portfolio_summary) | 읽기 | readOnly | 가족 조회 허용 시 본인 전략으로 계산한 가족 현황 |
+| [`get_portfolio_summary`](#get_portfolio_summary) | 읽기 | readOnly | 개인 포트폴리오 현황 |
 | [`list_stocks`](#list_stocks) | 읽기 | readOnly | 모니터링·목표 종목 목록 (보유 + 미보유, 합산 비중·부족액) |
 | [`list_holdings`](#list_holdings) | 읽기 | readOnly | 계좌별 보유 잔고 목록 + 필터 |
 | [`get_strategy`](#get_strategy) | 읽기 | readOnly | 목표 설정, 환율, 규칙, 전략 메모 |
@@ -298,7 +304,7 @@ HTTP MCP에서는 토큰을 발급한 계정의 KB 연결을 사용합니다. �
 {"sector":"전력망","stocks":[{"id":12,"weight_in_sector":60},{"name":"후보 B","symbol":"BBB","weight_in_sector":40}]}
 ```
 
-예를 들어 주식 목표 80%, 전력망 목표 25%에서 위 변경은 가족 전체 목표 12%와 8%가 됩니다. 응답의 `changes[]`에는 각 종목의 변경 전후 전체·섹터 내부 목표가 있으며, `unallocated_weight_in_sector`는 남은 섹터 예산입니다. 사용자에게 변경안과 근거를 보여주고 승인을 받습니다.
+예를 들어 주식 목표 80%, 전력망 목표 25%에서 위 변경은 포트폴리오 전체 목표 12%와 8%가 됩니다. 응답의 `changes[]`에는 각 종목의 변경 전후 전체·섹터 내부 목표가 있으며, `unallocated_weight_in_sector`는 남은 섹터 예산입니다. 사용자에게 변경안과 근거를 보여주고 승인을 받습니다.
 
 위 예시는 두 종목 모두 전력망 기여 비중이 100%인 경우입니다. 기존 종목의 기여 비중이 50%라면 전체 목표는 24%입니다. 전체 종목 목표를 구할 때는 섹터 예산에 내부 목표 비율을 곱하고 해당 종목의 섹터 기여율로 나눕니다. 신규 종목은 해당 섹터에 100% 배정됩니다. `changes[].sector_allocations`는 적용되는 종목별 비중이며, `other_sectors[]`에는 나머지 관련 섹터의 이름, 변경 전후 배정 목표 합계와 섹터 예산이 모두 전체 자산 기준 %로 표시됩니다.
 
@@ -306,21 +312,51 @@ HTTP MCP에서는 토큰을 발급한 계정의 KB 연결을 사용합니다. �
 
 승인받은 미리보기 입력에 응답의 `preview_id`를 추가해 호출합니다. 서버는 현재 DB를 기준으로 변경안을 다시 계산하고 일치하는 변경만 하나의 트랜잭션으로 반영합니다. 성공 결과에는 `saved_ids[]`와 `warnings[]`가 추가됩니다. 예산·대상·기존 목표가 바뀌어 변경안이 달라지면 다시 미리보기 후 승인을 받습니다. 사용자 확인은 MCP 호스트가 담당하며 `preview_id`는 변경안 일치 검사에 사용합니다. 관심 등록만 승인한 경우에는 목표를 생략한 `upsert_stocks`를 호출합니다.
 
+### list_my_positions
+
+기본 연결에서 내 원장의 보유 수량을 종목당 한 행으로 조회합니다. 계좌별 내역에는 [`list_holdings`](#list_holdings)를 사용합니다. 두 수량 도구 모두 `{}` 또는 `{"symbol":"AAA"}`를 받습니다. 티커는 대소문자를 구분하지 않고 전체 문자열을 비교합니다. 사용자 ID와 가족 ID는 받지 않습니다.
+
+### list_family_positions
+
+가족 조회를 허용한 연결에서 본인과 현재 가족의 수량을 합칩니다. 같은 티커끼리 합산하고 양쪽 모두 티커가 없을 때만 이름을 비교합니다. 보유하지 않은 관심 종목은 제외합니다. 계좌번호, 개별 소유자와 분류 메모를 반환하지 않습니다.
+
+```json
+{
+  "scope": "family",
+  "member_count": 2,
+  "count": 2,
+  "positions": [
+    {"name":"공통 종목","symbol":"AAA","quantity":3.75,"quantity_complete":true,"known_quantity":3.75,"my_quantity":2.25,"my_quantity_complete":true},
+    {"name":"일부 수량 누락","symbol":"BBB","quantity":null,"quantity_complete":false,"known_quantity":3,"my_quantity":3,"my_quantity_complete":true}
+  ]
+}
+```
+
+- `scope`는 `personal` 또는 `family`이고, `member_count`는 본인을 포함한 조회 인원수입니다. `count`는 필터를 적용한 종목 수입니다.
+- `quantity`는 전체 합계입니다. 평가액만 있는 보유 행이 섞이면 `quantity_complete=false`와 `quantity=null`을 반환합니다. 이때 `known_quantity`는 확인된 부분의 합계이고 전혀 알 수 없으면 `null`입니다.
+- `my_quantity`는 본인 보유량입니다. 본인이 보유하지 않으면 0이며, 본인 수량이 일부라도 누락되면 `null`과 `my_quantity_complete=false`를 반환합니다.
+
+### get_family_portfolio_summary
+
+인자는 `{}`입니다. `scope="family"`, `strategy_basis="personal"`, `member_count`와 함께 합산 평가액, 보유 행 수, 보유 종목 수(`held_stock_count`), 자산군·섹터·그룹, 분류 현황, 상위 종목과 경고를 반환합니다. 각 원장의 환율로 원화 환산 후 요청자의 분류와 목표 비중을 적용합니다. 계좌별 잔고, 소유자별 표, 원칙 본문, 다른 구성원의 전략은 제공하지 않습니다.
+
 ### get_portfolio_summary
 
-현재 포트폴리오 상태를 계산해 돌려줍니다. 인자는 없습니다.
+내 포트폴리오 상태를 계산해 돌려줍니다. 인자는 없습니다.
 
 | 필드 | 설명 |
 |---|---|
 | `settings` | 설정·한도 규칙·전략 메모 ([update_settings](#update_settings) 참고) |
 | `fx_rates[]` | `currency`, `rate`(1 단위당 KRW), `updated_at` |
-| `total_value` / `equity_value` | 가족 전체 / 주식 위험자산 원화 평가액 |
+| `total_value` / `equity_value` | 포트폴리오 전체 / 주식 위험자산 원화 평가액 |
 | `holding_count` | 계좌별 보유 행 수 (같은 종목을 여러 계좌에 나눠 보유하면 계좌마다 1개) |
 | `stock_count` / `unheld_stock_count` | 전체 모니터링 종목 수 / 미보유 모니터링 종목 수 |
 | `asset_classes[]` | 자산군별 현재 vs 목표 (아래) |
 | `asset_class_target_sum` / `sector_target_sum` | 목표 비중 합계 (100이 아니면 `config` 경고) |
 | `sectors[]` | 섹터별 현재 vs 목표 (아래) |
 | `unclassified_equity_value` | 종목별로 섹터에 배정되지 않은 평가액 합계 |
+| `sector_coverage` | 주식 평가액 중 섹터에 배정된 비율(%). 주식 평가액이 없으면 `null` |
+| `unclassified_value` / `unclassified_stock_count` | 대응 자산군이 없는 금액과 주식 미배정 금액의 합, 해당 보유 종목 수 |
 | `sector_groups[]` | 섹터 그룹 합산 점검 (아래) |
 | `owners[]` | `owner`, `value`, `weight` — 소유자별 합계 |
 | `accounts[]` | 계좌별 합계 — [list_accounts](#list_accounts)의 `accounts[]`와 같음 |
@@ -334,8 +370,8 @@ HTTP MCP에서는 토큰을 발급한 계정의 KB 연결을 사용합니다. �
 | 필드 | 설명 |
 |---|---|
 | `code`, `name` | 자산군 코드와 이름 |
-| `current_value`, `current_weight` | 현재 금액, 가족 전체 대비 비중 |
-| `target_weight`, `target_value` | 목표 비중, 목표 금액(= 가족 전체 × 목표 비중) |
+| `current_value`, `current_weight` | 현재 금액, 포트폴리오 전체 대비 비중 |
+| `target_weight`, `target_value` | 목표 비중, 목표 금액(= 포트폴리오 전체 × 목표 비중) |
 | `gap_value`, `diff_pp` | 목표까지 남은 금액, 비중 차이 |
 | `tolerance_pp`, `status` | 적용된 허용 범위, 상태 |
 
@@ -345,10 +381,10 @@ HTTP MCP에서는 토큰을 발급한 계정의 KB 연결을 사용합니다. �
 |---|---|
 | `id`, `name`, `description` | 섹터 정보 |
 | `current_value` | 종목별 원화 평가액에 해당 섹터 기여율을 곱한 뒤 합산한 금액 |
-| `weight_in_equity` / `weight_in_total` | 위험자산 내 비중 / 가족 전체 대비 비중 |
+| `weight_in_equity` / `weight_in_total` | 위험자산 내 비중 / 포트폴리오 전체 대비 비중 |
 | `target_weight` | 위험자산 내 목표(%) |
-| `target_weight_in_total` | 가족 전체 기준 목표(%) = 위험자산 목표 × 섹터 목표 |
-| `target_value`, `gap_value`, `diff_pp` | 목표 금액(= 가족 전체 × 위험자산 목표 × 섹터 목표), 목표까지 금액, 비중 차이 |
+| `target_weight_in_total` | 포트폴리오 전체 기준 목표(%) = 위험자산 목표 × 섹터 목표 |
+| `target_value`, `gap_value`, `diff_pp` | 목표 금액(= 포트폴리오 전체 × 위험자산 목표 × 섹터 목표), 목표까지 금액, 비중 차이 |
 | `max_weight`, `tolerance_pp`, `status` | 점검 상한, 허용 범위, 상태 |
 | `holdings[]` | 이 섹터에 평가액을 배정하는 보유 종목 이름 (여러 계좌에 있어도 한 번만) |
 
@@ -370,7 +406,7 @@ HTTP MCP에서는 토큰을 발급한 계정의 KB 연결을 사용합니다. �
   ],
   "alerts": [
     { "level": "critical", "scope": "holding", "subject": "NVIDIA",
-      "message": "NVIDIA 가족 전체 비중 37.46% — 단일 종목 한도 30% 초과, 신규 매수 제한 검토" }
+      "message": "NVIDIA 포트폴리오 전체 비중 37.46% — 단일 종목 한도 30% 초과, 신규 매수 제한 검토" }
   ]
 }
 ```
@@ -396,7 +432,7 @@ HTTP MCP에서는 토큰을 발급한 계정의 KB 연결을 사용합니다. �
 | `asset_class`, `asset_class_name` | 자산군 코드와 이름 |
 | `sector_allocations[]`, `sector` | 섹터별 `{sector, weight}` 목록. `weight`는 종목 내 %. 호환 필드 `sector`는 비중이 가장 큰 섹터 이름이며 미배정이면 null |
 | `held`, `holding_count`, `holding_ids[]`, `accounts[]` | 보유 여부, 보유 행 수(0이면 `delete_stocks` 가능), 연결된 보유 id 목록, 보유 계좌 표시 이름 |
-| `value_krw`, `weight`, `weight_in_equity` | 계좌 합산 원화 평가액(미보유면 0), 가족 전체 비중, 위험자산 내 비중 |
+| `value_krw`, `weight`, `weight_in_equity` | 계좌 합산 원화 평가액(미보유면 0), 포트폴리오 전체 비중, 위험자산 내 비중 |
 | `target_weight`, `target_value`, `gap_value`, `diff_pp`, `status` | 종목 목표 비중·목표 금액·부족액(양수=부족)·비중 차이·상태 |
 | `exposures[]`, `strategy_tags[]` | 보조 노출, 전략 태그 |
 | `updated_at` | 마지막 수정 시각(UTC) |
@@ -427,7 +463,7 @@ HTTP MCP에서는 토큰을 발급한 계정의 KB 연결을 사용합니다. �
 | `sector_allocations[]`, `sector` | 소속 종목의 섹터별 `{sector, weight}` 목록과 호환 필드(최대 비중 섹터) |
 | `currency`, `quantity`, `price`, `market_value` | 보유 통화 기준 값 (`quantity`·`price`는 없을 수 있음) |
 | `fx_rate`, `value_krw` | 적용 환율, 원화 평가액 |
-| `weight`, `weight_in_equity` | 가족 전체 대비, 위험자산 내 비중 |
+| `weight`, `weight_in_equity` | 포트폴리오 전체 대비, 위험자산 내 비중 |
 | `target_weight`, `diff_pp` | 소속 종목의 목표 비중과 합산 비중 대비 차이 (설정한 경우만) |
 | `exposures[]`, `strategy_tags[]` | 보조 노출, 전략 태그 |
 | `cost_basis`, `purchase_amount` | 매입단가, 매입금액 (보유 통화 기준) |
@@ -494,7 +530,7 @@ HTTP MCP에서는 토큰을 발급한 계정의 KB 연결을 사용합니다. �
 | `account_type`, `account_type_name` | 계좌 종류 코드와 이름 (아래 표) |
 | `updated_at` | 마지막 수정 시각(UTC) |
 | `last_synced_at` | 마지막 보유종목 반영 시각 또는 웹에서 가져온 엑셀의 기준 시각 (RFC 3339, UTC). 기록이 없으면 `null` |
-| `holding_count`, `value`, `weight` | 이 계좌의 종목 행 수, 원화 평가액, 가족 전체 대비 비중 |
+| `holding_count`, `value`, `weight` | 이 계좌의 종목 행 수, 원화 평가액, 포트폴리오 전체 대비 비중 |
 
 | `account_type` | 이름 |
 |---|---|
@@ -528,7 +564,7 @@ HTTP MCP에서는 토큰을 발급한 계정의 KB 연결을 사용합니다. �
 | `asset_class` | string | **필수** | 자산군 코드 (`equity`, `cash`, `gold`, `bond` 또는 추가한 코드) |
 | `sector_allocations` | object[] \| null | | `{sector, weight}` 목록으로 전체 교체. `sector`는 등록된 섹터 이름이며 `weight`는 0 초과 100 이하의 % |
 | `sector` | string \| null | | 호환 입력. 섹터 한 곳에 100% 배정하며 `sector_allocations`와 함께 보낼 수 없음 |
-| `target_weight` | number \| null | | 종목 목표 비중(가족 전체 대비 %, 0~100). 미보유 종목도 목표 금액·부족액(`gap_value`) 계산에 사용 |
+| `target_weight` | number \| null | | 종목 목표 비중(포트폴리오 전체 대비 %, 0~100). 미보유 종목도 목표 금액·부족액(`gap_value`) 계산에 사용 |
 | `exposures` | string[] | | 보조 노출 태그. **보내면 전체 교체** (공백 제거, 중복 제거) |
 | `strategy_tags` | string[] | | 전략 태그. 보내면 전체 교체 |
 | `note` | string \| null | | 분류 이유·투자 논리·모니터링 메모 |
@@ -573,7 +609,7 @@ Level 1 자산군의 목표를 설정하거나 새 자산군을 추가합니다.
 |---|---|---|
 | `code` | string | **필수**. 영문 소문자·숫자·`_` (기존: `equity`, `cash`, `gold`, `bond`) |
 | `name` | string | 표시 이름. 새 자산군이면 필수 |
-| `target_weight` | number | 가족 전체 대비 목표 (0~100) |
+| `target_weight` | number | 포트폴리오 전체 대비 목표 (0~100) |
 | `tolerance_pp` | number \| null | 허용 범위(%p). `null`이면 `settings.rebalance_band_pp` 사용 |
 | `sort_order` | integer | 표시 순서 (새 자산군 기본값: 맨 뒤) |
 
@@ -652,7 +688,7 @@ Level 2 섹터의 목표(주식 위험자산 내부 %)·점검 상한·설명을
 |---|---|---|
 | `title` | string | 포트폴리오 제목 |
 | `strategy_revised_at` | string \| null | 자산배분 전략 개정일 `YYYY-MM-DD` |
-| `single_holding_max_weight` | number | 단일 종목 가족 전체 비중 상한(%, 기본 30) |
+| `single_holding_max_weight` | number | 단일 종목 포트폴리오 전체 비중 상한(%, 기본 30) |
 | `holding_buy_stop_pp` | number | 종목 목표 대비 이만큼 넘으면 신규 매수 중단 검토(%p, 기본 3) |
 | `holding_rebalance_pp` | number | 종목 목표 대비 이만큼 넘으면 리밸런싱 검토(%p, 기본 5) |
 | `rebalance_band_pp` | number | 자산군·섹터·그룹 기본 허용 범위(%p, 기본 5) |

@@ -1,17 +1,9 @@
 import { useCallback, useState } from 'react'
-import { api, type PortfolioView, type SectorView, type StockView } from '../api'
+import { api } from '../api'
 import { fmtKrw, fmtKrwCompact, fmtMultiple, fmtPct } from '../format'
-import { Card } from './Cards'
-import { HoldingAmount, RequestError, useSectorQuery, WeightComparison } from './SectorComparison'
+import { type ComparisonProps, HoldingAmount, RequestError, useSectorQuery, WeightComparison } from './SectorComparison'
 
-interface Props {
-  view: PortfolioView
-  sector: SectorView
-  stocks: Map<number, StockView>
-  applyContribution: boolean
-}
-
-function MarketCapRows({ view, sector, stocks, applyContribution }: Props) {
+function MarketCapRows({ view, sector, stocks, applyContribution }: ComparisonProps) {
   const [order, setOrder] = useState('high')
   const read = useCallback((signal: AbortSignal) => api.sectorMarketCaps(view, sector.id, signal), [view, sector.id])
   const { result, error, retry } = useSectorQuery(read, sector)
@@ -75,11 +67,8 @@ function MarketCapRows({ view, sector, stocks, applyContribution }: Props) {
   </>
 }
 
-export function MarketCapComparison(props: Props) {
-  return <Card className="sector-comparison" title="시가총액 대비 보유 비중"
-    sub={`시총을 확인한 기업끼리 시가총액과 ${props.applyContribution ? '섹터 배정액' : '전체 보유액'}을 각각 100%로 환산합니다.`}>
-    {props.sector.positions.length === 0
-      ? <p className="empty">보유 종목이 생기면 시가총액 비중과 비교할 수 있습니다.</p>
-      : <MarketCapRows {...props} />}
-  </Card>
+export function MarketCapComparison(props: ComparisonProps) {
+  return props.sector.positions.length === 0
+    ? <p className="empty">보유 종목이 생기면 시가총액 비중과 비교할 수 있습니다.</p>
+    : <MarketCapRows {...props} />
 }

@@ -3,7 +3,7 @@
 //! SeaORM 엔티티(entity/*)를 계산·응답에 쓰기 좋은 형태로 바꾼다.
 //! 같은 구조체를 MCP(JSON, snake_case)와 GraphQL(camelCase) 응답에 함께 쓴다.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use anyhow::{Context, Result};
 use async_graphql::{Enum, SimpleObject};
@@ -18,6 +18,12 @@ use crate::entity::{
 
 pub const EQUITY: &str = "equity";
 pub const SECTOR_WEIGHT_EPSILON: f64 = 1e-8;
+pub const HOLDING_EPSILON: f64 = 1e-9;
+
+/// 수량을 모르는 평가액 잔고와 가격이 없는 수량 잔고도 실제 보유분이다.
+pub fn has_balance(quantity: Option<f64>, market_value: f64) -> bool {
+    market_value.abs() > HOLDING_EPSILON || quantity.is_some_and(|q| q.abs() > HOLDING_EPSILON)
+}
 
 /// 포트폴리오 설정과 한도 규칙
 #[derive(Debug, Clone, Serialize, SimpleObject)]
@@ -28,7 +34,7 @@ pub struct Settings {
     pub valuation_date: Option<String>,
     /// 자산배분 전략 개정일 (YYYY-MM-DD)
     pub strategy_revised_at: Option<String>,
-    /// 단일 종목 가족 전체 비중 상한(%)
+    /// 조회 범위 전체 대비 단일 종목 비중 상한(%)
     pub single_holding_max_weight: f64,
     /// 종목 목표 대비 초과 시 신규 매수 중단 검토(%p)
     pub holding_buy_stop_pp: f64,
@@ -77,7 +83,7 @@ impl From<fx_rate::Model> for FxRate {
 pub struct AssetClass {
     pub code: String,
     pub name: String,
-    /// 가족 전체 대비 목표(%)
+    /// 조회 범위 전체 대비 목표(%)
     pub target_weight: f64,
     /// 허용 범위(%p). 없으면 settings.rebalance_band_pp
     pub tolerance_pp: Option<f64>,
@@ -269,6 +275,7 @@ pub fn unclassified_sector_weight(weights: &SectorWeights) -> f64 {
 /// 종목 마스터 (모니터링 · 분류 · 목표 비중 · 태그 · 메모, 1종목 1행)
 #[derive(Debug, Clone)]
 pub struct Stock {
+    pub family_only: bool,
     pub id: i64,
     pub name: String,
     pub symbol: Option<String>,
@@ -285,6 +292,7 @@ impl From<stock::Model> for Stock {
     fn from(m: stock::Model) -> Self {
         let tags = |raw: &str| serde_json::from_str::<Vec<String>>(raw).unwrap_or_default();
         Self {
+            family_only: m.family_only,
             exposures: tags(&m.exposures),
             strategy_tags: tags(&m.strategy_tags),
             id: m.id,
@@ -556,6 +564,18 @@ pub async fn load_sector_changes<C: ConnectionTrait>(db: &PortfolioDb<C>, stock_
 }
 
 pub async fn load_portfolio<C: ConnectionTrait>(db: &PortfolioDb<C>) -> Result<Portfolio> {
+    let mut portfolio = load_with_classifications(db).await?;
+    // 가족 전용 분류에 연결된 빈 잔고는 원장에 보존하되 개인 계좌별 건수에서도 제외한다.
+    let hidden: HashSet<_> = portfolio.stocks.iter().filter(|s| s.family_only).map(|s| s.id).collect();
+    if !hidden.is_empty() {
+        portfolio.stocks.retain(|s| !s.family_only);
+        portfolio.holdings.retain(|h| !hidden.contains(&h.stock_id));
+    }
+    Ok(portfolio)
+}
+
+/// 가족 잔고 매칭과 잔고 저장 결과 확인을 위해 가족 전용 분류까지 포함한 원장을 읽는다.
+pub(crate) async fn load_with_classifications<C: ConnectionTrait>(db: &PortfolioDb<C>) -> Result<Portfolio> {
     Ok(Portfolio {
         settings: load_settings(db).await?,
         fx_rates: load_fx_rates(db).await?,
