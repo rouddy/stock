@@ -76,8 +76,8 @@ export function HoldingsImport({ onSaved }: { onSaved: () => Promise<void> }) {
   }
 
   return (
-    <Card title="내 계좌 엑셀 가져오기" sub="증권사 잔고 파일(.xlsx)로 내 계좌와 보유 종목을 갱신합니다.">
-      <input ref={fileInputRef} type="file" accept=".xlsx" hidden onChange={handleFileChange} />
+    <Card title="내 계좌 엑셀 가져오기" sub="증권사 잔고 파일로 보유 종목을 갱신합니다. KB증권은 XLSX·CSV, 미래에셋증권은 XLS 형식을 지원합니다.">
+      <input ref={fileInputRef} type="file" accept=".xlsx,.xls,.csv" hidden onChange={handleFileChange} />
       <button type="button" className="button primary" onClick={() => fileInputRef.current?.click()} disabled={importing}>
         {importing ? '엑셀 가져오는 중…' : '엑셀 파일 선택'}
       </button>

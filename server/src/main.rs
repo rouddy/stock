@@ -49,7 +49,7 @@ stock-portfolio — 가족 포트폴리오 비중/목표 관리 서버
   stock-portfolio [serve]          웹 대시보드 + GraphQL API(/api/graphql) + MCP(HTTP /mcp) 서버 실행
   stock-portfolio mcp              MCP stdio 서버 실행 (Claude Desktop/Claude Code 등)
   stock-portfolio seed [--force]   example 문서(2026-11-06 기준) 데이터로 초기화
-  stock-portfolio import <path..>  증권사 엑셀(XLSX) 파일 잔고 가져오기
+  stock-portfolio import <path..>  증권사 잔고 파일 가져오기 (XLSX, XLS, CSV)
   stock-portfolio schema           GraphQL 스키마(SDL) 출력
 
 옵션:
@@ -176,7 +176,7 @@ async fn run(cli: Cli) -> Result<()> {
             let db = config.database_path.connect().await?;
             let store = family::open_cli(&config, db, cli.user.as_deref()).await?;
             if cli.paths.is_empty() {
-                bail!("가져올 엑셀(.xlsx) 파일 경로를 지정하세요.\n예: stock-portfolio import example/KB증권.xlsx\n또는 stock-portfolio import example/*.xlsx");
+                bail!("가져올 잔고 파일(.xlsx, .xls, .csv) 또는 디렉터리 경로를 지정하세요.\n예: stock-portfolio import example/KB증권.csv");
             }
 
             let mut files_to_import = Vec::new();
@@ -184,7 +184,7 @@ async fn run(cli: Cli) -> Result<()> {
                 if p.is_dir() {
                     for entry in std::fs::read_dir(p)? {
                         let path = entry?.path();
-                        if path.extension().and_then(|s| s.to_str()) == Some("xlsx") {
+                        if path.is_file() && xlsx_import::is_import_file(&path) {
                             files_to_import.push(path);
                         }
                     }
@@ -197,7 +197,7 @@ async fn run(cli: Cli) -> Result<()> {
             files_to_import.sort();
 
             if files_to_import.is_empty() {
-                bail!("가져올 .xlsx 파일이 없습니다");
+                bail!("가져올 잔고 파일(.xlsx, .xls, .csv)이 없습니다");
             }
 
             for file in files_to_import {

@@ -582,13 +582,13 @@ fn tool_definitions(transport: Transport) -> Vec<Value> {
         }),
         json!({
             "name": LOCAL_XLSX_TOOL,
-            "title": "증권사 엑셀(XLSX) 잔고 동기화",
-            "description": "증권사에서 내려받은 보유주식 엑셀(.xlsx) 파일(KB증권, 메리츠증권, 미래에셋증권, 삼성증권, 신한투자증권 및 일반 서식)을 파싱하여 이미 등록된 계좌의 보유 잔고를 동기화한다. 파일에 없는 기존 보유 행은 삭제되지만 소속 종목(stocks)의 분류·목표·메모는 유지된다. 새 계좌 자동 생성은 허용되지 않으므로 먼저 list_accounts로 등록된 계좌를 확인해야 한다(미래에셋·신한처럼 파일에 계좌번호가 없으면 account_number 필수). 실제 반영 전에 dry_run: true로 변경 내역을 미리 확인하는 것을 권장한다.",
+            "title": "증권사 잔고 파일 동기화",
+            "description": "증권사 잔고 파일을 읽어 이미 등록된 계좌의 보유 잔고를 동기화한다. KB증권은 XLSX와 CSV, 미래에셋증권은 XLS, 메리츠증권·삼성증권·신한투자증권 및 일반 서식은 XLSX를 지원한다. 파일에 없는 기존 보유 행은 삭제되지만 소속 종목(stocks)의 분류·목표·메모는 유지된다. 새 계좌 자동 생성은 허용되지 않으므로 먼저 list_accounts로 등록된 계좌를 확인해야 한다(미래에셋·신한처럼 파일에 계좌번호가 없으면 account_number 필수). 실제 반영 전에 dry_run: true로 변경 내역을 미리 확인하는 것을 권장한다.",
             "inputSchema": {
                 "type": "object",
                 "required": ["file_path"],
                 "properties": {
-                    "file_path": { "type": "string", "description": "가져올 엑셀(.xlsx) 파일의 경로" },
+                    "file_path": { "type": "string", "description": "가져올 잔고 파일(.xlsx, .xls, .csv)의 경로" },
                     "account_number": { "type": "string", "description": "선택사항. 파일 내에 계좌번호가 없을 때 지정할 등록 계좌번호 (list_accounts 참고)" },
                     "company": { "type": "string", "description": "선택사항. 증권사 이름" },
                     "dry_run": { "type": "boolean", "description": "true이면 DB를 변경하지 않고 신규/갱신/삭제 예정 요약만 반환 (기본 false)" },

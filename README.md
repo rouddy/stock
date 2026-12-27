@@ -96,7 +96,7 @@ claude mcp add --transport http portfolio http://127.0.0.1:8000/mcp --header "Au
 | `list_etf_benchmarks`, `compare_sector_etf` | 국내·미국 상장 ETF 검색, 공개 편입 비중과 섹터의 보유·목표 비중 비교 |
 | `preview_sector_allocation`, `apply_sector_allocation` | 섹터 내부 비중을 전체 목표로 환산하고 승인 후 반영 |
 | `upsert_stocks`, `delete_stocks` | 모니터링·목표 종목 추가/분류/목표 수정, 미보유(보유 0) 종목 삭제 |
-| `import_holdings_xlsx` | stdio에서 증권사 엑셀(`.xlsx`)로 등록 계좌 잔고 자동 동기화 (`dry_run` 지원) |
+| `import_holdings_xlsx` | stdio에서 증권사 잔고 파일(XLSX, XLS, CSV)로 등록 계좌 잔고 자동 동기화 (`dry_run` 지원) |
 | `upsert_asset_classes`, `upsert_sectors`, `upsert_sector_groups`, `delete_strategy_items`, `update_settings` | 목표·규칙 변경 (`valuation_date` 제외) |
 
 stdio 연결, Claude Desktop 설정, 인자·응답 형식, 작업 흐름은 **[docs/mcp.md](docs/mcp.md)** 를 보세요.

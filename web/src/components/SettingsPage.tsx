@@ -1562,7 +1562,7 @@ function StockAllocationEditor({
         {(showAddForm || stocks.length === 0) && feedback}
         {stocks.length === 0 ? (
           <p className="empty">
-            등록된 종목이 없습니다. 위에서 모니터링 종목을 추가하거나 대시보드에서 엑셀(.xlsx)을 가져오세요.
+            등록된 종목이 없습니다. 위에서 모니터링 종목을 추가하거나 대시보드에서 증권사 잔고 파일을 가져오세요.
           </p>
         ) : (
           <>

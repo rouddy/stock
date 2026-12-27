@@ -163,7 +163,7 @@ async fn import_xlsx_upload(
         valuation_date: form.valuation_date.as_deref(),
         fx_rates: fx_rates.as_ref(),
     };
-    // Rocket의 간소화된 이름은 첫 점 앞까지만 남긴다. 원래 이름에서 날짜만 추출한다.
+    // Rocket의 간소화된 이름은 첫 점 앞까지만 남긴다. 원래 이름에서 날짜와 확장자를 확인한다.
     let file_name = form.file.raw_name().map(|name| name.dangerous_unsafe_unsanitized_raw().as_str());
     match crate::xlsx_import::import_bytes(db.inner(), bytes, file_name, uploaded_at, &opts).await {
         Ok(result) => Ok((Status::Ok, to_json_response(&result)?)),

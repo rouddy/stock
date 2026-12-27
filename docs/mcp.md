@@ -252,7 +252,7 @@ kubectl -n stock logs deployment/stock -c server --since=24h | rg -F '[mcp-auth]
 | [`list_accounts`](#list_accounts) | 읽기 | readOnly | 증권 계좌 목록 + 계좌별 평가액 |
 | [`upsert_stocks`](#upsert_stocks) | 쓰기 | idempotent | 모니터링·목표 종목 추가 및 분류·목표·메모 수정 |
 | [`delete_stocks`](#delete_stocks) | 쓰기 | destructive, idempotent | 모니터링 종목 삭제 (**보유 주식 0일 때만 성공**) |
-| [`import_holdings_xlsx`](#import_holdings_xlsx) | 쓰기 | destructive, idempotent | stdio에서 증권사 엑셀(`.xlsx`)로 등록 계좌 잔고 자동 동기화 (`dry_run` 지원) |
+| [`import_holdings_xlsx`](#import_holdings_xlsx) | 쓰기 | destructive, idempotent | stdio에서 증권사 잔고 파일(XLSX, XLS, CSV)로 등록 계좌 잔고 자동 동기화 (`dry_run` 지원) |
 | [`upsert_asset_classes`](#upsert_asset_classes) | 쓰기 | idempotent | 자산군 목표 |
 | [`upsert_sectors`](#upsert_sectors) | 쓰기 | idempotent | 섹터 목표·설명·벤치마크 |
 | [`upsert_sector_groups`](#upsert_sector_groups) | 쓰기 | idempotent | 섹터 합산 점검 그룹 |
@@ -701,12 +701,12 @@ Level 2 섹터의 목표(주식 위험자산 내부 %)·점검 상한·설명을
 
 stdio에서 사용할 수 있습니다. 웹에서는 보유 종목 화면의 엑셀 업로드를 사용합니다.
 
-증권사에서 내려받은 보유주식 내역 엑셀 파일(`.xlsx`) 경로를 읽어 **이미 등록된 계좌**의 보유 잔고를 동기화합니다.
-서식을 자동 감지(KB증권, 메리츠증권, 미래에셋증권, 삼성증권, 신한투자증권 및 일반 서식)하며, **동일 계좌번호 내의 기존 보유 행은 모두 덮어쓰고 파일에 없는 보유 행은 삭제**합니다.
+증권사에서 내려받은 잔고 파일의 경로를 읽어 **이미 등록된 계좌**의 보유 잔고를 동기화합니다.
+서식을 자동 감지합니다. KB증권은 XLSX와 CSV, 미래에셋증권은 XLS, 메리츠증권·삼성증권·신한투자증권 및 일반 서식은 XLSX를 지원합니다. **동일 계좌번호 내의 기존 보유 행은 모두 덮어쓰고 파일에 없는 보유 행은 삭제**합니다.
 
 | 필드 | 타입 | 설명 |
 |---|---|---|
-| `file_path` | string | **필수**. 가져올 `.xlsx` 파일 경로 (서버 로컬 경로) |
+| `file_path` | string | **필수**. 가져올 `.xlsx`, `.xls`, `.csv` 파일의 서버 로컬 경로 |
 | `account_number` | string \| null | 파일 내에 계좌번호가 없을 때(미래에셋·신한 등) 지정할 등록 계좌번호 ([list_accounts](#list_accounts) 참고) |
 | `company` | string \| null | 증권사명 (파일 내 증권사명이 없거나 강제 지정할 때) |
 | `dry_run` | boolean | `true`이면 DB를 커밋하지 않고 신규·갱신·삭제 예정 요약만 반환 (기본 `false`) |

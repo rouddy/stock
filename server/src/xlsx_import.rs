@@ -1,9 +1,9 @@
-//! 증권사별 엑셀(XLSX) 잔고 내역 자동 인식 및 임포트 모듈.
+//! 증권사별 엑셀 및 CSV 잔고 내역 자동 인식 및 임포트 모듈.
 //!
 //! 지원 증권사:
-//! - KB증권 (외화주식, 국내주식, 외화예수금, 원화예수금, CMA 등)
+//! - KB증권 XLSX/CSV (외화주식, 국내주식, 외화예수금, 원화예수금, CMA 등)
 //! - 메리츠증권 (Super365 등 국내/해외 종목코드, 매수금액, 평가손익)
-//! - 미래에셋증권 (해외주식, 소수점주식, CMA/RP)
+//! - 미래에셋증권 XLS (해외주식, 소수점주식, 외화예수금, CMA/RP)
 //! - 삼성증권 (종합, 금현물, 단기채 펀드, 예수금)
 //! - 신한투자증권 (해외주식 종목코드, 환율, 매입단가, 현재가)
 //! - 일반/공통 형식 (열 이름 자동 매핑)
@@ -14,7 +14,7 @@ use std::io::{Cursor, Read, Seek};
 use std::path::Path;
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
-use calamine::{Data, Reader, WorkbookProperties, Xlsx, open_workbook_auto};
+use calamine::{Data, Reader, Sheets, WorkbookProperties, Xls, Xlsx, open_workbook_auto};
 use chrono::{DateTime, FixedOffset, NaiveDate, SecondsFormat, Utc};
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, ConnectionTrait, DatabaseTransaction, EntityTrait,
@@ -185,10 +185,11 @@ pub fn detect_format(headers: &[String]) -> BrokerFormat {
         return BrokerFormat::Meritz;
     }
 
-    // 3. 미래에셋증권: "유형", "종목구분", "보유량", "주문가능"
+    // 3. 미래에셋증권: 새 XLS와 이전 서식을 식별한다.
     if cleaned.iter().any(|h| h == "유형")
-        && cleaned.iter().any(|h| h == "종목구분")
         && cleaned.iter().any(|h| h == "보유량")
+        && (cleaned.iter().any(|h| h == "종목구분")
+            || (cleaned.iter().any(|h| h == "종목번호") && cleaned.iter().any(|h| h == "구분")))
     {
         return BrokerFormat::Mirae;
     }
@@ -578,41 +579,14 @@ fn parse_mirae(
     headers: &[String],
     default_account: Option<&str>,
 ) -> Result<Vec<ParsedAccountData>> {
-    let mut col_type = None;
-    let mut col_name = None;
-    let mut col_qty = None;
-    let mut col_cost = None;
-    let mut col_purchase = None;
-    let mut col_price = None;
-    let mut col_eval = None;
-    let mut col_profit = None;
-    let mut col_return = None;
-
-    for (i, h) in headers.iter().enumerate() {
-        let c = clean_header(h);
-        if c == "유형" {
-            col_type = Some(i);
-        } else if c == "종목명" {
-            col_name = Some(i);
-        } else if c == "보유량" {
-            col_qty = Some(i);
-        } else if c == "평균단가" {
-            col_cost = Some(i);
-        } else if c == "매입금액" {
-            col_purchase = Some(i);
-        } else if c == "현재가" {
-            col_price = Some(i);
-        } else if c == "평가금액" {
-            col_eval = Some(i);
-        } else if c == "평가손익" {
-            col_profit = Some(i);
-        } else if c == "수익률" {
-            col_return = Some(i);
-        }
-    }
-
-    let col_name = col_name.ok_or_else(|| anyhow!("미래에셋증권: 종목명 열을 찾을 수 없습니다"))?;
-    let col_eval = col_eval.ok_or_else(|| anyhow!("미래에셋증권: 평가금액 열을 찾을 수 없습니다"))?;
+    let columns: BTreeMap<_, _> = headers.iter().enumerate().map(|(i, h)| (clean_header(h), i)).collect();
+    let required = |header: &str| {
+        columns.get(header).copied().with_context(|| format!("미래에셋증권: {header} 열을 찾을 수 없습니다"))
+    };
+    let col_type = required("유형")?;
+    let col_code = required("종목번호")?;
+    let col_name = required("종목명")?;
+    let col_eval = required("평가금액")?;
 
     let account_num = default_account.unwrap_or("미래에셋-기본").to_string();
     let mut holdings = Vec::new();
@@ -623,64 +597,48 @@ fn parse_mirae(
             continue;
         }
 
-        let row_type = col_type.map(|c| cell_str(row.get(c))).unwrap_or_default();
-        let qty = col_qty.and_then(|c| cell_f64(row.get(c)));
-        let cost = col_cost.and_then(|c| cell_f64(row.get(c)));
-        let purchase = col_purchase.and_then(|c| cell_f64(row.get(c)));
-        let price = col_price.and_then(|c| cell_f64(row.get(c)));
-        let eval = cell_f64(row.get(col_eval)).unwrap_or(0.0);
-        let profit = col_profit.and_then(|c| cell_f64(row.get(c)));
-        let ret_rate = col_return.and_then(|c| cell_f64(row.get(c)));
+        let row_type = cell_str(row.get(col_type));
+        let code = cell_str(row.get(col_code)).to_ascii_uppercase();
+        let (symbol, currency, asset_class) = match row_type.as_str() {
+            "통화" => (None, normalize_currency(&code).context("미래에셋증권 예수금의 통화 코드 오류")?, "cash"),
+            "원화RP" | "원화예수금" | "예수금" => (None, "KRW".into(), "cash"),
+            _ if row_type.contains("CMA") || name.contains("CMA") => (None, "KRW".into(), "cash"),
+            "해외주식" | "소수해외" if matches!(code.as_str(), "2621" | "2621.T") => {
+                (Some("2621.T".into()), "JPY".into(), "bond")
+            }
+            "해외주식" | "소수해외" if code.ends_with(".T") => (Some(code), "JPY".into(), "equity"),
+            "해외주식" | "소수해외" => ((!code.is_empty()).then_some(code), "USD".into(), "equity"),
+            "주식" | "국내주식" | "소수국내" => {
+                let domestic_code = code.strip_prefix('A').filter(|s| s.len() == 6).unwrap_or(&code);
+                let symbol = if domestic_code.len() == 6 && domestic_code.bytes().all(|c| c.is_ascii_alphanumeric()) {
+                    Some(format!("{domestic_code}.KS"))
+                } else {
+                    (!code.is_empty()).then_some(code)
+                };
+                (symbol, "KRW".into(), "equity")
+            }
+            _ => bail!("미래에셋증권: '{name}' 종목의 잔고 유형 '{row_type}'을(를) 읽을 수 없습니다"),
+        };
 
-        if row_type.contains("CMA") || name.contains("CMA") {
-            holdings.push(ParsedHolding {
-                name,
-                symbol: None,
-                currency: "KRW".into(),
-                quantity: qty,
-                price: Some(1.0),
-                market_value: eval,
-                cost_basis: Some(1.0),
-                purchase_amount: purchase.or(Some(eval)),
-                unrealized_gain: profit.or(Some(0.0)),
-                return_rate: ret_rate.or(Some(0.0)),
-                asset_class: Some("cash".into()),
-                sector_name: None,
-                strategy_tags: Vec::new(),
-            });
-        } else if name.contains("JPY HEDGED") || name.contains("2621") {
-            holdings.push(ParsedHolding {
-                name,
-                symbol: Some("2621.T".into()),
-                currency: "JPY".into(),
-                quantity: qty,
-                price,
-                market_value: eval,
-                cost_basis: cost,
-                purchase_amount: purchase,
-                unrealized_gain: profit,
-                return_rate: ret_rate,
-                asset_class: Some("bond".into()),
-                sector_name: None,
-                strategy_tags: Vec::new(),
-            });
-        } else {
-            holdings.push(ParsedHolding {
-                name,
-                symbol: None,
-                currency: "USD".into(),
-                quantity: qty,
-                price,
-                market_value: eval,
-                cost_basis: cost,
-                purchase_amount: purchase,
-                unrealized_gain: profit,
-                return_rate: ret_rate,
-                asset_class: Some("equity".into()),
-                sector_name: None,
-                strategy_tags: Vec::new(),
-            });
-        }
+        let number = |header| columns.get(header).and_then(|&i| cell_f64(row.get(i)));
+        let market_value = cell_f64(row.get(col_eval)).filter(|value| value.is_finite())
+            .with_context(|| format!("미래에셋증권: '{name}' 종목의 평가금액을 읽을 수 없습니다"))?;
+        let is_cash = asset_class == "cash";
+        holdings.push(ParsedHolding {
+            name,
+            symbol,
+            currency,
+            quantity: number("보유량"),
+            price: if is_cash { Some(1.0) } else { number("현재가") },
+            market_value,
+            cost_basis: if is_cash { Some(1.0) } else { number("평균단가") },
+            purchase_amount: number("매입금액").or(is_cash.then_some(market_value)),
+            unrealized_gain: number("평가손익").or(is_cash.then_some(0.0)),
+            return_rate: number("수익률").or(is_cash.then_some(0.0)),
+            asset_class: Some(asset_class.into()),
+            sector_name: None,
+            strategy_tags: Vec::new(),
+        });
     }
 
     Ok(vec![ParsedAccountData {
@@ -1209,8 +1167,8 @@ fn infer_metadata(
 // ───────────────────────── 통합 파서 진입점 ─────────────────────────
 
 /// 바이트 버퍼 또는 파일로부터 엑셀을 읽어 증권사 형식 인식 및 데이터 파싱
-pub fn parse_xlsx_reader<R: Reader<RS>, RS: Read + Seek>(
-    mut reader: R,
+fn parse_workbook<RS: Read + Seek>(
+    mut reader: Sheets<RS>,
     default_account: Option<&str>,
     default_company: Option<&str>,
     usd_fx: f64,
@@ -1230,6 +1188,12 @@ pub fn parse_xlsx_reader<R: Reader<RS>, RS: Read + Seek>(
     let headers: Vec<String> = header_row.iter().map(|c| cell_str(Some(c))).collect();
 
     let format = detect_format(&headers);
+    if format == BrokerFormat::Mirae {
+        ensure!(
+            matches!(reader, Sheets::Xls(_)) && headers.iter().any(|h| clean_header(h) == "종목번호"),
+            "미래에셋증권의 새 잔고 파일(.xls)을 선택하세요"
+        );
+    }
 
     let rows: Vec<Vec<Data>> = rows_iter.map(|r| r.to_vec()).collect();
 
@@ -1243,6 +1207,23 @@ pub fn parse_xlsx_reader<R: Reader<RS>, RS: Read + Seek>(
     };
 
     Ok((format, account_data))
+}
+
+fn parse_kb_csv(bytes: &[u8], usd_fx: f64) -> Result<(BrokerFormat, Vec<ParsedAccountData>)> {
+    let bytes = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes);
+    let text = encoding_rs::UTF_8.decode_without_bom_handling_and_without_replacement(bytes)
+        .or_else(|| encoding_rs::EUC_KR.decode_without_bom_handling_and_without_replacement(bytes))
+        .context("CSV 인코딩을 읽을 수 없습니다. UTF-8 또는 CP949 파일을 선택하세요")?;
+    let mut csv = csv::Reader::from_reader(text.as_bytes());
+    let headers: Vec<String> = csv.headers().context("CSV 헤더를 읽을 수 없습니다")?
+        .iter().map(str::to_owned).collect();
+    ensure!(detect_format(&headers) == BrokerFormat::Kb, "CSV는 KB증권 잔고 서식을 지원합니다");
+
+    let rows: Vec<Vec<Data>> = csv.records()
+        .map(|record| record.map(|row| row.iter().map(|value| Data::String(value.to_owned())).collect()))
+        .collect::<csv::Result<_>>()
+        .context("CSV 잔고 행을 읽을 수 없습니다")?;
+    Ok((BrokerFormat::Kb, parse_kb(&rows, &headers, usd_fx)?))
 }
 
 // ───────────────────────── DB 저장 및 덮어쓰기 ─────────────────────────
@@ -1312,7 +1293,7 @@ async fn register_missing_fx_rates<C: ConnectionTrait>(
 }
 
 /// 파싱된 계좌/종목 데이터를 DB에 반영한다.
-/// 같은 계좌번호의 기존 보유 잔고는 덮어쓰고, xlsx에 없는 보유 행은 삭제한다(stocks 마스터 행은 유지).
+/// 같은 계좌번호의 기존 보유 잔고는 덮어쓰고, 파일에 없는 보유 행은 삭제한다(stocks 마스터 행은 유지).
 async fn apply_import(
     db: &PortfolioDb<DatabaseTransaction>,
     format: BrokerFormat,
@@ -1579,7 +1560,7 @@ pub async fn apply_snapshot(
             }
         }
 
-        // 3. 덮어쓰기: xlsx에 없는 기존 보유 행 삭제 (stocks 마스터 행은 유지되어 모니터링 상태로 남음)
+        // 3. 덮어쓰기: 파일에 없는 기존 보유 행 삭제 (stocks 마스터 행은 유지되어 모니터링 상태로 남음)
         let mut deleted = 0;
         for old in &existing_holdings {
             let stock = known_stocks.iter().find(|s| s.id == old.stock_id);
@@ -1668,6 +1649,14 @@ fn workbook_sync_time(properties: WorkbookProperties) -> Option<DateTime<Utc>> {
         .map(|created| created.to_utc())
 }
 
+fn file_extension(path: &Path) -> String {
+    path.extension().and_then(|ext| ext.to_str()).unwrap_or_default().to_ascii_lowercase()
+}
+
+pub fn is_import_file(path: &Path) -> bool {
+    matches!(file_extension(path).as_str(), "xlsx" | "xls" | "csv")
+}
+
 /// 파일 경로에서 임포트 실행
 pub async fn import_file(
     db: &PortfolioDb,
@@ -1678,9 +1667,16 @@ pub async fn import_file(
         bail!("파일을 찾을 수 없습니다: {}", path.display());
     }
 
+    if file_extension(path) == "csv" {
+        let bytes = tokio::fs::read(path).await.with_context(|| format!("CSV 파일 열기 실패: {}", path.display()))?;
+        return import_with_parser(db, opts, SnapshotTime::AtApply, |usd_fx| parse_kb_csv(&bytes, usd_fx)).await;
+    }
+
     let reader =
         open_workbook_auto(path).with_context(|| format!("엑셀 파일 열기 실패: {}", path.display()))?;
-    import_workbook(db, reader, opts, SnapshotTime::AtApply).await
+    import_with_parser(db, opts, SnapshotTime::AtApply, |usd_fx| {
+        parse_workbook(reader, opts.account_number, opts.company, usd_fx)
+    }).await
 }
 
 /// 메모리 바이트 버퍼에서 임포트 실행 (웹 업로드용)
@@ -1691,18 +1687,32 @@ pub async fn import_bytes(
     uploaded_at: DateTime<Utc>,
     opts: &ImportOptions<'_>,
 ) -> Result<ImportResult> {
-    let mut reader = Xlsx::new(Cursor::new(bytes)).context("엑셀 파일 파싱 실패")?;
-    let file_time = file_name_sync_time(file_name)
+    let named_time = file_name_sync_time(file_name);
+    if file_name.is_some_and(|name| file_extension(Path::new(name)) == "csv") {
+        let snapshot_time = SnapshotTime::Upload(named_time.unwrap_or(uploaded_at));
+        return import_with_parser(db, opts, snapshot_time, |usd_fx| parse_kb_csv(&bytes, usd_fx)).await;
+    }
+
+    const OLE_SIGNATURE: [u8; 8] = [0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1];
+    let cursor = Cursor::new(bytes);
+    let mut reader = if cursor.get_ref().starts_with(&OLE_SIGNATURE) {
+        Sheets::Xls(Xls::new(cursor).context("XLS 파일 파싱 실패")?)
+    } else {
+        Sheets::Xlsx(Xlsx::new(cursor).context("XLSX 파일 파싱 실패")?)
+    };
+    let file_time = named_time
         .or_else(|| reader.workbook_properties().ok().and_then(workbook_sync_time))
         .unwrap_or(uploaded_at);
-    import_workbook(db, reader, opts, SnapshotTime::Upload(file_time)).await
+    import_with_parser(db, opts, SnapshotTime::Upload(file_time), |usd_fx| {
+        parse_workbook(reader, opts.account_number, opts.company, usd_fx)
+    }).await
 }
 
-async fn import_workbook<R: Reader<RS>, RS: Read + Seek>(
+async fn import_with_parser(
     db: &PortfolioDb,
-    reader: R,
     opts: &ImportOptions<'_>,
     snapshot_time: SnapshotTime,
+    parse: impl FnOnce(f64) -> Result<(BrokerFormat, Vec<ParsedAccountData>)>,
 ) -> Result<ImportResult> {
     let txn = db.begin_write().await?;
     let usd_fx = fx_rate::Entity::find_by_id((txn.id, "USD".to_string()))
@@ -1713,7 +1723,7 @@ async fn import_workbook<R: Reader<RS>, RS: Read + Seek>(
         // 누락된 환율을 확인할 때만 파싱에 사용하며, 이 값은 DB에 등록하지 않는다.
         .unwrap_or(1363.66);
 
-    let (format, accounts_data) = parse_xlsx_reader(reader, opts.account_number, opts.company, usd_fx)?;
+    let (format, accounts_data) = parse(usd_fx)?;
 
     let result = apply_import(&txn, format, accounts_data, opts, snapshot_time).await?;
     if opts.dry_run {
@@ -1755,6 +1765,67 @@ mod tests {
             asset_class: Some("equity".into()),
             sector_name: None,
             strategy_tags: Vec::new(),
+        }
+    }
+
+    #[tokio::test]
+    async fn kb_csv_reads_korean_text_and_keeps_account_numbers() {
+        let csv = concat!(
+            "구분,계좌번호,종목명,구분,평가손익,손익률,잔고수량,매입단가,매입금액,평가금액,대출금액,평가비중,인터넷뱅킹\r\n",
+            "외화주식,001-123-01,\"테스트, 주식\",USD,15000,11.11,2,45,135000,\"150,000\",0,50,\r\n",
+            "외화예수금,001-123-01,,USD,0,0,10,0,0,15000,0,50,\r\n",
+        );
+        let (cp949, _, errors) = encoding_rs::EUC_KR.encode(csv);
+        assert!(!errors);
+        let (format, accounts) = parse_kb_csv(format!("\u{feff}{csv}").as_bytes(), 1400.0).unwrap();
+        assert_eq!(format, BrokerFormat::Kb);
+        assert_eq!(accounts[0].holdings[0].market_value, 100.0);
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = crate::db::connect(&dir.path().join("portfolio.db")).await.unwrap();
+        let rates = BTreeMap::from([("USD".to_owned(), 1500.0)]);
+        let opts = ImportOptions { fx_rates: Some(&rates), ..Default::default() };
+        let result = import_bytes(&db, cp949.into_owned(), Some("kb-2025-12-18.CSV"), Utc::now(), &opts)
+            .await.unwrap();
+        assert_eq!(result.broker_format, "KB증권");
+        let accounts = model::load_accounts(&db).await.unwrap();
+        assert_eq!(accounts[0].account_number, "001-123-01");
+        assert_eq!(accounts[0].last_synced_at.as_deref(), Some("2025-12-17T15:00:00.000Z"));
+        let stocks = model::load_stocks(&db).await.unwrap();
+        assert!(stocks.iter().any(|stock| stock.name == "테스트, 주식"));
+    }
+
+    #[tokio::test]
+    async fn mirae_xls_preserves_native_currencies_and_security_codes() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = crate::db::connect(&dir.path().join("portfolio.db")).await.unwrap();
+        let rates = BTreeMap::from([("USD".to_owned(), 1500.0), ("JPY".to_owned(), 9.0)]);
+        let opts = ImportOptions {
+            account_number: Some("999-01"),
+            fx_rates: Some(&rates),
+            ..Default::default()
+        };
+        let bytes = include_bytes!("../tests/fixtures/mirae_holdings.xls");
+        let result = import_bytes(&db, bytes.to_vec(), Some("mirae.xls"), Utc::now(), &opts).await.unwrap();
+        assert_eq!(result.broker_format, "미래에셋증권");
+        assert_eq!(result.accounts[0].account_number, "999-01");
+        assert_eq!(result.accounts[0].total, 4);
+
+        let stocks = model::load_stocks(&db).await.unwrap();
+        let holdings = model::load_holdings(&db).await.unwrap();
+        for (name, symbol, currency, asset_class, quantity, market_value) in [
+            ("일본엔(100)", None, "JPY", "cash", 15_000.0, 15_000.0),
+            ("원화 RP", None, "KRW", "cash", 50_000.0, 50_200.0),
+            ("채권 ETF", Some("2621.T"), "JPY", "bond", 2.0, 2_000.0),
+            ("알파벳 C", Some("GOOG"), "USD", "equity", 0.25, 50.0),
+        ] {
+            let stock = stocks.iter().find(|stock| stock.name == name).unwrap();
+            let holding = holdings.iter().find(|holding| holding.stock_id == stock.id).unwrap();
+            assert_eq!(stock.symbol.as_deref(), symbol, "{name}");
+            assert_eq!(stock.asset_class, asset_class, "{name}");
+            assert_eq!(holding.currency, currency, "{name}");
+            assert_eq!(holding.quantity, Some(quantity), "{name}");
+            assert_eq!(holding.market_value, market_value, "{name}");
         }
     }
 
