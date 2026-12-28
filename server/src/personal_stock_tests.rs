@@ -363,3 +363,136 @@ pub(super) async fn check_recheck(client: &Client) {
     );
     assert_eq!(blocked["history"][0]["action"], "연결 해제");
 }
+
+#[tokio::test]
+async fn s13_family_combines_listings_but_separates_unidentified_shares() {
+    let (client, _dir, _user) = test_client(false).await;
+    check_family_names(&client).await;
+}
+
+pub(super) async fn check_family_names(client: &Client) {
+    let admin = login(client, "names-admin", "names-admin@example.com").await;
+    let member = login(client, "names-member", "names-member@example.com").await;
+    join(client, &admin, &member).await;
+    for (who, amount, name, symbol) in [
+        (&admin, 100, "대표표기", "FMRG"),
+        (&member, 200, "다른표기", "FMRG.O"),
+    ] {
+        save(
+            client,
+            who,
+            "/api/holdings",
+            json!({"holdings":[
+                {"name":"미확인 동명","asset_class":"equity","market_value":amount},
+                {"name":name,"symbol":symbol,"asset_class":"equity","market_value":50},
+                {"name":"원화 현금","asset_class":"cash","market_value":10}
+            ]}),
+            "personal",
+        )
+        .await;
+    }
+    let family = dashboard(client, &admin, "combined").await;
+    let stocks = family["stocks"].as_array().unwrap();
+    assert_eq!(stocks.len(), 4, "{family}");
+    assert_eq!(family["summary"]["totalValue"], 420.);
+    assert_eq!(
+        stocks.iter().filter(|s| s["name"] == "미확인 동명").count(),
+        2
+    );
+    assert_eq!(
+        stocks.iter().find(|s| s["symbol"] == "FMRG").unwrap()["valueKrw"],
+        100.
+    );
+    assert_eq!(
+        stocks.iter().find(|s| s["name"] == "원화 현금").unwrap()["valueKrw"],
+        20.
+    );
+    let member_id = stocks.iter().find(|s| s["valueKrw"] == 200.).unwrap()["id"]
+        .as_i64()
+        .unwrap();
+    assert!(member_id < 0);
+    save(
+        client,
+        &admin,
+        "/api/allocation/stocks",
+        json!({"stocks":[{"id":member_id,"asset_class":"equity","target_weight":17}]}),
+        "combined",
+    )
+    .await;
+    for _ in 0..2 {
+        let family = dashboard(client, &admin, "combined").await;
+        let stocks = family["stocks"].as_array().unwrap();
+        assert_eq!(stocks.len(), 4);
+        assert_eq!(
+            stocks.iter().find(|s| s["valueKrw"] == 200.).unwrap()["targetWeight"],
+            17.
+        );
+        assert!(
+            stocks
+                .iter()
+                .find(|s| s["name"] == "미확인 동명" && s["valueKrw"] == 100.)
+                .unwrap()["targetWeight"]
+                .is_null()
+        );
+    }
+    assert!(
+        dashboard(client, &member, "personal").await["stocks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|r| r["targetWeight"].is_null())
+    );
+}
+
+#[tokio::test]
+async fn s10_create_only_and_watch_checks_preserve_existing_private_settings() {
+    let (client, _dir, owner) = test_client(false).await;
+    save(&client,&owner,"/api/stocks",json!({"stocks":[
+        {"name":"코히어런트","asset_class":"equity","note":"유지","target_weight":7},
+        {"name":"종목 B","symbol":"MANXB","asset_class":"equity","note":"대표","target_weight":8}
+    ]}),"personal").await;
+    save(
+        &client,
+        &owner,
+        "/api/holdings",
+        json!({"holdings":[{"stock_id":1,"market_value":200}]}),
+        "personal",
+    )
+    .await;
+    for (name, code) in [("코히어런트", "COHR"), ("다른 이름", "MANXB.O")] {
+        let (status, _) = post(
+            &client,
+            &owner,
+            "/api/stocks",
+            json!({"create_only":true,"stocks":[
+                {"name":"묶음 롤백","symbol":"TEMP","asset_class":"equity"},
+                {"name":name,"symbol":code,"asset_class":"equity","target_weight":null,"note":null}
+            ]}),
+            "personal",
+        )
+        .await;
+        assert_eq!(status, Status::BadRequest);
+    }
+    let db: &DatabaseConnection = client.rocket().state().unwrap();
+    let ledger = PortfolioDb::default_portfolio(db.clone());
+    let result = crate::ops::add_watch_stock(&ledger, "COHR", "코히런트", Some("NYSE"), &[]).await;
+    assert!(
+        result
+            .unwrap_err()
+            .is::<crate::stock_listings::ListingConflict>()
+    );
+    assert_eq!(list(&client, &owner).await.len(), 2);
+    assert!(
+        crate::ops::add_watch_stock(&ledger, "COHR", "코히런트", Some("NYSE"), &[1])
+            .await
+            .unwrap()
+            .is_some()
+    );
+    let rows = list(&client, &owner).await;
+    assert_eq!(rows.len(), 3);
+    assert_eq!(row(&rows, 1)["note"], "유지");
+    assert_eq!(row(&rows, 1)["target_weight"], 7.);
+    assert!(row(&rows, 1)["symbol"].is_null());
+    assert_eq!(row(&rows, 2)["note"], "대표");
+    assert_eq!(row(&rows, 2)["target_weight"], 8.);
+}

@@ -17,8 +17,10 @@ function label(stock: ManagedStock) {
   return stock.display_name ?? stock.name
 }
 
-export function StockTickers({ active, systemAdmin, assetClasses, onDirtyChange, onBusyChange, onSaved }: {
+export function StockTickers({ active, sourceId, suggestedTicker, systemAdmin, assetClasses, onDirtyChange, onBusyChange, onSaved }: {
   active: boolean
+  sourceId: string | null
+  suggestedTicker: string | null
   systemAdmin: boolean
   assetClasses: AssetClassConfig[]
   onDirtyChange: (dirty: boolean) => void
@@ -26,7 +28,8 @@ export function StockTickers({ active, systemAdmin, assetClasses, onDirtyChange,
   onSaved: () => Promise<void>
 }) {
   const [stocks, setStocks] = useState<ManagedStock[]>([])
-  const focusId = useRef<number | null>(null)
+  const focusId = useRef<number | null>(sourceId ? Number(sourceId) : null)
+  const suggestion = useRef(suggestedTicker?.slice(0, 24) ?? '')
   const [search, setSearch] = useState('')
   const [filter, setFilter] = useState('all')
   const [edit, setEdit] = useState<Edit | null>(null)
@@ -63,10 +66,12 @@ export function StockTickers({ active, systemAdmin, assetClasses, onDirtyChange,
       if (live) {
         setStocks(rows)
         const source = rows.find(r => r.id === focusId.current)
-        if (source) {
+        if (source && !source.symbol && !source.parent_id && source.asset_class === 'equity') {
           setEdit({ stock: source, mode: 'ticker' })
-          setDraft('')
+          setDraft(suggestion.current)
         }
+        suggestion.current = ''
+        focusId.current = null
       }
     }).catch(err => {
       if (live) setListError(err instanceof Error ? err.message : '종목 목록을 불러오지 못했습니다')

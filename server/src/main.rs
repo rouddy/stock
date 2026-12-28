@@ -30,6 +30,7 @@ mod strategy_templates;
 mod stock_catalog;
 mod stock_listings;
 mod stock_mappings;
+mod stock_review;
 mod summary;
 mod web;
 mod xlsx_import;

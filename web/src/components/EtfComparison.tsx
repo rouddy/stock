@@ -1,5 +1,6 @@
 import { useCallback, useState } from 'react'
 import { api, type SectorEtf } from '../api'
+import { ReviewLinks, confirmSeparateWatch } from './StockResolution'
 import { fmtPct } from '../format'
 import { type ComparisonProps, RequestError, useSectorQuery, WeightComparison } from './SectorComparison'
 
@@ -19,12 +20,12 @@ export function EtfComparison({ view, sector, stocks, symbol, valuationDate, onS
   if (error) return <RequestError message={error} retry={retry} />
   if (!result) return <p className="muted etf-loading" role="status">{symbol} 구성종목을 불러오고 있습니다…</p>
 
-  const watch = async (ticker: string) => {
-    if (!result || pending) return
+  const watch = async (ticker: string, ids: number[]) => {
+    if (!result || pending || !confirmSeparateWatch(ids)) return
     setPending(ticker)
     setFailure(null)
     try {
-      await api.watchEtfStock(view, sector.id, symbol, ticker)
+      await api.watchEtfStock(view, sector.id, symbol, ticker, ids)
       setAdded({ ticker, snapshot: result })
       await onSaved()
     } catch (e) {
@@ -48,7 +49,7 @@ export function EtfComparison({ view, sector, stocks, symbol, valuationDate, onS
     if (added?.snapshot === result && added.ticker === ticker) return <strong>관심종목</strong>
     return <>
       <button type="button" className="button sm" disabled={pending != null} aria-label={`${ticker} 관심종목 추가`}
-        onClick={() => void watch(ticker)}>{pending === ticker ? '추가 중…' : '+ 관심종목'}</button>
+        onClick={() => void watch(ticker, row.unresolvedIds)}>{pending === ticker ? '추가 중…' : '+ 관심종목'}</button>
       {failure?.ticker === ticker && <div className="watch-error" role="alert">{failure.message}</div>}
     </>
   }
@@ -71,7 +72,11 @@ export function EtfComparison({ view, sector, stocks, symbol, valuationDate, onS
       key: `${i}-${row.symbol}`,
       stock: <>
         <span className="etf-rank">{i + 1}</span>
-        <span className="sector-stock-name"><strong>{row.name}</strong>{row.symbol && <small>{row.symbol}</small>}</span>
+        <span className="sector-stock-name">
+          <strong>{row.name}</strong>{row.symbol && <small>{row.symbol}</small>}
+          {row.providerName && row.providerName !== row.name && <small>ETF 원문 · {row.providerName}</small>}
+          {row.symbol && <ReviewLinks ids={row.unresolvedIds} symbol={row.symbol} />}
+        </span>
       </>,
       reference: row.etfWeight,
       holding: row.holding,

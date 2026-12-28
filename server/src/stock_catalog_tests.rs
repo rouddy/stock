@@ -209,17 +209,17 @@ pub(super) async fn check_catalog(client: &Client, owner: &Session) {
     // 관심종목 추가는 확인된 시세 정보를 받아도 이미 편집한 공통 종목을 덮어쓰지 않는다.
     let member_id = session_info(client, &member).await["user"]["id"].as_i64().unwrap();
     let portfolio = PortfolioDb::new(db.clone(), member_id);
-    assert!(crate::ops::add_watch_stock(&portfolio, "CATZ", "다른 시장", Some("NASDAQ"))
+    assert!(crate::ops::add_watch_stock(&portfolio, "CATZ", "다른 시장", Some("NASDAQ"), &[])
         .await.unwrap_err().is::<crate::stock_listings::ListingConflict>());
     assert!(
-        crate::ops::add_watch_stock(&portfolio, "CATZ", "시세 제공자 명칭", Some("NYSE"))
+        crate::ops::add_watch_stock(&portfolio, "CATZ", "시세 제공자 명칭", Some("NYSE"), &[])
             .await
             .unwrap()
             .is_some()
     );
     assert_eq!(master(&catalog(client, &sys).await, "CATZ"), saved);
     assert!(
-        crate::ops::add_watch_stock(&portfolio, "CATW", "신규 종목", Some("KOSPI"))
+        crate::ops::add_watch_stock(&portfolio, "CATW", "신규 종목", Some("KOSPI"), &[])
             .await
             .unwrap()
             .is_some()

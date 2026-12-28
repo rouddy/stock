@@ -145,7 +145,7 @@ KB 잔고 요청은 설정에 저장한 계좌번호를 공급자에게 전달�
 | `POST` | `/api/market-data` | 시세·환율·평가 기준일 입력 및 잔고 재평가 |
 | `POST` | `/api/holdings` | 계좌별 잔고 등록·수정 |
 | `DELETE` | `/api/holdings`, `/api/holdings/<id>` | `ids` 목록 또는 경로의 ID로 잔고 삭제 |
-| `POST` | `/api/stocks` | 관리·모니터링 종목 등록·수정 |
+| `POST` | `/api/stocks` | 관리·모니터링 종목 등록·수정. 자산배분 신규 추가는 최상위 `create_only=true`로 기존 종목 덮어쓰기를 방지 |
 | `DELETE` | `/api/stocks`, `/api/stocks/<id>` | `ids` 목록 또는 경로의 ID로 보유 잔고가 없는 종목 삭제 |
 | `GET` | `/api/me/stocks` | 내 원장의 원본·계좌별 유효 잔고·배분·메모 및 변경 확인용 `revision` 조회. 가족 합산 보기에서도 본인 원장으로 한정 |
 | `GET`, `POST` | `/api/me/stocks/recheck` | 내 미확인 보유 주식과 연결 후보·보류 사유 및 최근 정정 이력 100건. 선택한 `[{id,revision}]`을 다시 검증한 뒤 한 번에 적용. 대표가 있으면 대표 설정을 유지 |
@@ -170,8 +170,8 @@ KB 잔고 요청은 설정에 저장한 계좌번호를 공급자에게 전달�
 | `GET` | `/api/allocation/family-classifications` | 내 원장에 저장한 가족 전용 종목 분류 조회 |
 | `DELETE` | `/api/allocation/family-classifications/<id>` | 가족 전용 분류 항목 삭제 |
 | `POST` | `/api/sectors/<id>/watchlist` | 해당 섹터의 벤치마크 ETF 상위 구성종목을 관심종목에 추가 |
-| `GET` | `/api/stocks/search?query={query}` | 종목명·티커·코드로 네이버 증권을 검색하고 표시 정보와 등록 여부를 반환 |
-| `POST` | `/api/stocks/watchlist` | 검색 결과의 `code`로 시세를 확인하고 내 원장에 모니터링 종목으로 추가. 이미 등록된 종목은 409 반환 |
+| `GET` | `/api/stocks/search?query={query}` | 종목명·티커·코드로 네이버 증권을 검색하고 표시 정보, 등록 여부와 유사한 미확인 보유 주식 `unresolved_ids`를 반환 |
+| `POST` | `/api/stocks/watchlist` | 검색 결과의 `code`로 시세를 확인하고 내 원장에 모니터링 종목으로 추가. 이미 등록된 종목은 409 반환. 유사 후보가 있으면 `reviewed`에 확인한 ID 배열 필요 |
 | `POST` | `/api/strategy/settings` | 내 전략 원칙, 개정일, 한도 등 설정 변경 |
 | `GET` | `/api/strategy/templates` | 예시 전략과 가족이 공유한 전략 조회 |
 | `POST` | `/api/strategy/copy` | 지정한 전략 버전을 내 원장으로 복사 |

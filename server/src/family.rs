@@ -185,8 +185,14 @@ pub async fn combined_in_txn(db: &PortfolioDb<DatabaseTransaction>) -> Result<(P
     for h in &mut combined.holdings {
         h.owner = owner(me, &h.owner);
     }
+    let classifications: HashMap<i64,i64> = db.conn.query_all_raw(db.statement(
+        "SELECT f.member_stock_id,f.stock_id FROM portfolio_family_stock_links f
+         JOIN portfolio_stocks s ON f.portfolio_id=s.portfolio_id AND f.stock_id=s.id
+         WHERE f.portfolio_id=? AND s.family_only AND s.stock_master_id IS NULL"))
+        .await?.into_iter().map(|r| Ok((r.try_get("","member_stock_id")?,r.try_get("","stock_id")?)))
+        .collect::<Result<_,sea_orm::DbErr>>()?;
     for other in family.iter().filter(|u| u.id != me.id) {
-        append_member(&mut combined, other, &db.conn).await?;
+        append_member(&mut combined, other, &db.conn, &classifications).await?;
     }
     combined.resolve_stocks();
     // 매도·탈퇴 후에도 내 분류는 남기되 보유분이 없으면 목표와 알림에 포함하지 않는다.
@@ -220,7 +226,7 @@ pub fn same_stock(a: &Stock, symbol: Option<&str>, name: &str) -> bool {
 }
 
 /// 다른 원장에서 분류·목표·이력·메모를 가져오지 않는다. 종목 식별과 환산에 필요한 열만 읽는다.
-async fn append_member(combined: &mut Portfolio, user: &User, conn: &DatabaseTransaction) -> Result<()> {
+async fn append_member(combined: &mut Portfolio, user: &User, conn: &DatabaseTransaction, classifications:&HashMap<i64,i64>) -> Result<()> {
     let accounts = account::Entity::find().filter(account::Column::PortfolioId.eq(user.portfolio_id))
         .order_by_asc(account::Column::Id).all(conn).await?;
     for row in accounts {
@@ -266,7 +272,13 @@ async fn append_member(combined: &mut Portfolio, user: &User, conn: &DatabaseTra
                 exposures: Vec::new(),
                 updated_at: h.updated_at.clone(),
             };
-            let id = if let Some(existing) = combined.stocks.iter().find(|x| same_stock(x, s.symbol.as_deref(), &s.name)) {
+            let existing = if s.symbol.is_none() && class == model::EQUITY {
+                classifications.get(&s.id).and_then(|id| combined.stock(*id))
+            } else {
+                combined.stocks.iter().find(|x| (s.symbol.is_some() || x.asset_class==s.asset_class)
+                    && same_stock(x, s.symbol.as_deref(), &s.name))
+            };
+            let id = if let Some(existing) = existing {
                 existing.id
             } else {
                 if combined.asset_class(class).is_none() {

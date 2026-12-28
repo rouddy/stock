@@ -1733,3 +1733,5 @@ tr.row-unclassified td:first-child {
 .link-settings th:first-child { width: 72px; }
 .link-settings th:last-child { width: 108px; }
 table.link-settings th { white-space: normal; }
+.review-links { display: flex; flex-wrap: wrap; gap: 4px 8px; }
+.review-links a { margin-inline-start: 6px; }

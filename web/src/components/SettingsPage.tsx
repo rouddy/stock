@@ -1385,7 +1385,7 @@ function StockAllocationEditor({
 
     setAdding(true)
     try {
-      const res = await api.upsertStocks([
+      const res = await api.createStocks([
         {
           name: trimmedName,
           symbol: newSymbol.trim() ? newSymbol.trim().toUpperCase() : null,
@@ -1907,6 +1907,8 @@ export function SettingsPage({
   onSaved,
   onDirtyChange,
   initialTab,
+  sourceId,
+  suggestedTicker,
   systemAdmin,
 }: {
   data: Dashboard
@@ -1916,6 +1918,8 @@ export function SettingsPage({
   onSaved: () => Promise<void>
   onDirtyChange: (dirty: boolean) => void
   initialTab: string | null
+  sourceId: string | null
+  suggestedTicker: string | null
   systemAdmin: boolean
 }) {
   const tabs = SETTINGS_TABS
@@ -1936,7 +1940,7 @@ export function SettingsPage({
   const [visitedTickers, setVisitedTickers] = useState(activeTab === 'tickers')
   const [dirtyTickers, setDirtyTickers] = useState(false)
   const [busyTickers, setBusyTickers] = useState(false)
-  const [stockView, setStockView] = useState<{ tab: StockTab; masterId?: number }>({ tab: systemAdmin ? 'masters' : 'personal' })
+  const [stockView, setStockView] = useState<{ tab: StockTab; masterId?: number }>({ tab: systemAdmin && !sourceId ? 'masters' : 'personal' })
   const stockTab = !systemAdmin ? 'personal' : stockView.tab
   function selectStockTab(tab: StockTab, masterId?: number) {
     if (busyTickers) return
@@ -2069,7 +2073,7 @@ export function SettingsPage({
                 onClick={() => selectStockTab(tab)}>{STOCK_TABS[tab].title}</button>)}
           </div>}>
           {stockTab === 'personal'
-            ? <StockTickers systemAdmin={systemAdmin} active={activeTab === 'tickers'} assetClasses={data.strategy.assetClasses}
+            ? <StockTickers sourceId={sourceId} suggestedTicker={suggestedTicker} systemAdmin={systemAdmin} active={activeTab === 'tickers'} assetClasses={data.strategy.assetClasses}
                 onDirtyChange={setDirtyTickers} onBusyChange={setBusyTickers} onSaved={onSaved} />
             : <StockCatalogEditor key={stockTab} tab={stockTab} active={activeTab === 'tickers'} initialMasterId={stockView.masterId}
                 onShowAliases={id => selectStockTab('aliases', id)} onDirtyChange={setDirtyTickers} onBusyChange={setBusyTickers} onSaved={onSaved} />}
