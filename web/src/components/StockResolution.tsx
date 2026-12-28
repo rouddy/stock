@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
-import { api, type ManagedStock, type StockSearchResult } from '../api'
-import { fmtMoney, fmtNum } from '../format'
+import { api, type ManagedStock, type LinkChoices, type StockSearchResult } from '../api'
+import { fmtMoney, fmtNum, fmtSectorAllocations } from '../format'
 
 export function StockLookup({ stock, busy, onSelect }: {
   stock: ManagedStock; busy: boolean; onSelect: (result: StockSearchResult) => void
@@ -79,4 +79,48 @@ export function StockPositions({ stock, busy, onSplit }: {
     ))}
     {split && <p className="card-sub">저장하면 위 계좌 모두에 적용됩니다. 다른 종목이 섞여 있다면 해당 계좌를 먼저 분리하세요.</p>}
   </div>
+}
+
+export const defaultChoices: LinkChoices = { copy_sectors: false, copy_target: false, copy_note: false, reason: '' }
+
+export function LinkSettings({ source, target, linked, choices, busy, onChange }: {
+  source: ManagedStock; target: ManagedStock; linked: ManagedStock[]; choices: LinkChoices
+  busy: boolean; onChange: (choices: LinkChoices) => void
+}) {
+  const fields = [
+    ['copy_sectors', '섹터 배분', (s: ManagedStock) => fmtSectorAllocations(s.sector_allocations)],
+    ['copy_target', '목표 비중', (s: ManagedStock) => s.target_weight == null ? '미지정' : `${fmtNum(s.target_weight, 8)}%`],
+    ['copy_note', '메모', (s: ManagedStock) => s.note || '없음'],
+  ] as const
+  const copying = fields.some(([key]) => choices[key])
+  return <>
+    <div className="table-wrap">
+      <table className="data link-settings">
+        <thead><tr><th>항목</th><th>원본 · {source.name}</th><th>대표 · {target.display_name ?? target.name}</th><th>적용</th></tr></thead>
+        <tbody>
+          {fields.map(([key, title, read]) => (
+            <tr key={key}>
+              <td>{title}</td><td>{read(source)}</td><td>{read(target)}</td>
+              <td>{read(source) === read(target) ? '동일' : (
+                <label><input type="checkbox" checked={choices[key]} disabled={busy || source.parent_id === target.id}
+                  aria-label={`${title} 원본 값 복사`} onChange={e => onChange({ ...choices, [key]: e.target.checked })} />
+                  {choices[key] ? '원본 복사' : '대표 유지'}</label>
+              )}</td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+    </div>
+    <p className="card-sub">선택한 항목만 원본 값으로 대표에 덮어씁니다. 목표 비중은 합산하지 않습니다.</p>
+    {copying && <>
+      <div className="notice-banner">연결을 해제해도 복사한 대표 설정은 유지됩니다.
+        {!!linked.length && ` 함께 변경되는 연결 원본 · ${linked.map(s => s.name).join(', ')}`}
+      </div>
+      <div className="ticker-tools">
+        <label htmlFor="copy-reason">설정 복사 사유</label>
+        <input className="cell-input" id="copy-reason" value={choices.reason} maxLength={220} required disabled={busy}
+          onChange={e => onChange({ ...choices, reason: e.target.value })} />
+      </div>
+    </>}
+  </>
 }

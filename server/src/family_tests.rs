@@ -214,6 +214,8 @@ async fn mysql_family_and_tokens() {
     check_zero_balance_classification(&client).await;
     stock_catalog_tests::check_catalog(&client, &owner).await;
     check_stock_parents(&client).await;
+    let copy_user = login(&client, "choice", "choice@example.com").await;
+    personal_stock_tests::check_link_choices(&client, &copy_user).await;
     super::mcp_oauth_tests::check_oauth(&client, owner).await;
 }
 

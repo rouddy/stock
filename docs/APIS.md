@@ -150,6 +150,7 @@ KB 잔고 요청은 설정에 저장한 계좌번호를 공급자에게 전달�
 | `GET` | `/api/me/stocks` | 내 원장의 원본·계좌별 유효 잔고·배분·메모 및 변경 확인용 `revision` 조회. 가족 합산 보기에서도 본인 원장으로 한정 |
 | `POST` | `/api/me/stocks/ticker-quote`, `/api/me/stocks/<id>/ticker`, `/api/me/stocks/<id>/parent`, `/api/me/stocks/<id>/display-name` | 네이버 시세 확인 및 개인 정정. 쓰기는 아래 관리자용 입력에 `expected_revision`을 추가. 변경된 잔고는 409 |
 | `POST` | `/api/me/stocks/<id>/split` | `account_id` 및 `expected_revision`으로 미확인 원본에서 한 계좌만 분리. 목표는 기존 종목에만 남긴다 |
+| `POST` | `/api/me/stocks/<id>/parent` | 대표를 지정하면 `expected_target_revision`도 전달. `copy_sectors`, `copy_target`, `copy_note`는 기본 거짓이며 선택 시 `reason` 필수. 연결을 해제해도 복사한 대표 설정은 유지 |
 | `GET` | `/api/admin/stocks` | 관리자 본인 원장의 보유·관심 종목과 연결된 원본 조회. `id`와 `parent_id`는 원장 안의 ID이며 `name`, `symbol`, 정규화한 `symbol_key`, `display_name`, `asset_class`도 반환 |
 | `POST` | `/api/admin/stocks/ticker-quote` | 관리자가 `{ "symbol": "COHR" }`로 네이버 시세 확인 |
 | `POST` | `/api/admin/stocks/<id>/ticker` | 가족 관리자가 `symbol`과 현재 `expected_symbol`을 전달해 네이버 시세 재확인 후 내 종목의 티커 변경 |

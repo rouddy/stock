@@ -144,6 +144,14 @@ struct ParentUpdate {
     parent_id: Option<i64>,
     expected_parent_id: Option<i64>,
     expected_parent_symbol: Option<String>,
+    expected_target_revision: Option<String>,
+    #[serde(default)]
+    copy_sectors: bool,
+    #[serde(default)]
+    copy_target: bool,
+    #[serde(default)]
+    copy_note: bool,
+    reason: Option<String>,
     expected_revision: Option<String>,
 }
 
@@ -195,7 +203,7 @@ async fn save_parent(db: &DatabaseConnection, editor: Editor<'_>, id: i64, input
                 ));
             }
         }
-        Ok(Change::Link(input.parent_id))
+        Ok(Change::Link(input))
     })
     .await?;
     to_json_response(&json!({"parent_id": input.parent_id}))
@@ -253,7 +261,7 @@ async fn save_display_name(db: &DatabaseConnection, editor: Editor<'_>, id: i64,
 
 enum Change<'a> {
     Ticker(&'a market_caps::TickerQuote),
-    Link(Option<i64>),
+    Link(&'a ParentUpdate),
     Display(Option<&'a str>),
 }
 
@@ -327,7 +335,23 @@ async fn edit_stock<'a>(
         ..Default::default()
     };
     match apply(current, stocks)? {
-        Change::Link(parent) => {
+        Change::Link(input) => {
+            let parent = input.parent_id;
+            let copy = input.copy_sectors || input.copy_target || input.copy_note;
+            if let Some(target_id) = parent {
+                if editor.revision.is_some() && input.expected_target_revision.is_none() {
+                    return Err((Status::BadRequest, "대표 종목 설정을 먼저 확인하세요".into()));
+                }
+                let target = personal::current(&ledger, target_id, input.expected_target_revision.as_deref())?;
+                if copy {
+                    if editor.revision.is_none() {
+                        return Err((Status::BadRequest, "내 원장에서 두 종목의 설정을 비교한 뒤 복사하세요".into()));
+                    }
+                    copy_settings(&txn, &ledger, current, target, input).await?;
+                }
+            } else if copy {
+                return Err((Status::BadRequest, "연결 해제 시 설정을 복사할 수 없습니다".into()));
+            }
             let master = stock_catalog::link(&txn, id, parent).await.map_err(auth::internal)?;
             if let Some(master_id) = master && editor.publishes() {
                 stock_catalog::share_source(&txn.conn, txn.id, id, &current.name, master_id)
@@ -362,4 +386,28 @@ async fn edit_stock<'a>(
         }
     }
     txn.commit().await.map_err(auth::internal)
+}
+
+/// 원본 설정은 유지하고 명시적으로 선택한 항목만 대표에 반영한다. 두 목표 비중을 더하지 않는다.
+async fn copy_settings(
+    txn: &PortfolioDb<DatabaseTransaction>,
+    ledger: &model::Portfolio,
+    source: &Stock,
+    target: &Stock,
+    input: &ParentUpdate,
+) -> Result<(), auth::HttpError> {
+    let reason = input.reason.as_deref().unwrap_or("").trim();
+    if reason.is_empty() || reason.chars().count() > 220 || reason.chars().any(char::is_control) {
+        return Err((Status::BadRequest, "설정 복사 사유를 한 줄로 1~220자 입력하세요".into()));
+    }
+    let update = ops::StockInput {
+        id: Some(target.id),
+        sector_allocations: input.copy_sectors.then(|| Some(model::named_sector_allocations(&source.sector_weights, &ledger.sectors))),
+        target_weight: input.copy_target.then_some(source.target_weight),
+        note: input.copy_note.then(|| source.note.clone()),
+        sector_change_reason: Some(format!("원본 ID {} 연결 · {reason}", source.id)),
+        ..Default::default()
+    };
+    ops::upsert_stock_in_txn(txn, update, &mut vec![]).await.map_err(auth::internal)?;
+    Ok(())
 }

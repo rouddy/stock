@@ -604,6 +604,13 @@ export interface StockUpsertPayload {
   sector_change_reason?: string
 }
 
+export interface LinkChoices {
+  copy_sectors: boolean
+  copy_target: boolean
+  copy_note: boolean
+  reason: string
+}
+
 export interface ManagedPosition {
   account_id: number | null
   account_number: string | null
@@ -819,9 +826,9 @@ export const api = {
     }),
   splitStock: (stock: ManagedStock, account_id: number) =>
     requestJson<{ id: number }>('POST', `/api/me/stocks/${stock.id}/split`, { account_id, expected_revision: stock.revision }),
-  saveStockParent: (stock: ManagedStock, parent: ManagedStock | null) =>
+  saveStockParent: (stock: ManagedStock, parent: ManagedStock | null, choices: LinkChoices) =>
     requestJson<{ parent_id: number | null }>('POST', `/api/me/stocks/${stock.id}/parent`, {
-      expected_revision: stock.revision, expected_target_revision: parent?.revision,
+      ...choices, expected_revision: stock.revision, expected_target_revision: parent?.revision,
       parent_id: parent?.id ?? null, expected_parent_id: stock.parent_id, expected_parent_symbol: parent?.symbol ?? null,
     }),
   saveStockDisplayName: (stock: ManagedStock, display_name: string) =>

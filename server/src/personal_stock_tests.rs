@@ -128,3 +128,107 @@ async fn s05_member_can_split_and_correct_only_their_own_accounts() {
             .is_empty()
     );
 }
+
+#[tokio::test]
+async fn s01_link_compares_both_versions_and_copies_only_selected_strategy_fields() {
+    let (client, _dir, owner) = test_client(false).await;
+    check_link_choices(&client, &owner).await;
+}
+
+pub(super) async fn check_link_choices(client: &Client, owner: &Session) {
+    save(
+        client,
+        owner,
+        "/api/allocation/sectors",
+        json!({"upsert":[{"name":"광통신"},{"name":"인프라"}]}),
+        "personal",
+    )
+    .await;
+    save(client,owner,"/api/stocks",json!({"stocks":[
+        {"name":"코히어런트","asset_class":"equity","sector_allocations":[{"sector":"광통신","weight":70},{"sector":"인프라","weight":30}],"target_weight":7,"note":"엑셀"},
+        {"name":"코히런트","asset_class":"equity","symbol":"COHR","sector":"인프라","target_weight":10,"note":"대표"}
+    ]}),"personal").await;
+    save(
+        client,
+        owner,
+        "/api/holdings",
+        json!({"holdings":[{"stock_id":1,"quantity":1,"market_value":5000}]}),
+        "personal",
+    )
+    .await;
+    let rows = list(client, owner).await;
+    let link = |rows: &[Value]| {
+        json!({"expected_revision":row(rows,1)["revision"],"parent_id":2,"expected_parent_symbol":"COHR",
+        "expected_target_revision":row(rows,2)["revision"],"copy_sectors":true,"copy_target":true,"reason":"배분 검증"})
+    };
+    let url = "/api/me/stocks/1/parent";
+    let mut wrong = link(&rows);
+    wrong["reason"] = json!(" ");
+    assert_eq!(
+        post(client, owner, url, wrong, "personal").await.0,
+        Status::BadRequest
+    );
+    save(
+        client,
+        owner,
+        "/api/stocks",
+        json!({"stocks":[{"id":2,"note":"확인 중"}]}),
+        "personal",
+    )
+    .await;
+    assert_eq!(
+        post(client, owner, url, link(&rows), "personal").await.0,
+        Status::Conflict
+    );
+    let fresh = list(client, owner).await;
+    assert!(row(&fresh, 1)["parent_id"].is_null());
+    assert_eq!(row(&fresh, 2)["target_weight"], 10.);
+    save(client, owner, url, link(&fresh), "personal").await;
+    let linked = list(client, owner).await;
+    assert_eq!(row(&linked, 1)["parent_id"], 2);
+    assert_eq!(row(&linked, 1)["positions"], row(&rows, 1)["positions"]);
+    assert_eq!(
+        row(&linked, 2)["sector_allocations"],
+        row(&rows, 1)["sector_allocations"]
+    );
+    assert_eq!(row(&linked, 2)["note"], "확인 중");
+    assert_eq!(row(&linked, 2)["target_weight"], 7.);
+    let db: &DatabaseConnection = client.rocket().state().unwrap();
+    let id = db
+        .query_one_raw(auth::sql(
+            db,
+            "SELECT id FROM portfolios WHERE user_id=?",
+            [session_info(client, owner).await["user"]["id"]
+                .as_i64()
+                .unwrap()
+                .into()],
+        ))
+        .await
+        .unwrap()
+        .unwrap()
+        .try_get::<i64>("", "id")
+        .unwrap();
+    let p = PortfolioDb::new(db.clone(), id);
+    let history = crate::model::load_sector_changes(&p, Some(2), 10)
+        .await
+        .unwrap();
+    assert_eq!(history.len(), 1);
+    assert!(history[0].reason.contains("배분 검증"));
+    let merged = crate::model::load_snapshot(&p).await.unwrap();
+    assert_eq!(merged.holdings[0].stock_id, 2);
+    save(client,owner,url,json!({"expected_revision":row(&linked,1)["revision"],"expected_parent_id":2,"parent_id":null}),"personal").await;
+    let unlinked = list(client, owner).await;
+    for key in [
+        "sector_allocations",
+        "note",
+        "target_weight",
+        "positions",
+        "parent_id",
+    ] {
+        assert_eq!(row(&unlinked, 1)[key], row(&rows, 1)[key]);
+    }
+    assert_eq!(row(&unlinked, 2)["target_weight"], 7.);
+    let restored = crate::model::load_snapshot(&p).await.unwrap();
+    assert_eq!(restored.holdings[0].stock_id, 1);
+    assert_eq!(restored.holdings[0].market_value, 5000.);
+}
