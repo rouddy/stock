@@ -1,6 +1,7 @@
 //! iShares 전체 보유내역과 네이버 증권의 국내·미국 상장 ETF 상위 구성종목을 읽는다.
-use super::{Basket, Holding, benchmark, catalog, download, is_etf_code, parse_csv};
+use super::{Basket, Holding, benchmark, catalog, download, is_etf_code, local_symbol, parse_csv};
 use anyhow::{Context, Result, ensure};
+use reqwest::Url;
 use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
@@ -8,6 +9,7 @@ use std::{
     time::{Duration, Instant},
 };
 use tokio::sync::Mutex;
+use tokio::task::JoinSet;
 
 type Snapshot = Arc<(Basket, Value)>;
 type FundCache = BTreeMap<String, (Instant, Snapshot)>;
@@ -61,7 +63,7 @@ fn parse_components(data: &Value, domestic: bool) -> Result<Basket> {
         let (symbol, exchange) = match row["productType"].as_str() {
             Some("domestic") => (&row["itemCode"], &info["marketType"]),
             Some("foreign") => (&info["symbolCode"], &info["stockExchangeType"]),
-            // 현금, 파생상품, 거래소를 식별할 수 없는 자산은 임의로 티커를 추정하지 않는다.
+            // 기타 항목도 개별 시세에 일치하는 상장 종목이 있는지 확인한다.
             _ => (&Value::Null, &Value::Null),
         };
         let weight = row["weight"].as_f64().filter(|w| w.is_finite());
@@ -91,6 +93,79 @@ fn parse_components(data: &Value, domestic: bool) -> Result<Basket> {
         other_weight: None,
         missing_weights,
     })
+}
+
+fn name_key(name: &str) -> String {
+    name.replace('.', "").split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase()
+}
+
+fn search_candidate<'a>(data: &'a Value, name: &str, exchange: &str) -> Option<&'a Value> {
+    let mut matches = data["result"]["items"].as_array()?.iter().filter(|item| {
+        matches!(item["stockEndType"].as_str(), Some("stock" | "etf"))
+            && item["name"].as_str().is_some_and(|n| name_key(n) == name)
+            && (exchange.is_empty() || item["typeCode"].as_str() == Some(exchange))
+    });
+    let candidate = matches.next()?;
+    matches.next().is_none().then_some(candidate)
+}
+
+fn quote_identity(quote: &Value, candidate: &Value, name: &str) -> Option<(String, String)> {
+    let symbol = quote["symbolCode"].as_str().or_else(|| quote["itemCode"].as_str())?.trim();
+    let exchange = quote["stockExchangeName"].as_str()?;
+    let same_name = ["stockName", "stockNameEng"].into_iter()
+        .filter_map(|field| quote[field].as_str())
+        .any(|n| name_key(n) == name);
+    if !same_name
+        || candidate["code"].as_str() != Some(symbol)
+        || candidate["typeCode"].as_str() != Some(exchange)
+        || candidate["reutersCode"] != quote["reutersCode"]
+        || candidate["stockEndType"] != quote["stockEndType"]
+        || quote["tradeStopType"]["name"].as_str() != Some("TRADING")
+    {
+        return None;
+    }
+    Some((symbol.to_ascii_uppercase(), exchange.into()))
+}
+
+async fn resolve_ticker(mut holding: Holding) -> Option<Holding> {
+    let name = name_key(&holding.name);
+    if name.is_empty() {
+        return None;
+    }
+    let mut url = Url::parse("https://m.stock.naver.com/front-api/search/autoComplete").ok()?;
+    url.query_pairs_mut().append_pair("query", &holding.name).append_pair("target", "stock");
+    let data = serde_json::from_slice(&download(url.as_str()).await.ok()?).ok()?;
+    let candidate = search_candidate(&data, &name, &holding.exchange)?;
+    let code = candidate["reutersCode"].as_str()?;
+    if code.len() > 24 || code.split('.').any(|part| part.is_empty() || !part.bytes().all(|b| b.is_ascii_alphanumeric())) {
+        return None;
+    }
+    let host = if candidate["nationCode"].as_str() == Some("KOR") {
+        "https://m.stock.naver.com/api"
+    } else {
+        "https://api.stock.naver.com"
+    };
+    let quote = serde_json::from_slice(&download(&format!("{host}/stock/{code}/basic")).await.ok()?).ok()?;
+    (holding.symbol, holding.exchange) = quote_identity(&quote, candidate, &name)?;
+    local_symbol(&holding)?;
+    Some(holding)
+}
+
+async fn fill_missing_tickers(basket: &mut Basket) {
+    let mut lookups = JoinSet::new();
+    for (index, holding) in basket.stocks.iter().enumerate().filter(|(_, h)| h.symbol.is_empty()) {
+        let holding = holding.clone();
+        lookups.spawn(async move {
+            // 추가 조회가 지연되면 해당 티커만 비워 두고 ETF 비교를 계속 제공한다.
+            let resolved = tokio::time::timeout(Duration::from_secs(4), resolve_ticker(holding)).await;
+            (index, resolved.ok().flatten())
+        });
+    }
+    while let Some(result) = lookups.join_next().await {
+        if let Ok((index, Some(holding))) = result {
+            basket.stocks[index] = holding;
+        }
+    }
 }
 
 pub(super) async fn fetch(input: &str) -> Result<(Basket, Value)> {
@@ -129,7 +204,8 @@ pub(super) async fn fetch(input: &str) -> Result<(Basket, Value)> {
     let bytes = download(&url)
         .await
         .context("ETF 구성종목을 불러오지 못했습니다")?;
-    let basket = parse_components(&serde_json::from_slice(&bytes)?, domestic)?;
+    let mut basket = parse_components(&serde_json::from_slice(&bytes)?, domestic)?;
+    fill_missing_tickers(&mut basket).await;
     Ok((
         basket,
         json!({"symbol":symbol, "name":fund.name, "market":fund.market,
@@ -140,7 +216,6 @@ pub(super) async fn fetch(input: &str) -> Result<(Basket, Value)> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::research::local_symbol;
 
     #[test]
     fn krx_holdings_keep_reported_weights_without_renormalizing() {
@@ -173,5 +248,37 @@ mod tests {
         assert_eq!(local_symbol(&basket.stocks[0]).as_deref(), Some("BRK.B"));
         assert!(local_symbol(&basket.stocks[1]).is_none());
         assert!(parse_components(&json!({"result":{"components":{"items":[]}}}), false).is_err());
+    }
+
+    #[test]
+    fn missing_ticker_requires_one_exact_name_and_a_matching_active_quote() {
+        let qiagen = json!({
+            "name":"QIAGEN N.V.", "code":"QGEN", "typeCode":"NYSE",
+            "reutersCode":"QGEN.K", "stockEndType":"stock"
+        });
+        let differently_listed = json!({
+            "name":"QIAGEN N.V.", "code":"QIA", "typeCode":"FRANKFURT",
+            "reutersCode":"QIA.DE", "stockEndType":"stock"
+        });
+        let data = json!({"result":{"items":[qiagen.clone(), differently_listed]}});
+        let name = name_key("Qiagen NV");
+        assert!(search_candidate(&data, &name, "").is_none());
+        assert_eq!(search_candidate(&data, &name, "NYSE"), Some(&qiagen));
+
+        let data = json!({"result":{"items":[qiagen]}});
+        assert!(search_candidate(&data, &name_key("Qiagen NV ADR"), "").is_none());
+        assert!(search_candidate(&data, &name_key("Bio-Techne Corporation"), "").is_none());
+        let candidate = search_candidate(&data, &name, "").unwrap();
+        let mut quote = json!({
+            "stockName":"퀴아젠", "stockNameEng":"QIAGEN N.V.", "symbolCode":"QGEN",
+            "stockExchangeName":"NYSE", "reutersCode":"QGEN.K", "stockEndType":"stock",
+            "tradeStopType":{"name":"TRADING"}
+        });
+        assert_eq!(quote_identity(&quote, candidate, &name), Some(("QGEN".into(), "NYSE".into())));
+        quote["stockNameEng"] = json!("QIAGEN N.V. ADR");
+        assert!(quote_identity(&quote, candidate, &name).is_none());
+        quote["stockNameEng"] = json!("QIAGEN N.V.");
+        quote["tradeStopType"]["name"] = json!("STOP");
+        assert!(quote_identity(&quote, candidate, &name).is_none());
     }
 }

@@ -86,6 +86,7 @@ pub fn sector_budget(p: &model::Portfolio, s: &model::Sector) -> Result<f64> {
     Ok(p.asset_class(model::EQUITY).context("equity 자산군 누락")?.target_weight * s.target_weight / 100.0)
 }
 
+#[derive(Clone)]
 struct Holding {
     name: String,
     symbol: String,

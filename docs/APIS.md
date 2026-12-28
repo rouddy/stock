@@ -6,17 +6,20 @@ Stock이 호출하는 외부 서비스와 Stock이 제공하는 API를 저장소
 
 ### 네이버 증권
 
-아래 다섯 경로는 서버가 HTTPS `GET`으로 요청합니다. API 키, 로그인 쿠키, 액세스 토큰 없이 조회합니다.
+서버는 다음 경로를 HTTPS `GET`으로 요청합니다. API 키, 로그인 쿠키, 액세스 토큰 없이 조회합니다.
 
 | 호출 URL | 전달하는 값 | Stock에서 사용하는 데이터 |
 |---|---|---|
 | `https://finance.naver.com/api/sise/etfItemList.nhn` | 없음 | 국내 상장 ETF 코드와 상품명. ETF 검색과 시가총액 비교의 ETF 제외 판정에 사용 |
 | `https://m.stock.naver.com/front-api/stock/domestic/etf/component/list?code={code}` | 국내 ETF 종목코드 | 공개 상위 10개 구성종목의 이름, 종목코드, 편입 비중과 제공되는 경우 기준일 |
 | `https://m.stock.naver.com/front-api/stock/foreign/etf/portfolio?code={code}` | 미국 ETF 티커. NASDAQ 상품에는 `.O`를 붙임 | 공개 상위 10개 구성종목의 이름, 종목코드, 편입 비중과 제공되는 경우 기준일 |
+| `https://m.stock.naver.com/front-api/search/autoComplete?query={name}&target=stock` | ETF 편입 응답에 티커가 없는 종목의 공개 이름 | 이름이 일치하는 종목 후보와 개별 시세 조회용 코드 |
+| `https://m.stock.naver.com/api/stock/{code}/basic` | 국내 종목코드 | 종목명, 코드, 거래소와 거래 상태 확인 |
+| `https://api.stock.naver.com/stock/{code}/basic` | 해외 종목코드와 필요한 거래소 접미사 | 현지 티커, 종목명, 거래소와 거래 상태 확인 |
 | `https://polling.finance.naver.com/api/realtime/domestic/stock/{codes}` | 쉼표로 연결한 국내 종목코드 | `marketValueFullRaw`에서 원화 시가총액 조회 |
 | `https://polling.finance.naver.com/api/realtime/worldstock/stock/{codes}` | 쉼표로 연결한 해외 종목코드와 필요한 거래소 접미사 | `marketValueKrwRaw`에서 원화 환산 시가총액 조회 |
 
-ETF 검색어는 서버가 내려받은 명부에서 처리합니다. 네이버에는 시총이나 편입 내역 조회에 필요한 종목코드만 전달합니다. 시총은 섹터 비교에 쓰며, 원장의 현재가 갱신은 아래 증권사 연동이 담당합니다. [ETF 명부](../server/src/research/catalog.rs) · [ETF 편입 비중](../server/src/research/funds.rs) · [시가총액](../server/src/research/market_caps.rs)
+ETF 검색어는 서버가 내려받은 명부에서 처리합니다. 편입 내역에 티커가 없는 경우에만 공개 종목명으로 검색합니다. 대소문자, 마침표, 연속 공백을 정규화한 뒤 이름이 일치하는 후보가 하나이고 개별 시세에서 같은 종목과 거래소가 확인되면 티커를 채웁니다. 시총은 섹터 비교에 쓰며, 원장의 현재가 갱신은 아래 증권사 연동이 담당합니다. [ETF 명부](../server/src/research/catalog.rs) · [ETF 편입 비중](../server/src/research/funds.rs) · [시가총액](../server/src/research/market_caps.rs)
 
 ### Nasdaq Trader와 iShares
 
