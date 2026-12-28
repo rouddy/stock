@@ -135,13 +135,13 @@ pub(super) fn rows(p: &Portfolio, sector: &Sector, basket: &Basket) -> Result<Ve
         }
     }
     rows.extend(members.into_values().map(|(mut row, amounts)| {
-        // 이름만 같은 종목을 보유 비중 0%로 단정하거나 새 관심종목으로 중복 등록하지 않는다.
-        if row.id.is_none()
-            && row.tracked_stock_id.is_none()
+        // ETF 티커로 관심종목을 추가할 수 있어도 이름만 같은 원장 종목의 보유 비중은 확정할 수 없다.
+        if row.held != Some(true)
             && names_without_ticker.contains(&row.name.trim().to_ascii_uppercase())
         {
-            row.match_status = "unresolved".into();
-            row.target_sector_weight = None;
+            if row.id.is_none() && row.tracked_stock_id.is_none() {
+                row.target_sector_weight = None;
+            }
         } else {
             row.holding = Some(amounts.breakdown(total));
             row.current_sector_weight = amounts.allocated_weight_in(total);

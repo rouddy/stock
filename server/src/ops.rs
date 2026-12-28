@@ -443,11 +443,10 @@ pub async fn watch_etf_stock(
         .context("벤치마크 설정이 변경되었습니다. 새로고침하세요")?;
     // ETF 외부 조회와 쓰기 사이에 다른 요청이 먼저 등록했을 수 있다.
     let key = crate::research::canonical_symbol(symbol);
-    if let Some(existing) = model::load_stocks(&txn).await?.into_iter().find(|s| match &s.symbol {
-        Some(ticker) => crate::research::canonical_symbol(ticker) == key,
-        None => s.name.eq_ignore_ascii_case(name.trim()),
+    if let Some(existing) = model::load_stocks(&txn).await?.into_iter().find(|s| {
+        s.symbol.as_deref().is_some_and(|ticker| crate::research::canonical_symbol(ticker) == key)
     }) {
-        if !existing.family_only || existing.symbol.is_none() {
+        if !existing.family_only {
             bail!("이미 등록된 종목입니다. 기존 분류와 목표를 유지했습니다");
         }
         stock::ActiveModel {
@@ -460,13 +459,21 @@ pub async fn watch_etf_stock(
         txn.commit().await?;
         return Ok(existing.id);
     }
-    let id = upsert_stock_in_txn(&txn, StockInput {
-        name: Some(name.to_owned()),
-        symbol: Some(Some(symbol.to_owned())),
-        asset_class: Some(EQUITY.into()),
-        sector: Some(Some(sector.name)),
+    // 같은 이름의 티커 없는 원본 행과 잔고는 사용자가 연결하기 전까지 그대로 보존한다.
+    let name = non_empty("name", name)?;
+    let id = txn.next_id(LocalId::Stock).await?;
+    let ts = now();
+    stock::ActiveModel {
+        portfolio_id: Set(txn.id),
+        id: Set(id),
+        name: Set(name),
+        symbol: Set(Some(symbol.into())),
+        asset_class: Set(EQUITY.into()),
+        created_at: Set(ts.clone()),
+        updated_at: Set(ts),
         ..Default::default()
-    }, &mut Vec::new()).await?;
+    }.insert(&txn.conn).await?;
+    replace_stock_sectors(&txn, id, &SectorWeights::from([(sector.id, 100.0)])).await?;
     txn.commit().await?;
     Ok(id)
 }
