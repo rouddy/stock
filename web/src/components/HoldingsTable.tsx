@@ -157,7 +157,7 @@ export function HoldingsTable({
                 <td className="name-cell">
                   <span className="name">{h.name}</span>
                   <small>
-                    {h.symbol ?? '티커 없음'} · id {h.id}
+                    {h.symbol ?? '티커 없음'} · 종목 ID {h.stockId} · 잔고 ID {h.id}
                   </small>
                   {h.note && (
                     <small className="note" title={h.note}>

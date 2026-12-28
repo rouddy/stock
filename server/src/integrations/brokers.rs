@@ -18,7 +18,7 @@ use crate::{
     kb::Inquiry,
     model,
     xlsx_import::{
-        self, BrokerFormat, ImportOptions, ParsedAccountData, ParsedHolding, SnapshotTime,
+        self, BrokerFormat, ImportOptions, ParsedAccountData, ParsedHolding, SnapshotSource,
     },
 };
 
@@ -43,6 +43,32 @@ fn symbol(code: &str) -> String {
         code[3..9].to_ascii_uppercase()
     } else {
         code.to_ascii_uppercase()
+    }
+}
+
+// 누락·빈 문자열만 이름으로 대체한다. 형식이 잘못된 응답으로 원장을 교체하지 않는다.
+fn optional_code(row: &Value, key: &str) -> Result<Option<String>> {
+    ensure!(row[key].is_null() || row[key].is_string(), "종목코드 형식이 올바르지 않습니다");
+    Ok(string(row, key).map(symbol))
+}
+
+fn position_name(name: Option<&str>, ticker: &Option<String>) -> Result<String> {
+    name.or(ticker.as_deref()).map(str::to_owned).context("종목명과 종목코드가 모두 없습니다")
+}
+
+// 종목코드가 없는 서로 다른 잔고가 같은 키로 묶이지 않도록 한다.
+#[derive(Eq, PartialEq, Ord, PartialOrd, Hash)]
+enum PositionKey {
+    Ticker(String),
+    Name(String),
+}
+
+impl PositionKey {
+    fn new(ticker: Option<&str>, name: &str) -> Self {
+        match ticker {
+            Some(code) => Self::Ticker(code.to_owned()),
+            None => Self::Name(name.to_ascii_uppercase()),
+        }
     }
 }
 
@@ -135,7 +161,7 @@ async fn apply_account(store: &Store, snapshot: &AccountSnapshot) -> Result<Vec<
             valuation_date: Some(&date),
             ..Default::default()
         },
-        SnapshotTime::AtApply,
+        SnapshotSource::BrokerApi(snapshot.provider),
         // 조회에 성공한 시장의 주식만 교체한다.
         |old, stock| {
             let covered = if old.currency == "KRW" {
@@ -153,19 +179,16 @@ async fn apply_account(store: &Store, snapshot: &AccountSnapshot) -> Result<Vec<
                     } else {
                         stock.asset_class == model::EQUITY
                     };
-                    is_stock
-                        && stock
-                            .symbol
-                            .as_deref()
-                            .is_some_and(|symbol| match snapshot.provider {
-                                kiwoom::PROVIDER => {
-                                    super::market::is_kiwoom_stock(symbol, &old.currency)
-                                }
-                                toss::PROVIDER | ls::PROVIDER => {
-                                    super::market::is_kr_us_stock(symbol, &old.currency)
-                                }
-                                _ => super::market::is_quote_symbol(symbol),
-                            })
+                    is_stock && match stock.symbol.as_deref() {
+                        Some(symbol) => match snapshot.provider {
+                            kiwoom::PROVIDER => super::market::is_kiwoom_stock(symbol, &old.currency),
+                            toss::PROVIDER | ls::PROVIDER => super::market::is_kr_us_stock(symbol, &old.currency),
+                            _ => super::market::is_quote_symbol(symbol),
+                        },
+                        None => old.api_provider.as_deref() == Some(snapshot.provider)
+                            && (!matches!(snapshot.provider, kiwoom::PROVIDER | toss::PROVIDER | ls::PROVIDER)
+                                || matches!(old.currency.as_str(), "KRW" | "USD")),
+                    }
                 })
         },
     )
@@ -274,11 +297,8 @@ async fn kb_holdings(
             if q == 0.0 {
                 continue;
             }
-            let code = symbol(
-                string(row, if foreign { "is_cd" } else { "is_no" })
-                    .context("KB 종목코드가 없습니다")?,
-            );
-            let name = string(row, "is_nm").unwrap_or(&code).to_owned();
+            let code = optional_code(row, if foreign { "is_cd" } else { "is_no" })?;
+            let name = position_name(string(row, "is_nm"), &code)?;
             let (currency, price, cost_basis) = if foreign {
                 let currency = string(row, "crncy_clsf_nm")
                     .and_then(currency_name)
@@ -291,16 +311,20 @@ async fn kb_holdings(
                     price,
                     number(&row["byng_avr_prc_p4"]).filter(|p| *p > 0.0),
                 )
-            } else {
-                let price = match prices.and_then(|prices| holding_price(prices, &code, "KRW")) {
+            } else if let Some(code) = &code {
+                let price = match prices.and_then(|prices| holding_price(prices, code, "KRW")) {
                     Some(price) => price,
-                    None => kb_domestic_price(store, &code).await?,
+                    None => kb_domestic_price(store, code).await?,
                 };
+                ("KRW", price, None)
+            } else {
+                let price = number(&row["now_prc"]).filter(|p| *p > 0.0)
+                    .context("KB 국내주식의 종목코드와 현재가가 모두 없습니다")?;
                 ("KRW", price, None)
             };
             holdings.push(ParsedHolding {
                 name,
-                symbol: Some(code),
+                symbol: code,
                 currency: currency.into(),
                 quantity: Some(q),
                 price: Some(price),
@@ -497,15 +521,16 @@ fn toss_holdings(data: &Value) -> Result<Vec<ParsedHolding>> {
         if quantity == 0.0 {
             continue;
         }
-        let code = string(row, "symbol")
-            .context("토스증권 종목코드가 없습니다")?
-            .to_ascii_uppercase();
+        let code = optional_code(row, "symbol")?;
+        let name = position_name(string(row, "name"), &code)?;
+        if let Some(code) = &code {
+            ensure!(
+                toss::is_symbol(code) && (currency != "KRW" || is_domestic_symbol(code)),
+                "토스증권 종목코드가 올바르지 않습니다"
+            );
+        }
         ensure!(
-            toss::is_symbol(&code) && (currency != "KRW" || is_domestic_symbol(&code)),
-            "토스증권 종목코드가 올바르지 않습니다"
-        );
-        ensure!(
-            seen.insert((code.clone(), currency)),
+            seen.insert((PositionKey::new(code.as_deref(), &name), currency)),
             "토스증권 잔고에 중복 종목이 있습니다"
         );
         let price = number(&row["lastPrice"])
@@ -525,8 +550,8 @@ fn toss_holdings(data: &Value) -> Result<Vec<ParsedHolding>> {
                     .filter(|value| value.is_finite())
             });
         holdings.push(ParsedHolding {
-            name: string(row, "name").unwrap_or(&code).to_owned(),
-            symbol: Some(code),
+            name,
+            symbol: code,
             currency: currency.into(),
             quantity: Some(quantity),
             price: Some(price),
@@ -657,7 +682,7 @@ fn combined_holdings(
         value: f64,
         purchase: Option<f64>,
     }
-    let mut positions = BTreeMap::<String, Position>::new();
+    let mut positions = BTreeMap::<PositionKey, Position>::new();
     for row in rows {
         let quantity = number(&row[fields.quantity])
             .filter(|qty| *qty >= 0.0)
@@ -665,25 +690,23 @@ fn combined_holdings(
         if quantity == 0.0 {
             continue;
         }
-        let code = string(&row, fields.code)
-            .context("종목코드가 없습니다")?
-            .to_ascii_uppercase();
-        let ticker = if us {
+        let mut ticker = optional_code(&row, fields.code)?;
+        if us {
             ensure!(is_usd(&row), "미국주식 거래 통화가 올바르지 않습니다");
-            ensure!(is_us_symbol(&code), "미국 종목코드가 올바르지 않습니다");
-            code
-        } else {
-            let ticker = if code.len() == 7 {
-                code.strip_prefix(['A', 'J', 'Q']).unwrap_or(&code)
+            ensure!(ticker.as_deref().is_none_or(is_us_symbol), "미국 종목코드가 올바르지 않습니다");
+        } else if let Some(code) = &ticker {
+            let domestic = if code.len() == 7 {
+                code.strip_prefix(['A', 'J', 'Q']).unwrap_or(code)
             } else {
-                &code
+                code
             };
             ensure!(
-                is_domestic_symbol(ticker),
+                is_domestic_symbol(domestic),
                 "국내 종목코드가 올바르지 않습니다"
             );
-            ticker.to_owned()
-        };
+            ticker = Some(domestic.to_owned());
+        }
+        let name = position_name(string(&row, fields.name), &ticker)?;
         let value = number(&row[fields.evaluation])
             .filter(|amount| *amount >= 0.0)
             .or_else(|| number(&row[fields.price]).map(|price| price.abs() * quantity))
@@ -695,7 +718,7 @@ fn combined_holdings(
             .filter(|cost| cost.is_finite() && *cost > 0.0);
         // 신용·현금 잔고나 일반·소수점 잔고가 종목별 여러 행으로 반환될 수 있다.
         positions
-            .entry(ticker.clone())
+            .entry(PositionKey::new(ticker.as_deref(), &name))
             .and_modify(|position| {
                 position.quantity += quantity;
                 position.value += value;
@@ -704,8 +727,8 @@ fn combined_holdings(
                     .zip(purchase)
                     .map(|(left, right)| left + right);
             })
-            .or_insert_with(|| Position {
-                name: string(&row, fields.name).unwrap_or(&ticker).to_owned(),
+            .or_insert(Position {
+                name,
                 quantity,
                 value,
                 purchase,
@@ -713,7 +736,7 @@ fn combined_holdings(
     }
     positions
         .into_iter()
-        .map(|(ticker, position)| {
+        .map(|(key, position)| {
             let price = position.value / position.quantity;
             ensure!(
                 position.quantity.is_finite() && position.value.is_finite() && price.is_finite(),
@@ -722,7 +745,10 @@ fn combined_holdings(
             let purchase = position.purchase.filter(|cost| cost.is_finite());
             Ok(ParsedHolding {
                 name: position.name,
-                symbol: Some(ticker),
+                symbol: match key {
+                    PositionKey::Ticker(symbol) => Some(symbol),
+                    PositionKey::Name(_) => None,
+                },
                 currency: currency.into(),
                 quantity: Some(position.quantity),
                 price: Some(price),
@@ -764,8 +790,9 @@ fn kis_holdings(rows: Vec<Value>, overseas: bool) -> Result<Vec<ParsedHolding>> 
         if quantity == 0.0 {
             continue;
         }
-        let code = symbol(string(&row, "pdno").context("종목코드가 없습니다")?);
-        let ticker = if overseas {
+        let code = optional_code(&row, "pdno")?;
+        let name = position_name(string(&row, "prdt_name").or_else(|| string(&row, "ovrs_item_name")), &code)?;
+        let ticker = if overseas && let Some(code) = &code {
             let suffix = match string(&row, "ovrs_excg_cd") {
                 Some("SEHK" | "HKS") => Some("HK"),
                 Some("SHAA" | "SHS") => Some("SS"),
@@ -775,9 +802,9 @@ fn kis_holdings(rows: Vec<Value>, overseas: bool) -> Result<Vec<ParsedHolding>> 
                 Some("VNSE" | "HSX") => Some("HSX"),
                 _ => None,
             };
-            suffix.map_or_else(|| code.clone(), |suffix| format!("{code}.{suffix}"))
+            Some(suffix.map_or_else(|| code.clone(), |suffix| format!("{code}.{suffix}")))
         } else {
-            code.clone()
+            code
         };
         let currency = if overseas {
             crate::ops::normalize_currency(
@@ -791,7 +818,7 @@ fn kis_holdings(rows: Vec<Value>, overseas: bool) -> Result<Vec<ParsedHolding>> 
             "해외주식 거래 통화가 올바르지 않습니다"
         );
         ensure!(
-            seen.insert((ticker.clone(), currency.clone())),
+            seen.insert((PositionKey::new(ticker.as_deref(), &name), currency.clone())),
             "같은 종목이 잔고에 중복 반환되었습니다"
         );
         let price = number(&row[price_key])
@@ -810,11 +837,8 @@ fn kis_holdings(rows: Vec<Value>, overseas: bool) -> Result<Vec<ParsedHolding>> 
             .filter(|value| *value > 0.0)
             .or_else(|| basis.map(|value| value * quantity));
         holdings.push(ParsedHolding {
-            name: string(&row, "prdt_name")
-                .or_else(|| string(&row, "ovrs_item_name"))
-                .unwrap_or(&code)
-                .to_owned(),
-            symbol: Some(ticker),
+            name,
+            symbol: ticker,
             currency,
             quantity: Some(quantity),
             price: Some(price),
@@ -861,6 +885,78 @@ mod tests {
     use super::*;
     use crate::{db, ops};
     use serde_json::json;
+
+    #[test]
+    fn broker_positions_without_codes_require_names_and_keep_distinct_securities() -> Result<()> {
+        let rows = kiwoom_holdings(vec![
+            json!({"stk_cd":"","frgn_stk_nm":"코히어런트","poss_qty":2,"evlt_amt":200}),
+            json!({"frgn_stk_nm":"마벨","poss_qty":3,"evlt_amt":210}),
+            json!({"frgn_stk_nm":"코히어런트","poss_qty":1,"evlt_amt":100}),
+        ], true)?;
+        assert_eq!(rows.len(), 2);
+        assert!(rows.iter().all(|h| h.symbol.is_none()));
+        assert_eq!(rows.iter().find(|h| h.name == "코히어런트").unwrap().market_value, 300.0);
+        assert!(kiwoom_holdings(vec![json!({"stk_cd":"!","frgn_stk_nm":"오류","poss_qty":1,"evlt_amt":100})], true).is_err());
+        let ls = ls_holdings(vec![json!({"IsuNm":"미확인","BnsBaseBalQty":1,"BalEvalAmt":500})], false)?;
+        assert!(ls[0].symbol.is_none());
+        let kis = kis_holdings(vec![json!({"pdno":null,"ovrs_item_name":"미확인","ovrs_excg_cd":"TKSE",
+            "cblc_qty13":2,"frcr_evlu_amt2":3000,"buy_crcy_cd":"JPY"})], true)?;
+        assert_eq!((kis[0].symbol.as_deref(), kis[0].currency.as_str()), (None, "JPY"));
+        assert!(kis_holdings(vec![json!({"hldg_qty":2,"prpr":100})], false).is_err());
+        assert!(toss_holdings(&json!({"items":[
+            {"currency":"USD","marketCountry":"US","quantity":1,"lastPrice":50}
+        ]})).is_err());
+        assert!(optional_code(&json!({"is_cd":123}), "is_cd").is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn api_snapshot_reuses_linked_file_balance_and_retires_only_its_own_uncoded_rows() -> Result<()> {
+        use sea_orm::ConnectionTrait;
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("portfolio.db");
+        let store = Store::new(db::connect(&path).await?, &path);
+        let db = &store.db;
+        ops::upsert_accounts(db, vec![ops::AccountInput {
+            company: Some("토스증권".into()), account_number: Some("012-34567890".into()),
+            account_type: Some("general".into()), ..Default::default()
+        }]).await?;
+        super::super::market::save_fx(&store, BTreeMap::from([("USD".into(), 1400.0)])).await?;
+        ops::upsert_stocks(db, vec![
+            ops::StockInput { name: Some("코히어런트".into()), asset_class: Some("equity".into()), ..Default::default() },
+            ops::StockInput { name: Some("Coherent".into()), symbol: Some(Some("COHR".into())),
+                asset_class: Some("equity".into()), ..Default::default() },
+            ops::StockInput { name: Some("파일 전용".into()), asset_class: Some("equity".into()), ..Default::default() },
+        ]).await?;
+        db.conn.execute_raw(db.statement("UPDATE portfolio_stocks SET parent_id=2 WHERE portfolio_id=? AND id=1")).await?;
+        ops::upsert_holdings(db, [1,3].into_iter().map(|id| ops::HoldingInput {
+            stock_id: Some(id), account_id: Some(Some(1)), currency: Some("USD".into()),
+            market_value: Some(30.0), ..Default::default()
+        }).collect()).await?;
+        let mut snapshot = AccountSnapshot {
+            provider: toss::PROVIDER, key: "01234567890".into(), domestic: false, overseas: true,
+            holdings: toss_holdings(&json!({"items":[
+                {"symbol":"COHR","name":"코히런트","currency":"USD","marketCountry":"US","quantity":2,"lastPrice":75},
+                {"symbol":"","name":"티커 누락","currency":"USD","marketCountry":"US","quantity":1,"lastPrice":40}
+            ]}))?,
+        };
+        for _ in 0..2 {
+            apply_account(&store, &snapshot).await?;
+            let rows = model::load_holdings(db).await?;
+            assert_eq!(rows.len(), 3);
+            assert_eq!((rows[0].id, rows[0].stock_id, rows[0].market_value), (1,1,150.0));
+            assert_eq!(model::load_snapshot(db).await?.holdings[0].stock_id, 2);
+            let unknown = model::load_stock(db, rows[2].stock_id).await?.unwrap();
+            assert_eq!((unknown.name.as_str(), unknown.symbol, unknown.parent_id), ("티커 누락", None, None));
+        }
+        snapshot.holdings.clear();
+        apply_account(&store, &snapshot).await?;
+        let rows = model::load_holdings(db).await?;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].stock_id, 3);
+        assert_eq!(model::load_stocks(db).await?.len(), 4);
+        Ok(())
+    }
 
     #[test]
     fn ls_uses_trade_date_quantities_and_combines_fractional_shares_in_usd() -> Result<()> {

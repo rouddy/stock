@@ -2,8 +2,9 @@ import { useRef, useState } from 'react'
 import { portfolioFetch } from '../api'
 import { Card } from './Cards'
 
-export function HoldingsImport({ onSaved }: { onSaved: () => Promise<void> }) {
+export function HoldingsImport({ onSaved, onManageStocks }: { onSaved: () => Promise<void>; onManageStocks?: () => void }) {
   const [importStatus, setImportStatus] = useState<string | null>(null)
+  const [unresolved, setUnresolved] = useState<string[]>([])
   const [importing, setImporting] = useState(false)
   const [pendingImport, setPendingImport] = useState<{ file: File; currencies: string[] } | null>(null)
   const fileInputRef = useRef<HTMLInputElement>(null)
@@ -11,6 +12,7 @@ export function HoldingsImport({ onSaved }: { onSaved: () => Promise<void> }) {
   const importFile = async (file: File, fxRates?: Record<string, number>) => {
     setImporting(true)
     setImportStatus(null)
+    setUnresolved([])
     try {
       const formData = new FormData()
       formData.append('file', file)
@@ -37,6 +39,7 @@ export function HoldingsImport({ onSaved }: { onSaved: () => Promise<void> }) {
       const data = (await res.json()) as {
         broker_format: string
         accounts: ImportAccSummary[]
+        unresolved_stocks?: string[]
         warnings: string[]
       }
       const accSummaries = data.accounts
@@ -46,6 +49,7 @@ export function HoldingsImport({ onSaved }: { onSaved: () => Promise<void> }) {
         )
         .join(' · ')
       setPendingImport(null)
+      setUnresolved(data.unresolved_stocks ?? [])
       setImportStatus(`[${data.broker_format}] 가져오기 완료: ${accSummaries}`)
       await onSaved()
     } catch (err) {
@@ -84,6 +88,12 @@ export function HoldingsImport({ onSaved }: { onSaved: () => Promise<void> }) {
       {importStatus && (
         <div role={importStatus.startsWith('오류') ? 'alert' : 'status'} className={importStatus.startsWith('오류') ? 'error-banner' : 'meta'}>
           {importStatus}
+        </div>
+      )}
+      {unresolved.length > 0 && (
+        <div className="notice-banner" role="status">
+          티커를 확인하지 못한 주식을 원본명으로 보관했습니다. {unresolved.join(', ')}
+          {onManageStocks && <button type="button" className="button sm" onClick={onManageStocks}>종목 관리 열기</button>}
         </div>
       )}
       {pendingImport && (

@@ -35,6 +35,7 @@ pub fn canonical_symbol(symbol: &str) -> String {
     match symbol.rsplit_once('.') {
         Some((base, "KS" | "KQ")) if domestic_code(base) => base.into(),
         Some((base, "NAS" | "NASDAQ" | "NYS" | "NYSE" | "AMX" | "AMEX")) => base.into(),
+        Some((base, "O" | "K")) if (1..=5).contains(&base.len()) && base.bytes().all(|b| b.is_ascii_uppercase()) => base.into(),
         Some((base, "TSE")) => format!("{base}.T"),
         Some((base, "HK" | "HKS")) if (1..=5).contains(&base.len()) && base.bytes().all(|b| b.is_ascii_digit()) => {
             // 증권사와 ETF의 00700, 시세의 0700은 같은 홍콩 상장 종목이다.

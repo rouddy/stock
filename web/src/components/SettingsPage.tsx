@@ -21,18 +21,20 @@ import { BenchmarkEditor } from './BenchmarkEditor'
 import { SegmentedBar } from './Charts'
 import { LevelBadge, StatusBadge } from './StatusBadge'
 import { TipRows } from './Tooltip'
+import { StockTickers } from './StockTickers'
 
 const EQUITY = 'equity'
 const CODE_RE = /^[a-z0-9_]+$/
 const UNCLASSIFIED_FILTER = '__unclassified__'
 
-type SettingsTabId = 'allocation' | 'philosophy' | 'import' | 'integrations' | 'mcp'
+type SettingsTabId = 'allocation' | 'philosophy' | 'import' | 'integrations' | 'tickers' | 'mcp'
 
 const SETTINGS_TABS: { id: SettingsTabId; label: string }[] = [
   { id: 'allocation', label: '자산배분' },
   { id: 'philosophy', label: '투자철학' },
   { id: 'import', label: '엑셀 가져오기' },
   { id: 'integrations', label: '연동' },
+  { id: 'tickers', label: '종목 관리' },
   { id: 'mcp', label: 'MCP 토큰' },
 ]
 
@@ -1897,6 +1899,7 @@ export function SettingsPage({
   onSaved,
   onDirtyChange,
   initialTab,
+  admin,
 }: {
   data: Dashboard
   view: PortfolioView
@@ -1905,12 +1908,16 @@ export function SettingsPage({
   onSaved: () => Promise<void>
   onDirtyChange: (dirty: boolean) => void
   initialTab: string | null
+  admin: boolean
 }) {
-  const [activeTab, setActiveTab] = useState<SettingsTabId>(() =>
-    SETTINGS_TABS.find(tab => tab.id === initialTab)?.id ?? 'allocation')
+  const tabs = SETTINGS_TABS.filter(tab => admin || tab.id !== 'tickers')
+  const [selectedTab, setActiveTab] = useState<SettingsTabId>(() =>
+    tabs.find(tab => tab.id === initialTab)?.id ?? 'allocation')
+  const activeTab = selectedTab === 'tickers' && !admin ? 'allocation' : selectedTab
   function selectTab(tab: SettingsTabId) {
     setActiveTab(tab)
     if (tab === 'integrations') setVisitedIntegrations(true)
+    if (tab === 'tickers') setVisitedTickers(true)
     window.history.replaceState(null, '', `#settings?tab=${tab}`)
   }
   const [strategyVersion, setStrategyVersion] = useState(0)
@@ -1918,6 +1925,8 @@ export function SettingsPage({
   const [dirtyAc, setDirtyAc] = useState(false)
   const [dirtySec, setDirtySec] = useState(false)
   const [visitedIntegrations, setVisitedIntegrations] = useState(activeTab === 'integrations')
+  const [visitedTickers, setVisitedTickers] = useState(activeTab === 'tickers')
+  const [dirtyTickers, setDirtyTickers] = useState(false)
   const [dirtyIntegrations, setDirtyIntegrations] = useState(false)
   const [dirtyStocks, setDirtyStocks] = useState(false)
   const [filterAssetClass, setFilterAssetClass] = useState('')
@@ -1931,8 +1940,8 @@ export function SettingsPage({
   }, [initialSectorId])
 
   useEffect(() => {
-    onDirtyChange(dirtyAc || dirtySec || dirtyStocks || dirtyIntegrations || dirtyPhilosophy)
-  }, [dirtyAc, dirtySec, dirtyStocks, dirtyIntegrations, dirtyPhilosophy, onDirtyChange])
+    onDirtyChange(dirtyAc || dirtySec || dirtyStocks || dirtyIntegrations || dirtyPhilosophy || (admin && dirtyTickers))
+  }, [admin, dirtyAc, dirtySec, dirtyStocks, dirtyIntegrations, dirtyPhilosophy, dirtyTickers, onDirtyChange])
 
   useEffect(() => {
     if (filterAssetClass && !data.strategy.assetClasses.some((a) => a.code === filterAssetClass)) {
@@ -1971,7 +1980,7 @@ export function SettingsPage({
     <div className="settings-page">
       {view === 'combined' && <p className="settings-scope">내 분류와 목표는 개인·가족 화면에 함께 적용됩니다. 가족이 보유한 종목을 분류해도 내 관심종목에는 추가되지 않습니다. 계좌 연동과 엑셀 가져오기는 내 계좌에만 적용됩니다.</p>}
       <div className="tabs" role="tablist" aria-label="설정 탭">
-        {SETTINGS_TABS.map((tab) => (
+        {tabs.map((tab) => (
           <button
             key={tab.id}
             type="button"
@@ -2028,10 +2037,13 @@ export function SettingsPage({
         </div>
       </div>
       <div hidden={activeTab !== 'import'} role="tabpanel" id="panel-import" aria-labelledby="tab-import">
-        <HoldingsImport onSaved={onSaved} />
+        <HoldingsImport onSaved={onSaved} onManageStocks={admin ? () => selectTab('tickers') : undefined} />
       </div>
       {visitedIntegrations && <div hidden={activeTab !== 'integrations'} role="tabpanel" id="panel-integrations" aria-labelledby="tab-integrations">
         <Integrations onDirtyChange={setDirtyIntegrations} onSaved={onSaved} />
+      </div>}
+      {admin && visitedTickers && <div hidden={activeTab !== 'tickers'} role="tabpanel" id="panel-tickers" aria-labelledby="tab-tickers">
+        <StockTickers active={activeTab === 'tickers'} assetClasses={data.strategy.assetClasses} onDirtyChange={setDirtyTickers} onSaved={onSaved} />
       </div>}
       {activeTab === 'mcp' && <div role="tabpanel" id="panel-mcp" aria-labelledby="tab-mcp">
         <McpToken key={memberIds.join(',')} />

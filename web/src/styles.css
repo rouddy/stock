@@ -954,6 +954,95 @@ button.sort:hover {
   gap: 16px;
 }
 
+.ticker-tools {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 12px;
+  margin-bottom: 12px;
+}
+
+.ticker-editor {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 12px;
+  overflow-wrap: anywhere;
+  padding: 12px;
+  margin-bottom: 14px;
+  background: var(--surface-1);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+}
+
+.ticker-editor .ticker-tools,
+.ticker-editor .card-sub {
+  margin: 0;
+}
+
+.ticker-tools .cell-select,
+.ticker-tools .cell-input {
+  min-width: 0;
+  max-width: 100%;
+}
+
+.ticker-editor .cell-select {
+  width: min(100%, 28rem);
+}
+
+.ticker-table td {
+  overflow-wrap: anywhere;
+  word-break: keep-all;
+}
+
+.ticker-actions {
+  display: flex;
+  gap: 6px;
+  white-space: nowrap;
+}
+
+@media (max-width: 760px) {
+  .ticker-tools input[type="search"] {
+    width: 100%;
+  }
+
+  .ticker-table,
+  .ticker-table tbody {
+    display: block;
+  }
+
+  .ticker-table thead {
+    position: absolute;
+    clip-path: inset(50%);
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+  }
+
+  .ticker-table tbody tr {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    gap: 8px 12px;
+    padding: 14px 0;
+    border-top: 1px solid var(--grid);
+  }
+
+  table.data.ticker-table td {
+    min-width: 0;
+    max-width: none;
+    padding: 0;
+    border-bottom: 0;
+  }
+
+  .ticker-table td:nth-child(2) {
+    color: var(--text-secondary);
+    font-size: 12px;
+  }
+
+  .ticker-table td:nth-child(n+3) {
+    grid-column: 1 / -1;
+  }
+}
+
 .editor-head-actions {
   display: flex;
   align-items: center;

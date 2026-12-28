@@ -1,4 +1,4 @@
-//! 종목 마스터 (모니터링 · 분류 · 목표 비중 · 태그 · 메모, 1종목 1행).
+//! 종목 마스터와 티커 없는 증권사 원본. parent_id는 동일 원장의 대표 종목을 가리킨다.
 //! 보유 여부와 무관하게 존재하며, exposures/strategy_tags는 JSON 배열 문자열이다.
 
 use sea_orm::entity::prelude::*;
@@ -14,6 +14,8 @@ pub struct Model {
     pub family_only: bool,
     pub name: String,
     pub symbol: Option<String>,
+    pub parent_id: Option<i64>,
+    pub display_name: Option<String>,
     pub asset_class: String,
     pub target_weight: Option<f64>,
     pub exposures: String,

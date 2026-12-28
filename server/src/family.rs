@@ -177,7 +177,7 @@ pub async fn combined_in_txn(db: &PortfolioDb<DatabaseTransaction>) -> Result<(P
     if family.len() == 1 {
         return Ok((model::load_portfolio(db).await?, 1));
     }
-    let mut combined = model::load_with_classifications(db).await?;
+    let mut combined = model::load_raw_portfolio(db).await?;
     combined.holdings.retain(crate::summary::holding_is_nonzero);
     for account in &mut combined.accounts {
         account.portfolio_owner = Some(me.email.clone());
@@ -188,6 +188,7 @@ pub async fn combined_in_txn(db: &PortfolioDb<DatabaseTransaction>) -> Result<(P
     for other in family.iter().filter(|u| u.id != me.id) {
         append_member(&mut combined, other, &db.conn).await?;
     }
+    combined.resolve_stocks();
     // 매도·탈퇴 후에도 내 분류는 남기되 보유분이 없으면 목표와 알림에 포함하지 않는다.
     combined.stocks.retain(|s| !s.family_only || combined.holdings.iter().any(|h| h.stock_id == s.id));
     Ok((combined, family.len()))
@@ -212,7 +213,7 @@ fn member_id(member: i64, local: i64) -> Result<i64> {
 
 pub fn same_stock(a: &Stock, symbol: Option<&str>, name: &str) -> bool {
     match (&a.symbol, symbol) {
-        (Some(x), Some(y)) => x.eq_ignore_ascii_case(y),
+        (Some(x), Some(y)) => crate::research::canonical_symbol(x) == crate::research::canonical_symbol(y),
         (None, None) => a.name.eq_ignore_ascii_case(name),
         _ => false,
     }
@@ -233,9 +234,11 @@ async fn append_member(combined: &mut Portfolio, user: &User, conn: &DatabaseTra
         .all(conn).await?.into_iter().map(|f| (f.currency, f.rate)).collect();
     let stocks = stock::Entity::find().filter(stock::Column::PortfolioId.eq(user.portfolio_id))
         .select_only()
-        .columns([stock::Column::Id, stock::Column::Name, stock::Column::Symbol, stock::Column::AssetClass])
-        .into_tuple::<(i64, String, Option<String>, String)>().all(conn).await?
-        .into_iter().map(|(id, name, symbol, class)| (id, (name, symbol, class))).collect::<HashMap<_, _>>();
+        .columns([stock::Column::Id, stock::Column::Name, stock::Column::Symbol, stock::Column::AssetClass,
+            stock::Column::ParentId, stock::Column::DisplayName])
+        .into_tuple::<(i64, String, Option<String>, String, Option<i64>, Option<String>)>().all(conn).await?
+        .into_iter().map(|(id, name, symbol, class, parent, display)| (id, (display.unwrap_or(name), symbol, class, parent)))
+        .collect::<HashMap<_, _>>();
     let holdings = holding::Entity::find().filter(holding::Column::PortfolioId.eq(user.portfolio_id))
         .order_by_asc(holding::Column::Id).all(conn).await?;
     let mut ids = HashMap::new();
@@ -245,15 +248,20 @@ async fn append_member(combined: &mut Portfolio, user: &User, conn: &DatabaseTra
         if !crate::summary::holding_is_nonzero(&h) {
             continue;
         }
+        if let Some((_, _, _, Some(parent))) = stocks.get(&h.stock_id) {
+            h.stock_id = *parent;
+        }
         let id = if let Some(&id) = ids.get(&h.stock_id) {
             id
         } else {
-            let (name, symbol, class) = stocks.get(&h.stock_id).context("보유 종목을 찾을 수 없습니다")?;
+            let (name, symbol, class, _) = stocks.get(&h.stock_id).context("보유 종목을 찾을 수 없습니다")?;
             let mut s = Stock {
                 family_only: true,
                 id: member_id(user.id, h.stock_id)?,
                 name: name.clone(),
                 symbol: symbol.clone(),
+                parent_id: None,
+                display_name: None,
                 asset_class: class.clone(),
                 sector_weights: Default::default(),
                 target_weight: None,

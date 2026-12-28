@@ -12,6 +12,8 @@ pub struct Model {
     pub id: i64,
     /// stocks.id (ON DELETE RESTRICT)
     pub stock_id: i64,
+    /// 이 잔고를 마지막으로 가져온 증권사 API. 파일과 수동 입력은 NULL.
+    pub api_provider: Option<String>,
     pub owner: String,
     /// accounts.id. NULL = 계좌 미지정
     pub account_id: Option<i64>,

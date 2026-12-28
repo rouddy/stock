@@ -6,6 +6,7 @@ use crate::{
 };
 use anyhow::{Context, Result};
 use async_graphql::SimpleObject;
+use serde::Serialize;
 use serde_json::Value;
 use std::{
     collections::BTreeMap,
@@ -150,7 +151,7 @@ fn parse_caps(data: &Value, domestic: bool) -> Result<BTreeMap<String, Cap>> {
         } else {
             (&row["reutersCode"], &row["marketValueKrwRaw"])
         };
-        let krw = amount.as_f64().or_else(|| amount.as_str()?.parse().ok());
+        let krw = quote_number(amount);
         if let (Some(key), Some(krw), Some(stamp)) =
             (key.as_str(), krw, row["localTradedAt"].as_str())
             && krw > 0.0
@@ -169,14 +170,22 @@ fn parse_caps(data: &Value, domestic: bool) -> Result<BTreeMap<String, Cap>> {
     Ok(result)
 }
 
-async fn fetch_caps(keys: &[String], domestic: bool) -> Result<BTreeMap<String, Cap>> {
+fn quote_number(value: &Value) -> Option<f64> {
+    value.as_f64().or_else(|| value.as_str()?.parse().ok())
+}
+
+async fn fetch_quotes(codes: &[String], domestic: bool) -> Result<Value> {
     let market = if domestic { "domestic" } else { "worldstock" };
-    let codes: Vec<_> = keys.iter().flat_map(|key| quote_codes(key)).collect();
     let url = format!(
         "https://polling.finance.naver.com/api/realtime/{market}/stock/{}",
         codes.join(",")
     );
-    let quotes = parse_caps(&serde_json::from_slice(&download(&url).await?)?, domestic)?;
+    Ok(serde_json::from_slice(&download(&url).await?)?)
+}
+
+async fn fetch_caps(keys: &[String], domestic: bool) -> Result<BTreeMap<String, Cap>> {
+    let codes: Vec<_> = keys.iter().flat_map(|key| quote_codes(key)).collect();
+    let quotes = parse_caps(&fetch_quotes(&codes, domestic).await?, domestic)?;
     Ok(keys
         .iter()
         .filter_map(|key| {
@@ -184,6 +193,53 @@ async fn fetch_caps(keys: &[String], domestic: bool) -> Result<BTreeMap<String, 
             Some((key.clone(), cap.clone()))
         })
         .collect())
+}
+
+#[derive(Serialize)]
+pub struct TickerQuote {
+    pub symbol: String,
+    name: String,
+    price: f64,
+    currency: Option<String>,
+    exchange: Option<String>,
+}
+
+fn parse_ticker_quote(data: &Value, symbol: &str, codes: &[String], domestic: bool) -> Result<Option<TickerQuote>> {
+    let rows = data["datas"].as_array().context("시세 응답 형식 오류")?;
+    let code_field = if domestic { "itemCode" } else { "reutersCode" };
+    Ok(codes.iter().find_map(|code| {
+        let row = rows.iter().find(|row| row[code_field].as_str() == Some(code))?;
+        let name = row["stockName"].as_str()?.trim();
+        let price = quote_number(&row["closePriceRaw"])?;
+        if name.is_empty() || !price.is_finite() || price <= 0.0 {
+            return None;
+        }
+        Some(TickerQuote {
+            symbol: symbol.into(),
+            name: name.into(),
+            price,
+            currency: row["currencyType"]["code"].as_str().map(str::to_owned),
+            exchange: row["stockExchangeType"]["nameKor"].as_str().map(str::to_owned),
+        })
+    }))
+}
+
+pub fn ticker_lookup_key(symbol: &str) -> Option<String> {
+    let symbol = symbol.trim();
+    if symbol.len() > 24 {
+        return None;
+    }
+    let key = super::canonical_symbol(symbol);
+    (!quote_codes(&key).is_empty()).then_some(key)
+}
+
+pub async fn ticker_quote(key: &str) -> Result<Option<TickerQuote>> {
+    let codes = quote_codes(key);
+    if codes.is_empty() {
+        return Ok(None);
+    }
+    let domestic = super::domestic_code(key);
+    parse_ticker_quote(&fetch_quotes(&codes, domestic).await?, key, &codes, domestic)
 }
 
 type Quotes = BTreeMap<String, (Instant, Option<Cap>)>;
@@ -241,8 +297,7 @@ fn filter_funds(positions: &mut BTreeMap<String, Position>, etfs: &catalog::Cata
     incomplete
 }
 
-pub async fn analyze(p: &Portfolio, sector_id: i64) -> Result<SectorMarketCaps> {
-    p.sector(sector_id).context("등록된 섹터를 지정하세요")?;
+fn company_positions(p: &Portfolio, sector_id: i64) -> (SectorAmounts, BTreeMap<String, Position>) {
     let (sector_total, holdings) = summary::sector_holdings(p, sector_id);
     let mut positions = BTreeMap::<String, Position>::new();
     for (stock_id, amounts) in holdings {
@@ -259,6 +314,12 @@ pub async fn analyze(p: &Portfolio, sector_id: i64) -> Result<SectorMarketCaps> 
             row.amounts.add(amounts);
         }
     }
+    (sector_total, positions)
+}
+
+pub async fn analyze(p: &Portfolio, sector_id: i64) -> Result<SectorMarketCaps> {
+    p.sector(sector_id).context("등록된 섹터를 지정하세요")?;
+    let (sector_total, mut positions) = company_positions(p, sector_id);
     if positions.is_empty() {
         return Ok(compare(sector_total, positions, &BTreeMap::new(), false));
     }
@@ -283,7 +344,38 @@ pub async fn analyze(p: &Portfolio, sector_id: i64) -> Result<SectorMarketCaps> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use sea_orm::ConnectionTrait;
     use serde_json::json;
+
+    #[tokio::test]
+    async fn optical_stocks_use_linked_codes_and_count_each_balance_once() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let db = crate::db::connect(&dir.path().join("portfolio.db")).await?;
+        db.conn.execute_unprepared(
+            "INSERT INTO portfolio_sectors(portfolio_id,id,name) VALUES (0,1,'AI 광통신');
+             INSERT INTO portfolio_stocks(portfolio_id,id,name,symbol,asset_class) VALUES
+                (0,1,'코히어런트',NULL,'equity'),(0,2,'마벨 테크놀로지 그룹',NULL,'equity'),
+                (0,3,'코히런트','COHR.K','equity'),(0,4,'마벨','MRVL.O','equity');
+             INSERT INTO portfolio_stock_sector_allocations VALUES (0,1,1,100),(0,2,1,100),(0,3,1,100),(0,4,1,100);
+             INSERT INTO portfolio_holdings(portfolio_id,id,stock_id,currency,market_value) VALUES
+                (0,1,1,'KRW',200),(0,2,1,'KRW',100),(0,3,2,'KRW',700)"
+        ).await?;
+        let before = crate::model::load_snapshot(&db).await?;
+        assert!(company_positions(&before, 1).1.is_empty());
+        db.conn.execute_unprepared("UPDATE portfolio_stocks SET parent_id=id+2 WHERE portfolio_id=0 AND id IN (1,2)").await?;
+        let after = crate::model::load_snapshot(&db).await?;
+        let (total, positions) = company_positions(&after, 1);
+        assert_eq!(positions["COHR"].ids, [3]);
+        assert_eq!(positions["MRVL"].ids, [4]);
+        assert_eq!(positions["COHR"].amounts.allocated, 300.0);
+        assert_eq!(positions["MRVL"].amounts.allocated, 700.0);
+        let caps = BTreeMap::from(["COHR","MRVL"].map(|s| (s.into(), Cap { krw: 1000.0, date: "2026-12-01".into() })));
+        let result = compare(total, positions, &caps, false);
+        assert_eq!(result.rows.len(), 2);
+        assert_eq!(result.coverage, 100.0);
+        assert_eq!(total.full, 1000.0);
+        Ok(())
+    }
 
     #[test]
     fn a_missing_krx_directory_cannot_mix_fund_assets_into_company_values() {
@@ -410,5 +502,27 @@ mod tests {
         for bad in ["", "AAA,BBB", "A/B", "A?B", "A.SW", "../123"] {
             assert!(quote_codes(bad).is_empty());
         }
+    }
+
+    #[test]
+    fn ticker_validation_requires_a_matching_quote_with_a_price() {
+        let key = ticker_lookup_key(" cohr.k ").unwrap();
+        assert_eq!(key, "COHR");
+        let codes = quote_codes(&key);
+        let foreign = json!({"datas":[
+            {"reutersCode":"MRVL.O","stockName":"마벨 테크놀로지 그룹","closePriceRaw":"160.61"},
+            {"reutersCode":"COHR.O","stockName":"코히런트","closePriceRaw":"0"},
+            {"reutersCode":"COHR.K","stockName":"코히런트","closePriceRaw":"257.40","currencyType":{"code":"USD"}}
+        ]});
+        let quote = parse_ticker_quote(&foreign, &key, &codes, false).unwrap().unwrap();
+        assert_eq!((quote.symbol.as_str(), quote.name.as_str(), quote.price), ("COHR", "코히런트", 257.4));
+        assert!(parse_ticker_quote(&foreign, "NVDA", &quote_codes("NVDA"), false).unwrap().is_none());
+        assert!(ticker_lookup_key("COHR,MRVL").is_none());
+
+        let domestic = json!({"datas":[{"itemCode":"0282E0","stockName":"광통신 ETF","closePriceRaw":10890}]});
+        let key = ticker_lookup_key("0282E0.KS").unwrap();
+        let quote = parse_ticker_quote(&domestic, &key, &quote_codes(&key), true).unwrap().unwrap();
+        assert_eq!(quote.symbol, "0282E0");
+        assert_eq!(quote.price, 10890.0);
     }
 }
