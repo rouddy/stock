@@ -129,6 +129,7 @@ fn health() -> &'static str {
 #[derive(FromForm)]
 pub struct ImportUpload<'r> {
     file: TempFile<'r>,
+    preview_id: Option<String>,
     account_number: Option<String>,
     company: Option<String>,
     dry_run: Option<bool>,
@@ -160,6 +161,7 @@ async fn import_xlsx_upload(
         .transpose()
         .map_err(|e| (Status::BadRequest, format!("환율 입력 형식 오류: {e}")))?;
     let opts = crate::xlsx_import::ImportOptions {
+        preview_id: form.preview_id.as_deref(),
         account_number: form.account_number.as_deref(),
         company: form.company.as_deref(),
         dry_run: form.dry_run.unwrap_or(false),
@@ -172,6 +174,9 @@ async fn import_xlsx_upload(
     match crate::xlsx_import::import_bytes(db.inner(), bytes, file_name, uploaded_at, &opts).await {
         Ok(result) => Ok((Status::Ok, to_json_response(&result)?)),
         Err(err) => {
+            if err.is::<crate::xlsx_import::StalePreview>() {
+                return Err((Status::Conflict, err.to_string()));
+            }
             if let Some(missing) = err.downcast_ref::<crate::xlsx_import::MissingFxRates>() {
                 let body = json!({
                     "missing_fx_rates": missing.currencies,
@@ -200,6 +205,7 @@ struct ImportJsonRequest {
 async fn import_xlsx_json(_server: ServerFileAccess, db: Scope, data: Data<'_>) -> JsonApiResult {
     let req: ImportJsonRequest = read_json_body(data).await?;
     let opts = crate::xlsx_import::ImportOptions {
+        preview_id: None,
         account_number: req.account_number.as_deref(),
         company: req.company.as_deref(),
         dry_run: req.dry_run,
@@ -956,15 +962,19 @@ mod tests {
 
         let res = upload(file, &[rates, ("dry_run", "true")]).dispatch().await;
         assert_eq!(res.status(), Status::Ok);
-        assert_eq!(res.into_json::<Value>().await.unwrap()["accounts"][0]["inserted"], 2);
+        let preview = res.into_json::<Value>().await.unwrap();
+        assert_eq!(preview["accounts"][0]["inserted"], 2);
+        assert_eq!(preview["accounts"][0]["changes"][0]["action"], "insert");
+        let id = ("preview_id", preview["preview_id"].as_str().unwrap());
         assert_eq!(crate::model::load_fx_rates(&db).await.unwrap().len(), 1);
         assert!(crate::model::load_accounts(&db).await.unwrap().is_empty());
         assert!(crate::model::load_stocks(&db).await.unwrap().is_empty());
         assert!(crate::model::load_holdings(&db).await.unwrap().is_empty());
 
-        let res = upload(file, &[rates]).dispatch().await;
+        let res = upload(file, &[rates, id]).dispatch().await;
         assert_eq!(res.status(), Status::Ok);
         assert_eq!(res.into_json::<Value>().await.unwrap()["accounts"][0]["inserted"], 2);
+        assert_eq!(upload(file, &[rates, id]).dispatch().await.status(), Status::Conflict);
 
         let res = upload("holdings-2025-12-19.xlsx", &[("fx_rates", r#"{"USD":1500}"#)]).dispatch().await;
         assert_eq!(res.status(), Status::Ok);

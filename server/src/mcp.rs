@@ -358,6 +358,7 @@ async fn delete_stocks(db: &PortfolioDb, args: Value) -> Result<Value> {
 async fn import_holdings_xlsx(db: &PortfolioDb, args: Value) -> Result<Value> {
     let a: ImportXlsxArgs = parse(args)?;
     let opts = crate::xlsx_import::ImportOptions {
+        preview_id: None,
         account_number: a.account_number.as_deref(),
         company: a.company.as_deref(),
         dry_run: a.dry_run,

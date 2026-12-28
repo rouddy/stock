@@ -18,7 +18,7 @@ use calamine::{Data, Reader, Sheets, WorkbookProperties, Xls, Xlsx, open_workboo
 use chrono::{DateTime, FixedOffset, NaiveDate, SecondsFormat, Utc};
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, ConnectionTrait, DatabaseTransaction, EntityTrait,
-    QueryFilter, Set,
+    QueryFilter, QueryOrder, Set,
 };
 use serde::Serialize;
 
@@ -29,6 +29,8 @@ use crate::ops::{check_date, normalize_currency, now, replace_stock_sectors};
 use crate::stock_catalog;
 
 mod identity;
+mod preview;
+pub use preview::StalePreview;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub enum BrokerFormat {
@@ -54,7 +56,7 @@ impl BrokerFormat {
 }
 
 /// 파싱된 종목 1행
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize)]
 pub struct ParsedHolding {
     pub name: String,
     pub symbol: Option<String>,
@@ -72,7 +74,7 @@ pub struct ParsedHolding {
 }
 
 /// 파싱된 계좌별 종목 묶음
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize)]
 pub struct ParsedAccountData {
     pub company: String,
     pub account_number: String,
@@ -92,11 +94,14 @@ pub struct ImportAccountSummary {
     pub created_stocks: usize,
     pub total: usize,
     pub holdings: Vec<String>,
+    pub changes: Vec<preview::Change>,
 }
 
 /// 전체 임포트 결과
 #[derive(Debug, Clone, Serialize)]
 pub struct ImportResult {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub preview_id: Option<String>,
     pub dry_run: bool,
     pub valuation_date: Option<String>,
     pub broker_format: String,
@@ -111,6 +116,7 @@ pub struct ImportResult {
 /// 엑셀 임포트 옵션
 #[derive(Debug, Clone)]
 pub struct ImportOptions<'a> {
+    pub preview_id: Option<&'a str>,
     pub account_number: Option<&'a str>,
     pub company: Option<&'a str>,
     /// true이면 DB에 커밋하지 않고 변경 예정 요약만 반환한다
@@ -126,6 +132,7 @@ pub struct ImportOptions<'a> {
 impl Default for ImportOptions<'_> {
     fn default() -> Self {
         Self {
+            preview_id: None,
             account_number: None,
             company: None,
             dry_run: false,
@@ -1461,6 +1468,7 @@ pub async fn apply_snapshot(
 
     register_missing_fx_rates(db, &accounts_data, opts.fx_rates).await?;
 
+    let mut processed_accounts = HashSet::new();
     for account_data in &mut accounts_data {
         // 1. 계좌 찾기 또는 생성
         let ts = now();
@@ -1501,9 +1509,12 @@ pub async fn apply_snapshot(
             }
         };
 
+        ensure!(processed_accounts.insert(account_id),
+            "같은 계좌가 파일에 여러 형식으로 나옵니다. 계좌번호 표기를 통일하세요 ({})", account_data.account_number);
         // 2. 이 계좌의 기존 보유 잔고 조회
         let existing_holdings: Vec<holding::Model> = holding::Entity::find().filter(holding::Column::PortfolioId.eq(db.id))
             .filter(holding::Column::AccountId.eq(account_id))
+            .order_by_asc(holding::Column::Id)
             .all(&db.conn)
             .await?;
 
@@ -1514,6 +1525,7 @@ pub async fn apply_snapshot(
         let mut updated = 0;
         let mut created_stocks = 0;
         let mut holding_names = Vec::new();
+        let mut changes = Vec::new();
 
         // 같은 파일 안에 동명 종목이 둘 이상이면 코드가 생겨도 기존 미확인 행에 덮어쓰지 않는다.
         let mut name_counts = BTreeMap::new();
@@ -1642,6 +1654,17 @@ pub async fn apply_snapshot(
                     symbol: supplied_symbol.as_deref(), api: api_provider.is_some(), status, evidence: decision.evidence,
                 }, &ts).await?;
             }
+            let matched = known_stocks.iter().find(|s| s.id == root_id);
+            changes.push(preview::Change {
+                action: if existing_match.is_some() { "update" } else { "insert" },
+                name: h.name.clone(), file_symbol: supplied_symbol,
+                matched_name: matched.map(|s| s.display_name.clone().unwrap_or_else(|| s.name.clone())),
+                symbol: matched.and_then(|s| s.symbol.clone()), stock_id: root_id,
+                currency: h.currency.clone(), quantity: h.quantity, market_value: h.market_value,
+                previous_quantity: existing_match.and_then(|r| r.quantity),
+                previous_value: existing_match.map(|r| r.market_value), duplicate: false,
+                reason: decision.evidence, conflict: decision.conflict,
+            });
             let holding_id = match existing_match {
                 Some(old) => {
                     matched_ids.insert(old.id);
@@ -1709,6 +1732,13 @@ pub async fn apply_snapshot(
                 deleted += 1;
                 let stock_name = stock.map(|s| s.name.as_str())
                     .unwrap_or("종목");
+                changes.push(preview::Change {
+                    action: "delete", name: stock_name.to_owned(), file_symbol: None, matched_name: None,
+                    symbol: stock.and_then(|s| s.symbol.clone()), stock_id: effective_id(old.stock_id),
+                    currency: old.currency.clone(), quantity: None, market_value: 0.,
+                    previous_quantity: old.quantity, previous_value: Some(old.market_value),
+                    reason: "absent", conflict: None, duplicate: false,
+                });
                 warnings.push(format!(
                     "{} (계좌 {}): 파일에 없는 기존 보유 내역 '{}'이(가) 삭제되었습니다 (종목 모니터링 목록에는 유지)",
                     account_data.company, account_data.account_number, stock_name
@@ -1727,7 +1757,9 @@ pub async fn apply_snapshot(
         .update(&db.conn)
         .await?;
 
+        preview::duplicates(&mut changes, &mut warnings, &account_data.account_number);
         summaries.push(ImportAccountSummary {
+            changes,
             company: account_data.company.clone(),
             account_number: account_data.account_number.clone(),
             account_type: account_data.account_type.label().to_string(),
@@ -1753,6 +1785,7 @@ pub async fn apply_snapshot(
     .await?;
 
     Ok(ImportResult {
+        preview_id: None,
         dry_run: opts.dry_run,
         valuation_date: Some(val_date),
         broker_format: format.name().to_string(),
@@ -1868,7 +1901,23 @@ async fn import_with_parser(
 
     let (format, accounts_data) = parse(usd_fx)?;
 
-    let result = apply_import(&txn, format, accounts_data, opts, snapshot_source).await?;
+    let revision = if opts.dry_run || opts.preview_id.is_some() {
+        Some(preview::revision(&txn, &accounts_data, opts.fx_rates).await?)
+    } else {
+        None
+    };
+    let mut result = apply_import(&txn, format, accounts_data, opts, snapshot_source).await?;
+    if let Some(revision) = revision {
+        let id = preview::fingerprint(&(revision, &result.broker_format, &result.valuation_date, &result.accounts,
+            &result.unresolved_stocks, &result.warnings))?;
+        if opts.preview_id.is_some_and(|expected| expected != id) {
+            txn.rollback().await?;
+            return Err(StalePreview.into());
+        }
+        if opts.dry_run {
+            result.preview_id = Some(id);
+        }
+    }
     if opts.dry_run {
         txn.rollback().await?;
     } else {

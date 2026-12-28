@@ -1713,3 +1713,11 @@ tr.row-unclassified td:first-child {
   overflow-wrap: anywhere;
 }
 .family-classifications .chip { margin-left: 8px; }
+
+.import-preview .table-wrap {
+  max-height: 46vh;
+  margin-top: 6px;
+}
+.import-preview table { min-width: 660px; }
+.import-preview th { position: sticky; top: 0; background: var(--surface-1); }
+.import-preview td:first-child { white-space: nowrap; }

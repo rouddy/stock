@@ -273,7 +273,7 @@ pub fn unclassified_sector_weight(weights: &SectorWeights) -> f64 {
 }
 
 /// 저장 시 원본 단위, 포트폴리오 조회 시 대표 종목 단위로 사용한다.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize)]
 pub struct Stock {
     pub family_only: bool,
     pub id: i64,
@@ -333,7 +333,7 @@ impl Stock {
 }
 
 /// 내부 계산용 보유 잔고 원장 (계좌별 1행; 응답에는 summary::HoldingView를 쓴다)
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize)]
 pub struct Holding {
     /// 통합 조회에서 사용하는 원장별 환율
     pub member_fx: Option<f64>,
@@ -421,7 +421,7 @@ impl TryFrom<sector_change::Model> for SectorChange {
 }
 
 /// 계산에 필요한 전체 데이터 (규모가 작아 매번 통째로 읽는다)
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize)]
 pub struct Portfolio {
     pub settings: Settings,
     pub fx_rates: Vec<FxRate>,
