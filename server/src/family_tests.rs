@@ -213,6 +213,7 @@ async fn mysql_family_and_tokens() {
     check_templates(&client).await;
     check_zero_balance_classification(&client).await;
     stock_catalog_tests::check_catalog(&client, &owner).await;
+    stock_catalog_tests::check_alias_control(&client, &owner).await;
     check_stock_parents(&client).await;
     let copy_user = login(&client, "choice", "choice@example.com").await;
     personal_stock_tests::check_link_choices(&client, &copy_user).await;
@@ -511,7 +512,9 @@ async fn check_stock_parents(client: &Client) {
     assert_eq!(post(client, &admin, "/api/admin/stocks/1/display-name", name.clone(), "personal").await.0, Status::BadRequest);
     assert_eq!(post(client, &admin, source_url, json!({"parent_id":2,"expected_parent_symbol":"OLD"}), "personal").await.0, Status::Conflict);
     save(client, &admin, source_url, link.clone(), "personal").await;
-    save(client, &admin, "/api/admin/stocks/3/parent", link.clone(), "combined").await;
+    let mut share = link.clone();
+    share["share_broker"] = json!("삼성증권");
+    save(client, &admin, "/api/admin/stocks/3/parent", share, "combined").await;
     save(client, &admin, name_url, name.clone(), "personal").await;
     // 목록 조회 후에 다른 세션이 수정한 값을 덮어쓰거나 일반 종목 API로 관계를 깨지 않는다.
     assert_eq!(post(client, &admin, source_url, link, "personal").await.0, Status::Conflict);
@@ -586,7 +589,7 @@ async fn check_stock_parents(client: &Client) {
     assert_eq!(view["stocks"][0]["targetWeight"], 4.0);
     let txn = own.begin().await.unwrap();
     assert!(matches!(crate::stock_catalog::lookup(&txn, "삼성증권", "코히런트 주식", None).await.unwrap(),
-        crate::stock_catalog::Match::Ambiguous));
+        crate::stock_catalog::Match::Unique(code) if code == "COHR"));
     txn.commit().await.unwrap();
 }
 

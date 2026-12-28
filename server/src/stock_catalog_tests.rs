@@ -257,3 +257,106 @@ pub(super) async fn check_catalog(client: &Client, owner: &Session) {
         Status::NoContent
     );
 }
+
+#[tokio::test]
+async fn s08_only_system_admin_can_create_and_restore_suspended_aliases() {
+    let (client, _dir, owner) = test_client(false).await;
+    check_alias_control(&client, &owner).await;
+}
+
+pub(super) async fn check_alias_control(client: &Client, owner: &Session) {
+    let sys = login(client, "stock-admin", "stock-admin@example.com").await;
+    let user = login(client, "scoped-stock", "scoped@example.com").await;
+    save(
+        client,
+        &user,
+        "/api/stocks",
+        json!({"stocks":[
+            {"name":"검증 종목","symbol":"SCOPE","asset_class":"equity"},
+            {"name":"개인 별칭","asset_class":"equity"}
+        ]}),
+        "personal",
+    )
+    .await;
+    let a = master(&catalog(client, &sys).await, "SCOPE");
+    let new =
+        json!({"broker":"", "alias_name":"별칭 추가","stock_master_id":a["id"],"symbol":"SCOPE"});
+    let path = "/api/admin/stock-aliases/create";
+    assert_eq!(
+        post(client, owner, path, new.clone(), "personal").await.0,
+        Status::Forbidden
+    );
+    let link = json!({"parent_id":1,"expected_parent_symbol":"SCOPE","share_broker":""});
+    assert_eq!(
+        post(
+            client,
+            &user,
+            "/api/admin/stocks/2/parent",
+            link,
+            "personal"
+        )
+        .await
+        .0,
+        Status::Forbidden
+    );
+    assert_eq!(
+        post(client, &sys, path, new.clone(), "personal").await.0,
+        Status::NoContent
+    );
+    assert_eq!(
+        post(client, &sys, path, new.clone(), "personal").await.0,
+        Status::Conflict
+    );
+    let db: &DatabaseConnection = client.rocket().state().unwrap();
+    let txn = PortfolioDb::default_portfolio(db.clone())
+        .begin()
+        .await
+        .unwrap();
+    assert!(
+        matches!(crate::stock_catalog::lookup(&txn, "KB증권", "별칭 추가", None).await.unwrap(),
+        crate::stock_catalog::Match::Unique(symbol) if symbol == "SCOPE")
+    );
+    txn.commit().await.unwrap();
+    let mut revised = new.clone();
+    revised["broker"] = json!("KB증권");
+    assert_eq!(
+        update(client, &sys, ALIASES, &new, &revised).await,
+        Status::NoContent
+    );
+    assert_eq!(
+        delete(client, &sys, ALIASES, &revised).await,
+        Status::NoContent
+    );
+    let txn = PortfolioDb::default_portfolio(db.clone())
+        .begin()
+        .await
+        .unwrap();
+    crate::stock_catalog::confirm_listing(&txn.conn, "SCOPE", "별칭 추가", None)
+        .await
+        .unwrap();
+    crate::stock_catalog::publish_alias(
+        &txn.conn,
+        "KB증권",
+        "별칭 추가",
+        a["id"].as_i64().unwrap(),
+        "broker",
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        crate::stock_catalog::lookup(&txn, "KB증권", "별칭 추가", None)
+            .await
+            .unwrap(),
+        crate::stock_catalog::Match::Missing
+    ));
+    txn.commit().await.unwrap();
+    let list = catalog(client, &sys).await;
+    assert_eq!(list["events"][0]["action"], "stop");
+    assert_eq!(
+        post(client, &sys, path, revised, "personal").await.0,
+        Status::NoContent
+    );
+    let list = catalog(client, &sys).await;
+    assert_eq!(list["events"][0]["action"], "share");
+    assert_eq!(list["events"][0]["source"], "admin");
+}

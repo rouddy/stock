@@ -13,7 +13,7 @@ use reqwest::Url;
 use crate::db_merge;
 mod stock_master;
 
-pub(crate) const SQLITE_VERSION: i64 = 20;
+pub(crate) const SQLITE_VERSION: i64 = 21;
 use sea_orm::sqlx::sqlite::SqliteJournalMode;
 use sea_orm::{
     ConnectOptions, ConnectionTrait, Database, DatabaseConnection, DbBackend, DbErr, RuntimeErr,
@@ -230,6 +230,14 @@ async fn migrate_mysql(db: &DatabaseConnection, target: &DatabaseTarget) -> Resu
         }
         txn.commit().await?;
     }
+    if version < 15 {
+        db.execute_unprepared(include_str!("../migrations/mysql/015_alias_events.sql")).await?;
+        let txn = db.begin().await?;
+        if txn.execute_unprepared("INSERT IGNORE INTO schema_migrations VALUES (15)").await?.rows_affected() > 0 {
+            backfill_alias_events(&txn).await?;
+        }
+        txn.commit().await?;
+    }
     Ok(())
 }
 
@@ -370,7 +378,23 @@ async fn migrate_sqlite(db: &DatabaseConnection, target: &DatabaseTarget) -> Res
         backfill_stock_mappings(&txn).await?;
         txn.execute_unprepared("PRAGMA user_version = 20").await?;
     }
+    if version < 21 {
+        txn.execute_unprepared(include_str!("../migrations/021_alias_events.sql")).await?;
+        backfill_alias_events(&txn).await?;
+        txn.execute_unprepared("PRAGMA user_version = 21").await?;
+    }
     txn.commit().await?;
+    Ok(())
+}
+
+async fn backfill_alias_events(txn: &impl ConnectionTrait) -> Result<()> {
+    txn.execute_raw(crate::stock_catalog::sql(txn,
+        "INSERT INTO stock_alias_events(broker,alias_name,stock_master_id,symbol,action,source,changed_at)
+         SELECT a.broker,a.alias_name,m.id,m.symbol,'share','migration',? FROM stock_aliases a
+         JOIN stock_master m ON m.id=a.stock_master_id
+         WHERE NOT EXISTS (SELECT 1 FROM stock_alias_events e WHERE e.broker=a.broker
+            AND e.alias_name=a.alias_name AND e.stock_master_id=a.stock_master_id)",
+        [crate::ops::now().into()])).await?;
     Ok(())
 }
 

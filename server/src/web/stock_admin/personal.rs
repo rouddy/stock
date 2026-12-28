@@ -107,7 +107,8 @@ async fn save_ticker(
     id: i64,
     input: Json<TickerUpdate>,
 ) -> JsonApiResult {
-    let editor = Editor::personal(&user, cfg, input.expected_revision.as_deref())?;
+    let editor = Editor::personal(&user, cfg, input.expected_revision.as_deref())?
+        .with_share(input.share_broker.as_deref())?;
     let quote = checked_ticker_quote(&input.symbol).await?;
     save_checked_ticker(db, editor, id, &input.expected_symbol, &quote).await?;
     to_json_response(&quote)
@@ -121,7 +122,8 @@ async fn parent(
     id: i64,
     input: Json<ParentUpdate>,
 ) -> JsonApiResult {
-    let editor = Editor::personal(&user, cfg, input.expected_revision.as_deref())?;
+    let editor = Editor::personal(&user, cfg, input.expected_revision.as_deref())?
+        .with_share(input.share_broker.as_deref())?;
     save_parent(db, editor, id, &input).await
 }
 

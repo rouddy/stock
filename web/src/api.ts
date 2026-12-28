@@ -649,11 +649,16 @@ export interface StockAlias {
   stock_master_id: number
   symbol: string
   ambiguous: boolean
+  affected: number
+  source: string
 }
 
 export interface StockCatalog {
   masters: StockMaster[]
   aliases: StockAlias[]
+  events: (Pick<StockAlias, 'broker' | 'alias_name' | 'stock_master_id' | 'symbol' | 'source'> & {
+    action: 'share' | 'stop'; changed_at: string
+  })[]
 }
 
 export interface TickerQuote {
@@ -815,20 +820,21 @@ export const api = {
     requestJson<void>('POST', `/api/admin/stock-masters/${expected.id}`, { expected, value }),
   deleteMaster: (expected: StockMaster) =>
     requestJson<void>('DELETE', `/api/admin/stock-masters/${expected.id}`, { expected }),
+  createAlias: (value: StockAlias) => requestJson<void>('POST', '/api/admin/stock-aliases/create', value),
   updateAlias: (expected: StockAlias, value: StockAlias) =>
     requestJson<void>('POST', '/api/admin/stock-aliases', { expected, value }),
   deleteAlias: (expected: StockAlias) =>
     requestJson<void>('DELETE', '/api/admin/stock-aliases', { expected }),
   checkTicker: (symbol: string) => requestJson<TickerQuote>('POST', '/api/me/stocks/ticker-quote', { symbol }),
-  saveTicker: (stock: ManagedStock, symbol: string) =>
+  saveTicker: (stock: ManagedStock, symbol: string, share_broker: string | null) =>
     requestJson<TickerQuote>('POST', `/api/me/stocks/${stock.id}/ticker`, {
-      symbol, expected_symbol: stock.symbol, expected_revision: stock.revision,
+      symbol, share_broker, expected_symbol: stock.symbol, expected_revision: stock.revision,
     }),
   splitStock: (stock: ManagedStock, account_id: number) =>
     requestJson<{ id: number }>('POST', `/api/me/stocks/${stock.id}/split`, { account_id, expected_revision: stock.revision }),
-  saveStockParent: (stock: ManagedStock, parent: ManagedStock | null, choices: LinkChoices) =>
+  saveStockParent: (stock: ManagedStock, parent: ManagedStock | null, choices: LinkChoices, share_broker: string | null) =>
     requestJson<{ parent_id: number | null }>('POST', `/api/me/stocks/${stock.id}/parent`, {
-      ...choices, expected_revision: stock.revision, expected_target_revision: parent?.revision,
+      ...choices, share_broker, expected_revision: stock.revision, expected_target_revision: parent?.revision,
       parent_id: parent?.id ?? null, expected_parent_id: stock.parent_id, expected_parent_symbol: parent?.symbol ?? null,
     }),
   saveStockDisplayName: (stock: ManagedStock, display_name: string) =>

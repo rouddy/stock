@@ -78,6 +78,7 @@ async fn admin_ticker_quote(user: auth::User, input: Json<TickerLookup>) -> Json
 
 #[derive(Deserialize)]
 struct TickerUpdate {
+    share_broker: Option<String>,
     symbol: String,
     expected_symbol: Option<String>,
     expected_revision: Option<String>,
@@ -93,10 +94,12 @@ async fn admin_save_ticker(
 ) -> JsonApiResult {
     require_stock_admin(&user)?;
     let quote = checked_ticker_quote(&input.symbol).await?;
-    save_admin_ticker(db.inner(), cfg, &user, id, &input.expected_symbol, &quote).await?;
+    let editor = Editor::admin(&user, cfg).with_share(input.share_broker.as_deref())?;
+    save_checked_ticker(db, editor, id, &input.expected_symbol, &quote).await?;
     to_json_response(&quote)
 }
 
+#[cfg(test)]
 pub(super) async fn save_admin_ticker(
     db: &DatabaseConnection,
     cfg: &AppConfig,
@@ -141,6 +144,7 @@ async fn save_checked_ticker(
 
 #[derive(Deserialize)]
 struct ParentUpdate {
+    share_broker: Option<String>,
     parent_id: Option<i64>,
     expected_parent_id: Option<i64>,
     expected_parent_symbol: Option<String>,
@@ -164,7 +168,7 @@ async fn admin_save_parent(
     input: Json<ParentUpdate>,
 ) -> JsonApiResult {
     require_stock_admin(&user)?;
-    save_parent(db, Editor::admin(&user,cfg), id, &input).await
+    save_parent(db, Editor::admin(&user,cfg).with_share(input.share_broker.as_deref())?, id, &input).await
 }
 
 async fn save_parent(db: &DatabaseConnection, editor: Editor<'_>, id: i64, input: &ParentUpdate) -> JsonApiResult {
@@ -299,22 +303,30 @@ struct Editor<'a> {
     user: &'a auth::User,
     cfg: &'a AppConfig,
     revision: Option<&'a str>,
+    share_broker: Option<&'a str>,
 }
 
 impl<'a> Editor<'a> {
     fn admin(user: &'a auth::User, cfg: &'a AppConfig) -> Self {
-        Self { user, cfg, revision: None }
+        Self { user, cfg, revision: None, share_broker: None }
     }
 
     fn personal(user: &'a auth::User, cfg: &'a AppConfig, revision: Option<&'a str>) -> Result<Self, auth::HttpError> {
         if revision.is_none() {
             return Err((Status::BadRequest, "종목 목록을 먼저 확인하세요".into()));
         }
-        Ok(Self { user, cfg, revision })
+        Ok(Self { user, cfg, revision, share_broker: None })
     }
 
-    fn publishes(self) -> bool {
-        self.revision.is_none() && self.user.is_system_admin(self.cfg)
+    fn with_share(mut self, broker: Option<&'a str>) -> Result<Self, auth::HttpError> {
+        if broker.is_some() && !self.user.is_system_admin(self.cfg) {
+            return Err((Status::Forbidden, "시스템 관리자만 원본명을 공유할 수 있습니다".into()));
+        }
+        if let Some(company) = broker && (company.trim() != company || company.chars().count() > 255 || company.chars().any(char::is_control)) {
+            return Err((Status::BadRequest, "공유할 증권사를 다시 선택하세요".into()));
+        }
+        self.share_broker = broker;
+        Ok(self)
     }
 }
 
@@ -328,6 +340,12 @@ async fn edit_stock<'a>(
     let ledger = model::load_raw_portfolio(&txn).await.map_err(auth::internal)?;
     let current = personal::current(&ledger, id, editor.revision)?;
     let stocks = &ledger.stocks;
+    if let Some(broker) = editor.share_broker && !broker.is_empty() && !ledger.accounts.iter().any(|account| {
+        account.company == broker && ledger.holdings.iter().any(|h| h.stock_id == id && h.account_id == Some(account.id)
+            && model::has_balance(h.quantity,h.market_value))
+    }) {
+        return Err((Status::BadRequest, "이 원본에 잔고가 있는 증권사를 선택하세요".into()));
+    }
     let edit = stock::ActiveModel {
         portfolio_id: Set(txn.id),
         id: Set(id),
@@ -353,9 +371,9 @@ async fn edit_stock<'a>(
                 return Err((Status::BadRequest, "연결 해제 시 설정을 복사할 수 없습니다".into()));
             }
             let master = stock_catalog::link(&txn, id, parent).await.map_err(auth::internal)?;
-            if let Some(master_id) = master && editor.publishes() {
-                stock_catalog::share_source(&txn.conn, txn.id, id, &current.name, master_id)
-                    .await.map_err(auth::internal)?;
+            if let Some(broker) = editor.share_broker {
+                let master_id = master.ok_or((Status::BadRequest,"연결을 해제할 때 별칭을 공유할 수 없습니다".into()))?;
+                stock_catalog::publish_alias(&txn.conn,broker,&current.name,master_id,"admin").await.map_err(auth::internal)?;
             }
             edit.update(&txn.conn).await.map_err(auth::internal)?;
         }
@@ -364,24 +382,14 @@ async fn edit_stock<'a>(
                 .await.map_err(auth::internal)?;
         }
         Change::Ticker(quote) => {
-            let publish = editor.publishes();
-            let master_id = if publish {
-                stock_catalog::confirm_listing(&txn.conn, &quote.symbol, &quote.name, quote.exchange.as_deref())
-                    .await.map_err(auth::internal)?
-            } else {
-                stock_catalog::master(&txn.conn, &quote.name, &quote.symbol, quote.exchange.as_deref())
-                    .await.map_err(auth::internal)?.id
-            };
+            let master_id = stock_catalog::master(&txn.conn, &quote.name, &quote.symbol, quote.exchange.as_deref())
+                .await.map_err(auth::internal)?.id;
             stock_catalog::save(&txn, Some(id), edit, &current.name, Some(&quote.symbol),
                 current.display_name.as_deref()).await.map_err(auth::internal)?;
             crate::stock_mappings::decide(&txn, id, true).await.map_err(auth::internal)?;
-            // 기존 원본은 같은 대표 행을 계속 참조한다. 공통 별칭의 과거 확인 결과와
-            // 새 티커가 다르면 다른 사용자의 가져오기에서 자동 선택을 보류한다.
-            if publish {
-                for source in stocks.iter().filter(|s| s.id == id || s.parent_id == Some(id)) {
-                    stock_catalog::share_source(&txn.conn, txn.id, source.id, &source.name, master_id)
-                        .await.map_err(auth::internal)?;
-                }
+            // 선택한 원본만 공유하고 대표에 연결된 다른 원본은 변경하지 않는다.
+            if let Some(broker) = editor.share_broker {
+                stock_catalog::publish_alias(&txn.conn,broker,&current.name,master_id,"admin").await.map_err(auth::internal)?;
             }
         }
     }

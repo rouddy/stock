@@ -2069,7 +2069,7 @@ export function SettingsPage({
                 onClick={() => selectStockTab(tab)}>{STOCK_TABS[tab].title}</button>)}
           </div>}>
           {stockTab === 'personal'
-            ? <StockTickers active={activeTab === 'tickers'} assetClasses={data.strategy.assetClasses}
+            ? <StockTickers systemAdmin={systemAdmin} active={activeTab === 'tickers'} assetClasses={data.strategy.assetClasses}
                 onDirtyChange={setDirtyTickers} onBusyChange={setBusyTickers} onSaved={onSaved} />
             : <StockCatalogEditor key={stockTab} tab={stockTab} active={activeTab === 'tickers'} initialMasterId={stockView.masterId}
                 onShowAliases={id => selectStockTab('aliases', id)} onDirtyChange={setDirtyTickers} onBusyChange={setBusyTickers} onSaved={onSaved} />}
