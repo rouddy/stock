@@ -912,7 +912,6 @@ mod tests {
 
     #[tokio::test]
     async fn api_snapshot_reuses_linked_file_balance_and_retires_only_its_own_uncoded_rows() -> Result<()> {
-        use sea_orm::ConnectionTrait;
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("portfolio.db");
         let store = Store::new(db::connect(&path).await?, &path);
@@ -928,7 +927,9 @@ mod tests {
                 asset_class: Some("equity".into()), ..Default::default() },
             ops::StockInput { name: Some("파일 전용".into()), asset_class: Some("equity".into()), ..Default::default() },
         ]).await?;
-        db.conn.execute_raw(db.statement("UPDATE portfolio_stocks SET parent_id=2 WHERE portfolio_id=? AND id=1")).await?;
+        let txn = db.begin_write().await?;
+        crate::stock_catalog::link(&txn, 1, Some(2)).await?;
+        txn.commit().await?;
         ops::upsert_holdings(db, [1,3].into_iter().map(|id| ops::HoldingInput {
             stock_id: Some(id), account_id: Some(Some(1)), currency: Some("USD".into()),
             market_value: Some(30.0), ..Default::default()

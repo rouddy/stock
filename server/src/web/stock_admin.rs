@@ -1,8 +1,7 @@
 //! 관리자 본인 원장의 종목 연결과 표시명, 네이버 시세로 검증한 티커를 관리한다.
 use rocket::{Route, State, get, http::Status, post, routes, serde::json::Json};
 use sea_orm::{
-    ActiveModelTrait, ColumnTrait, ConnectionTrait, DatabaseConnection, DbBackend, EntityTrait, QueryFilter,
-    QueryOrder, Set,
+    ActiveModelTrait, ConnectionTrait, DatabaseConnection, DbBackend, Set,
 };
 use serde::Deserialize;
 use serde_json::json;
@@ -11,7 +10,8 @@ use super::{JsonApiResult, to_json_response};
 use crate::{
     auth,
     entity::stock,
-    ops,
+    model::{self, Stock},
+    ops, stock_catalog,
     portfolio_db::PortfolioDb,
     research::{self, market_caps},
 };
@@ -36,14 +36,10 @@ fn require_stock_admin(user: &auth::User) -> Result<(), auth::HttpError> {
 #[get("/admin/stocks")]
 async fn admin_stocks(user: auth::User, db: &State<DatabaseConnection>) -> JsonApiResult {
     require_stock_admin(&user)?;
-    let stocks = stock::Entity::find()
-        .filter(stock::Column::PortfolioId.eq(user.portfolio_id))
-        .filter(stock::Column::FamilyOnly.eq(false))
-        .order_by_asc(stock::Column::Name)
-        .order_by_asc(stock::Column::Id)
-        .all(db.inner())
-        .await
-        .map_err(auth::internal)?;
+    let portfolio = PortfolioDb::new(db.inner().clone(), user.portfolio_id);
+    let mut stocks = model::load_stocks(&portfolio).await.map_err(auth::internal)?;
+    stocks.retain(|s| !s.family_only);
+    stocks.sort_by(|a,b| (&a.name, a.id).cmp(&(&b.name, b.id)));
     let rows: Vec<_> = stocks
         .into_iter()
         .map(|stock| {
@@ -103,7 +99,7 @@ async fn admin_save_ticker(
 ) -> JsonApiResult {
     require_stock_admin(&user)?;
     let quote = checked_ticker_quote(&input.symbol).await?;
-    save_admin_ticker(db.inner(), &user, id, &input.expected_symbol, &quote.symbol).await?;
+    save_admin_ticker(db.inner(), &user, id, &input.expected_symbol, &quote).await?;
     to_json_response(&quote)
 }
 
@@ -112,9 +108,10 @@ pub(super) async fn save_admin_ticker(
     user: &auth::User,
     id: i64,
     expected_symbol: &Option<String>,
-    symbol: &str,
+    quote: &market_caps::TickerQuote,
 ) -> Result<(), auth::HttpError> {
-    edit_stock(db, user, id, |current, stocks, edit| {
+    let symbol = quote.symbol.as_str();
+    edit_stock(db, user, id, |current, stocks| {
         if &current.symbol != expected_symbol || current.parent_id.is_some() {
             return Err((
                 Status::Conflict,
@@ -133,8 +130,7 @@ pub(super) async fn save_admin_ticker(
                 format!("{symbol} 티커는 이미 {} 종목에 등록되어 있습니다", other.name),
             ));
         }
-        edit.symbol = Set(Some(symbol.into()));
-        Ok(())
+        Ok(Change::Ticker(quote))
     })
     .await
 }
@@ -153,7 +149,7 @@ async fn admin_save_parent(
     id: i64,
     input: Json<ParentUpdate>,
 ) -> JsonApiResult {
-    edit_stock(db.inner(), &user, id, |current, stocks, edit| {
+    edit_stock(db.inner(), &user, id, |current, stocks| {
         if current.symbol.is_some() {
             return Err((
                 Status::BadRequest,
@@ -187,8 +183,7 @@ async fn admin_save_parent(
                 ));
             }
         }
-        edit.parent_id = Set(input.parent_id);
-        Ok(())
+        Ok(Change::Link(input.parent_id))
     })
     .await?;
     to_json_response(&json!({"parent_id": input.parent_id}))
@@ -210,7 +205,7 @@ async fn admin_save_display_name(
 ) -> JsonApiResult {
     let name = input.display_name.trim();
     let display = (!name.is_empty()).then(|| name.to_owned());
-    edit_stock(db.inner(), &user, id, |current, _, edit| {
+    edit_stock(db.inner(), &user, id, |current, _| {
         if current.symbol.is_none() {
             return Err((
                 Status::BadRequest,
@@ -231,18 +226,23 @@ async fn admin_save_display_name(
                 "표시명은 줄바꿈 없이 255자 이내로 입력하세요".into(),
             ));
         }
-        edit.display_name = Set(display.clone());
-        Ok(())
+        Ok(Change::Display(display.as_deref()))
     })
     .await?;
     to_json_response(&json!({"display_name": display}))
 }
 
-async fn edit_stock(
+enum Change<'a> {
+    Ticker(&'a market_caps::TickerQuote),
+    Link(Option<i64>),
+    Display(Option<&'a str>),
+}
+
+async fn edit_stock<'a>(
     db: &DatabaseConnection,
     user: &auth::User,
     id: i64,
-    apply: impl FnOnce(&stock::Model, &[stock::Model], &mut stock::ActiveModel) -> Result<(), auth::HttpError>,
+    apply: impl FnOnce(&Stock, &[Stock]) -> Result<Change<'a>, auth::HttpError>,
 ) -> Result<(), auth::HttpError> {
     require_stock_admin(user)?;
     let txn = PortfolioDb::new(db.clone(), user.portfolio_id)
@@ -264,22 +264,38 @@ async fn edit_stock(
     {
         return Err((Status::Forbidden, "관리자만 종목을 관리할 수 있습니다".into()));
     }
-    let stocks = stock::Entity::find()
-        .filter(stock::Column::PortfolioId.eq(txn.id))
-        .all(&txn.conn)
-        .await
-        .map_err(auth::internal)?;
+    let stocks = model::load_stocks(&txn).await.map_err(auth::internal)?;
     let current = stocks
         .iter()
         .find(|stock| stock.id == id && !stock.family_only)
         .ok_or((Status::NotFound, "내 원장에서 종목을 찾을 수 없습니다".into()))?;
-    let mut edit = stock::ActiveModel {
+    let edit = stock::ActiveModel {
         portfolio_id: Set(txn.id),
         id: Set(id),
         updated_at: Set(ops::now()),
         ..Default::default()
     };
-    apply(current, &stocks, &mut edit)?;
-    edit.update(&txn.conn).await.map_err(auth::internal)?;
+    match apply(current, &stocks)? {
+        Change::Link(parent) => {
+            stock_catalog::link(&txn, id, parent).await.map_err(auth::internal)?;
+            edit.update(&txn.conn).await.map_err(auth::internal)?;
+        }
+        Change::Display(display) => {
+            stock_catalog::save(&txn, Some(id), edit, &current.name, current.symbol.as_deref(), display)
+                .await.map_err(auth::internal)?;
+        }
+        Change::Ticker(quote) => {
+            let master_id = stock_catalog::confirm_listing(&txn.conn, &quote.symbol, &quote.name,
+                quote.exchange.as_deref()).await.map_err(auth::internal)?;
+            stock_catalog::save(&txn, Some(id), edit, &current.name, Some(&quote.symbol),
+                current.display_name.as_deref()).await.map_err(auth::internal)?;
+            // 기존 원본은 같은 대표 행을 계속 참조한다. 공통 별칭의 과거 확인 결과와
+            // 새 티커가 다르면 다른 사용자의 가져오기에서 자동 선택을 보류한다.
+            for source in stocks.iter().filter(|s| s.id == id || s.parent_id == Some(id)) {
+                stock_catalog::share_source(&txn.conn, txn.id, source.id, &source.name, master_id)
+                    .await.map_err(auth::internal)?;
+            }
+        }
+    }
     txn.commit().await.map_err(auth::internal)
 }

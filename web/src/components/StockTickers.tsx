@@ -177,7 +177,7 @@ export function StockTickers({ active, assetClasses, onDirtyChange, onSaved }: {
         </div>
         {!parents.length && <p className="card-sub">같은 종목이 없다면 이 원본에 티커를 등록하세요.</p>}
       </> : edit.mode === 'name' ? <>
-        <p className="card-sub">원본명은 가져오기에 계속 사용됩니다. 입력란을 비우면 원본명을 표시합니다.</p>
+        <p className="card-sub">표시명은 내 원장에 저장됩니다. 입력란을 비우면 가져오기에 쓰는 원본명을 표시합니다.</p>
         <div className="ticker-tools">
           <label htmlFor="managed-name">한글 표시명</label>
           <input id="managed-name" className="cell-input" maxLength={255} autoFocus disabled={busy}
@@ -199,6 +199,7 @@ export function StockTickers({ active, assetClasses, onDirtyChange, onSaved }: {
             onClick={() => open({ stock: edit.stock, mode: 'parent' }, String(duplicate.id))}>대표 종목으로 선택</button>}
         </p>}
       </>}
+      {edit.mode !== 'name' && value && <p className="card-sub">저장한 원본명과 티커는 다른 사용자가 같은 증권사 잔고를 가져올 때도 사용됩니다. 섹터 배분과 목표 비중은 각자 관리합니다.</p>}
       {children && children.length > 0 && <p className="card-sub">함께 변경되는 원본 {fmtNum(children.length)}건 · {children.map(s => s.name).join(', ')}</p>}
       <div className="ticker-tools">
         <button type="submit" className="button primary" disabled={busy || !dirty || (checking && !value) || !!duplicate}>

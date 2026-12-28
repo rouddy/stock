@@ -412,11 +412,10 @@ mod tests {
                     .unwrap();
                 portfolio_db::initialize(conn, id).await.unwrap();
             }
-            conn.execute_raw(sql(
-                conn,
-                "INSERT INTO portfolio_stocks(portfolio_id,id,name,symbol,asset_class) VALUES (?,1,?,?,'equity')",
-                [id.into(), symbol.into(), symbol.into()],
-            )).await.unwrap();
+            crate::ops::upsert_stocks(&ledger, vec![crate::ops::StockInput {
+                name: Some(symbol.into()), symbol: Some(Some(symbol.into())),
+                asset_class: Some("equity".into()), ..Default::default()
+            }]).await.unwrap();
             conn.execute_raw(sql(
                 conn,
                 "INSERT INTO integration_schedule(portfolio_id,interval_hours,fx_provider,quote_provider,active_since)

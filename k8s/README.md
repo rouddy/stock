@@ -97,10 +97,12 @@ Stock 서버는 API 키를 입력받을 때마다 필드별 AES-256-GCM 키를 �
 
 ```sql
 CREATE DATABASE IF NOT EXISTS stock CHARACTER SET utf8mb4;
-GRANT CREATE, REFERENCES, SELECT, INSERT, UPDATE, DELETE ON stock.* TO 'stock_app'@'%';
+GRANT CREATE, ALTER, REFERENCES, SELECT, INSERT, UPDATE, DELETE ON stock.* TO 'stock_app'@'%';
 ```
 
 기존 배포는 **같은 `ROCKET_DATABASE_PATH`로 업데이트**합니다. 업데이트 전에 서버와 CLI 쓰기를 중지하고 기존 DB 전체와 KB 키를 백업합니다. 새 서버의 첫 시작에서 기본 원장과 기존 개인 원장을 자동으로 합칩니다. SQLite는 `portfolio.db.members/`의 개인 원장 파일을 읽고, MySQL은 `stock_p_<원장 키>` DB를 읽습니다. MySQL 앱 계정에는 이관이 끝날 때까지 기존 개인 DB의 `SELECT` 권한이 필요합니다. 이관 중 오류가 나면 시작에 실패하며, 원본 DB를 복구한 뒤 다시 시작하면 이관을 재시도합니다.
+
+**공통 종목 이관**은 SQLite 버전 19, MySQL 버전 13에서 자동 실행됩니다. MySQL 앱 계정의 `ALTER` 권한을 확인하세요. [이관 과정](../server/README.md#8-스키마-변경-마이그레이션)에서 기존 종목명·티커 열을 제거하므로 이전 서버와 새 서버를 동시에 실행하지 않습니다. 이전 서버로 롤백할 때는 이관 전 DB 백업도 함께 복원합니다.
 
 업데이트 후 MySQL은 지정한 DB 하나를 백업합니다. 연동을 사용하면 `stock-data` PVC의 `/data/mysql-keys/`도 함께 백업합니다. 아래의 `backup-data.sh`는 SQLite 배포용입니다. SQLite에서 MySQL로 저장소 종류를 바꿀 때는 별도 데이터 이관이 필요합니다.
 

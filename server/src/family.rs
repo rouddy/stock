@@ -1,7 +1,7 @@
 //! 로그인한 사용자의 원장으로 전략과 편집 대상을 고정하고, 가족 보기에서만 공유 잔고를 합산한다.
 use crate::{
     auth::{User, sql},
-    entity::{account, fx_rate, holding, stock},
+    entity::{account, fx_rate, holding},
     db::DatabaseTarget,
     kb::Kb,
     model::{self, AssetClass, Portfolio, Stock},
@@ -13,7 +13,7 @@ use rocket::{
     http::Status,
     request::{self, FromRequest, Outcome},
 };
-use sea_orm::{ColumnTrait, ConnectionTrait, DatabaseConnection, DatabaseTransaction, EntityTrait, QueryFilter, QueryOrder, QuerySelect};
+use sea_orm::{ColumnTrait, ConnectionTrait, DatabaseConnection, DatabaseTransaction, EntityTrait, QueryFilter, QueryOrder};
 use std::{collections::HashMap, path::PathBuf, sync::Arc};
 use tokio::sync::Mutex;
 
@@ -232,12 +232,8 @@ async fn append_member(combined: &mut Portfolio, user: &User, conn: &DatabaseTra
     let rates: HashMap<String, f64> = fx_rate::Entity::find()
         .filter(fx_rate::Column::PortfolioId.eq(user.portfolio_id))
         .all(conn).await?.into_iter().map(|f| (f.currency, f.rate)).collect();
-    let stocks = stock::Entity::find().filter(stock::Column::PortfolioId.eq(user.portfolio_id))
-        .select_only()
-        .columns([stock::Column::Id, stock::Column::Name, stock::Column::Symbol, stock::Column::AssetClass,
-            stock::Column::ParentId, stock::Column::DisplayName])
-        .into_tuple::<(i64, String, Option<String>, String, Option<i64>, Option<String>)>().all(conn).await?
-        .into_iter().map(|(id, name, symbol, class, parent, display)| (id, (display.unwrap_or(name), symbol, class, parent)))
+    let stocks = crate::stock_catalog::identities(conn, user.portfolio_id).await?
+        .into_iter().map(|s| (s.id, (s.display_name.unwrap_or(s.name), s.symbol, s.asset_class, s.parent_id)))
         .collect::<HashMap<_, _>>();
     let holdings = holding::Entity::find().filter(holding::Column::PortfolioId.eq(user.portfolio_id))
         .order_by_asc(holding::Column::Id).all(conn).await?;

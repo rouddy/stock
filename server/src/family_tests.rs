@@ -33,7 +33,7 @@ async fn save(client: &Client, who: &Session, url: &str, body: Value, view: &str
 
 async fn dashboard(client: &Client, who: &Session, view: &str) -> Value {
     let (status, value) = post(client,who,"/api/graphql",json!({"query":
-        "{ summary { totalValue holdingCount } accounts { id accountNumber portfolioOwner value } holdings { id stockId owner accountId fxRate } stocks { id name targetWeight sector assetClass valueKrw note strategyTags } strategy { assetClasses { code } sectors { name } } }"}),view).await;
+        "{ summary { totalValue holdingCount } accounts { id accountNumber portfolioOwner value } holdings { id stockId owner accountId fxRate } stocks { id name symbol targetWeight sector assetClass valueKrw note strategyTags } strategy { assetClasses { code } sectors { name } } }"}),view).await;
     assert_eq!(status, Status::Ok, "{value}");
     assert!(value.get("errors").is_none(), "{value}");
     value["data"].clone()
@@ -192,7 +192,7 @@ async fn mysql_family_and_tokens() {
     super::tests::check_integration_settings(&client, &owner).await;
     // MySQL DDL 적용 직후 버전 기록 전에 중단된 상황을 재현한다.
     let db: &DatabaseConnection = client.rocket().state().unwrap();
-    assert_eq!(db.execute_unprepared("DELETE FROM schema_migrations WHERE version=12").await.unwrap().rows_affected(), 1);
+    assert_eq!(db.execute_unprepared("DELETE FROM schema_migrations WHERE version=13").await.unwrap().rows_affected(), 1);
     check_family(client, owner).await;
     // Reconnect to verify migration replay and persistent member routing.
     let (client, owner) = super::tests::client_for(target, dir.path(), false).await;
@@ -433,9 +433,12 @@ async fn ticker_management_uses_the_admin_ledger_and_preserves_other_stock_field
         "SELECT u.*, p.id AS portfolio_id FROM users u JOIN portfolios p ON p.user_id=u.id WHERE email=?",
         ["owner@example.com".into()],
     )).await.unwrap().unwrap()).unwrap();
-    assert_eq!(save_admin_ticker(db, &user, 1, &None, "005930").await.unwrap_err().0, Status::Conflict);
-    save_admin_ticker(db, &user, 1, &None, "COHR").await.unwrap();
-    assert_eq!(save_admin_ticker(db, &user, 1, &None, "MRVL").await.unwrap_err().0, Status::Conflict);
+    let quote = |symbol: &str| crate::research::market_caps::TickerQuote {
+        symbol: symbol.into(), name: "코히런트".into(), price: 1.0, exchange: None, currency: None,
+    };
+    assert_eq!(save_admin_ticker(db, &user, 1, &None, &quote("005930")).await.unwrap_err().0, Status::Conflict);
+    save_admin_ticker(db, &user, 1, &None, &quote("COHR")).await.unwrap();
+    assert_eq!(save_admin_ticker(db, &user, 1, &None, &quote("MRVL")).await.unwrap_err().0, Status::Conflict);
     let own = PortfolioDb::new(db.clone(), user.portfolio_id);
     let saved = crate::model::load_stock(&own, 1).await.unwrap().unwrap();
     assert_eq!(saved.symbol.as_deref(), Some("COHR"));
@@ -444,7 +447,7 @@ async fn ticker_management_uses_the_admin_ledger_and_preserves_other_stock_field
 
     let transfer = format!("/api/family/transfer/{}", session_info(&client, &member).await["user"]["id"]);
     assert_eq!(post(&client, &admin, &transfer, json!({}), "personal").await.0, Status::NoContent);
-    assert_eq!(save_admin_ticker(db, &user, 1, &Some("COHR".into()), "MRVL").await.unwrap_err().0, Status::Forbidden);
+    assert_eq!(save_admin_ticker(db, &user, 1, &Some("COHR".into()), &quote("MRVL")).await.unwrap_err().0, Status::Forbidden);
 }
 
 #[tokio::test]
@@ -541,6 +544,29 @@ async fn check_stock_parents(client: &Client) {
     assert_eq!(source["targetWeight"], 8.0);
     assert_eq!(source["valueKrw"], 300.0);
     assert!(stocks.iter().any(|s| s["id"] == 2 && s["name"] == "Coherent" && s["valueKrw"] == 450.0));
+
+    // 대표 종목을 다른 티커로 정정하면 원본의 연결과 다른 원장의 기존 티커는 보존한다.
+    save(client, &member, "/api/stocks", json!({"stocks":[
+        {"name":"Coherent","symbol":"COHR","asset_class":"equity","target_weight":4}
+    ]}), "personal").await;
+    let db: &DatabaseConnection = client.rocket().state().unwrap();
+    let user = auth::User::from_row(db.query_one_raw(auth::sql(db,
+        "SELECT u.*, p.id AS portfolio_id FROM users u JOIN portfolios p ON p.user_id=u.id WHERE email=?",
+        ["stock-admin@example.com".into()],
+    )).await.unwrap().unwrap()).unwrap();
+    let quote = crate::research::market_caps::TickerQuote {
+        symbol: "NEW".into(), name: "새 종목".into(), price: 1.0, exchange: None, currency: None,
+    };
+    save_admin_ticker(db, &user, 2, &Some("COHR".into()), &quote).await.unwrap();
+    let own = PortfolioDb::new(db.clone(), user.portfolio_id);
+    assert_eq!(crate::model::load_stock(&own, 3).await.unwrap().unwrap().parent_id, Some(2));
+    let view = dashboard(client, &member, "personal").await;
+    assert_eq!(view["stocks"][0]["symbol"], "COHR");
+    assert_eq!(view["stocks"][0]["targetWeight"], 4.0);
+    let txn = own.begin().await.unwrap();
+    assert!(matches!(crate::stock_catalog::lookup(&txn, "삼성증권", "코히런트 주식", None).await.unwrap(),
+        crate::stock_catalog::Match::Ambiguous));
+    txn.commit().await.unwrap();
 }
 
 #[tokio::test]

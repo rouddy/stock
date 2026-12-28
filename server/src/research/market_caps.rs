@@ -198,10 +198,10 @@ async fn fetch_caps(keys: &[String], domestic: bool) -> Result<BTreeMap<String, 
 #[derive(Serialize)]
 pub struct TickerQuote {
     pub symbol: String,
-    name: String,
-    price: f64,
-    currency: Option<String>,
-    exchange: Option<String>,
+    pub name: String,
+    pub price: f64,
+    pub currency: Option<String>,
+    pub exchange: Option<String>,
 }
 
 fn parse_ticker_quote(data: &Value, symbol: &str, codes: &[String], domestic: bool) -> Result<Option<TickerQuote>> {
@@ -353,16 +353,21 @@ mod tests {
         let db = crate::db::connect(&dir.path().join("portfolio.db")).await?;
         db.conn.execute_unprepared(
             "INSERT INTO portfolio_sectors(portfolio_id,id,name) VALUES (0,1,'AI 광통신');
-             INSERT INTO portfolio_stocks(portfolio_id,id,name,symbol,asset_class) VALUES
-                (0,1,'코히어런트',NULL,'equity'),(0,2,'마벨 테크놀로지 그룹',NULL,'equity'),
-                (0,3,'코히런트','COHR.K','equity'),(0,4,'마벨','MRVL.O','equity');
+             INSERT INTO stock_master(id,name,symbol) VALUES (10,'코히런트','COHR.K'),(11,'마벨','MRVL.O');
+             INSERT INTO portfolio_stocks(portfolio_id,id,stock_master_id,asset_class) VALUES
+                (0,1,NULL,'equity'),(0,2,NULL,'equity'),(0,3,10,'equity'),(0,4,11,'equity');
+             INSERT INTO portfolio_stock_sources(portfolio_id,stock_id,original_name) VALUES
+                (0,1,'코히어런트'),(0,2,'마벨 테크놀로지 그룹');
              INSERT INTO portfolio_stock_sector_allocations VALUES (0,1,1,100),(0,2,1,100),(0,3,1,100),(0,4,1,100);
              INSERT INTO portfolio_holdings(portfolio_id,id,stock_id,currency,market_value) VALUES
                 (0,1,1,'KRW',200),(0,2,1,'KRW',100),(0,3,2,'KRW',700)"
         ).await?;
         let before = crate::model::load_snapshot(&db).await?;
         assert!(company_positions(&before, 1).1.is_empty());
-        db.conn.execute_unprepared("UPDATE portfolio_stocks SET parent_id=id+2 WHERE portfolio_id=0 AND id IN (1,2)").await?;
+        let txn = db.begin_write().await?;
+        crate::stock_catalog::link(&txn, 1, Some(3)).await?;
+        crate::stock_catalog::link(&txn, 2, Some(4)).await?;
+        txn.commit().await?;
         let after = crate::model::load_snapshot(&db).await?;
         let (total, positions) = company_positions(&after, 1);
         assert_eq!(positions["COHR"].ids, [3]);

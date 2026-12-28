@@ -9,12 +9,12 @@ use anyhow::{Context, Result, anyhow, bail};
 use async_graphql::SimpleObject;
 use sea_orm::ActiveValue::{NotSet, Set};
 use sea_orm::{
-    ActiveModelTrait, ColumnTrait, ConnectionTrait, DatabaseTransaction, EntityTrait, QueryFilter, QueryOrder, QuerySelect,
-    QueryTrait, Statement,
+    ActiveModelTrait, ColumnTrait, ConnectionTrait, DatabaseTransaction, EntityTrait, QueryFilter, QueryOrder, Statement,
 };
 use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::portfolio_db::{LocalId, PortfolioDb};
+use crate::stock_catalog;
 use crate::entity::{
     account, asset_class, fx_rate, holding, sector, sector_change, sector_group, sector_group_member, settings, stock,
     stock_sector_allocation,
@@ -109,10 +109,6 @@ fn sector_by_name<'a>(sectors: &'a [Sector], name: &str) -> Result<&'a Sector> {
             sectors.iter().map(|s| s.name.as_str()).collect::<Vec<_>>().join(", ")
         )
     })
-}
-
-async fn stock_names_where<C: ConnectionTrait>(db: &PortfolioDb<C>, filter: sea_orm::Condition) -> Result<Vec<String>> {
-    Ok(stock::Entity::find().filter(stock::Column::PortfolioId.eq(db.id)).filter(filter).all(&db.conn).await?.into_iter().map(|s| s.name).collect())
 }
 
 #[derive(Debug, Serialize)]
@@ -397,10 +393,7 @@ pub(crate) async fn upsert_stock_in_txn(db: &PortfolioDb<DatabaseTransaction>, i
         family_only: Set(false),
         portfolio_id: Set(db.id),
         id: NotSet,
-        name: Set(s.name.clone()),
-        symbol: Set(s.symbol.clone()),
-        parent_id: NotSet,
-        display_name: Set(s.display_name.clone()),
+        stock_master_id: NotSet,
         asset_class: Set(s.asset_class.clone()),
         target_weight: Set(s.target_weight),
         exposures: Set(serde_json::to_string(&s.exposures)?),
@@ -412,9 +405,8 @@ pub(crate) async fn upsert_stock_in_txn(db: &PortfolioDb<DatabaseTransaction>, i
 
     match existing {
         None => {
-            active.id = Set(db.next_id(LocalId::Stock).await?);
             active.created_at = Set(ts);
-            let stock_id = active.insert(&db.conn).await?.id;
+            let stock_id = stock_catalog::save(db, None, active, &s.name, s.symbol.as_deref(), None).await?;
             if !s.sector_weights.is_empty() {
                 replace_stock_sectors(db, stock_id, &s.sector_weights).await?;
             }
@@ -422,8 +414,12 @@ pub(crate) async fn upsert_stock_in_txn(db: &PortfolioDb<DatabaseTransaction>, i
         }
         Some(old) => {
             change_stock_sectors(db, &old, &s.name, &s.sector_weights, &sectors, input.sector_change_reason, &ts).await?;
-            active.id = Set(old.id);
-            active.update(&db.conn).await?;
+            if s.name == old.name && s.symbol == old.symbol {
+                active.id = Set(old.id);
+                active.update(&db.conn).await?;
+            } else {
+                stock_catalog::save(db, Some(old.id), active, &s.name, s.symbol.as_deref(), s.display_name.as_deref()).await?;
+            }
             Ok(old.id)
         }
     }
@@ -447,9 +443,12 @@ pub async fn watch_etf_stock(
     Ok(id)
 }
 
-pub async fn add_watch_stock(db: &PortfolioDb, symbol: &str, name: &str) -> Result<Option<i64>> {
+pub async fn add_watch_stock(db: &PortfolioDb, symbol: &str, name: &str, market: Option<&str>) -> Result<Option<i64>> {
     let txn = db.begin_write().await?;
     let id = add_watch_stock_in_txn(&txn, symbol, name, None).await?;
+    if id.is_some() {
+        stock_catalog::confirm_listing(&txn.conn, symbol, name, market).await?;
+    }
     txn.commit().await?;
     Ok(id)
 }
@@ -479,18 +478,14 @@ async fn add_watch_stock_in_txn(
     }
     // 같은 이름의 티커 없는 원본 행과 잔고는 사용자가 연결하기 전까지 그대로 보존한다.
     let name = non_empty("name", name)?;
-    let id = db.next_id(LocalId::Stock).await?;
     let ts = now();
-    stock::ActiveModel {
-        portfolio_id: Set(db.id),
-        id: Set(id),
-        name: Set(name),
-        symbol: Set(Some(symbol.into())),
+    let active = stock::ActiveModel {
         asset_class: Set(EQUITY.into()),
         created_at: Set(ts.clone()),
         updated_at: Set(ts),
         ..Default::default()
-    }.insert(&db.conn).await?;
+    };
+    let id = stock_catalog::save(db, None, active, &name, Some(symbol), None).await?;
     if let Some(sector_id) = sector_id {
         replace_stock_sectors(db, id, &SectorWeights::from([(sector_id, 100.0)])).await?;
     }
@@ -515,10 +510,8 @@ pub async fn delete_stocks(db: &PortfolioDb, ids: &[i64]) -> Result<Vec<String>>
 
 /// 보유분을 보호하고 FK가 걸린 빈 잔고 행만 종목과 함께 정리한다.
 async fn delete_unheld_stock(txn: &PortfolioDb<DatabaseTransaction>, stock: &Stock) -> Result<()> {
-    if stock.parent_id.is_some() || stock::Entity::find()
-        .filter(stock::Column::PortfolioId.eq(txn.id))
-        .filter(stock::Column::ParentId.eq(stock.id))
-        .one(&txn.conn).await?.is_some()
+    if stock.parent_id.is_some() || stock_catalog::identities(&txn.conn, txn.id).await?
+        .iter().any(|s| s.parent_id == Some(stock.id))
     {
         bail!("'{}' 종목을 삭제하려면 종목 관리에서 대표 종목 연결을 먼저 해제하세요", stock.name);
     }
@@ -635,19 +628,12 @@ pub(crate) async fn update_combined_allocations_in_txn(
         if code == crate::family::UNASSIGNED || combined.asset_class(&code).is_none() {
             bail!("{}에 적용할 내 자산군을 선택하세요", source.name);
         }
-        let id = txn.next_id(LocalId::Stock).await?;
-        stock::ActiveModel {
-            portfolio_id: Set(txn.id),
-            id: Set(id),
+        let active = stock::ActiveModel {
             family_only: Set(true),
-            name: Set(source.name.clone()),
-            symbol: Set(source.symbol.clone()),
             asset_class: Set(code),
             ..Default::default()
-        }
-        .insert(&txn.conn)
-        .await?;
-        item.id = id;
+        };
+        item.id = stock_catalog::save(txn, None, active, &source.name, source.symbol.as_deref(), None).await?;
     }
     allocations_in_txn(txn, items).await
 }
@@ -1414,7 +1400,8 @@ async fn delete_asset_class_in_txn<C: ConnectionTrait>(db: &PortfolioDb<C>, raw_
     if code == EQUITY {
         bail!("equity(주식 위험자산)는 섹터 계산의 기준이라 삭제할 수 없습니다");
     }
-    let used = stock_names_where(db, stock::Column::AssetClass.eq(code.as_str()).into()).await?;
+    let used: Vec<_> = stock_catalog::identities(&db.conn, db.id).await?.into_iter()
+        .filter(|s| s.asset_class == code).map(|s| s.name).collect();
     if !used.is_empty() {
         bail!("자산군 '{code}'에 종목이 있어 삭제할 수 없습니다: {}", used.join(", "));
     }
@@ -1430,13 +1417,8 @@ async fn delete_sector_by_id_in_txn<C: ConnectionTrait>(db: &PortfolioDb<C>, id:
         .one(&db.conn)
         .await?
         .ok_or_else(|| anyhow!("id={id} 섹터가 없습니다"))?;
-    let allocation_ids = stock_sector_allocation::Entity::find()
-        .select_only()
-        .column(stock_sector_allocation::Column::StockId)
-        .filter(stock_sector_allocation::Column::PortfolioId.eq(db.id))
-        .filter(stock_sector_allocation::Column::SectorId.eq(sec.id))
-        .into_query();
-    let used = stock_names_where(db, stock::Column::Id.in_subquery(allocation_ids).into()).await?;
+    let used: Vec<_> = model::load_stocks(db).await?.into_iter()
+        .filter(|s| s.sector_weights.contains_key(&sec.id)).map(|s| s.name).collect();
     if !used.is_empty() {
         bail!(
             "섹터 '{}'에 종목이 있어 삭제할 수 없습니다: {}. 먼저 종목의 섹터를 변경하세요",
@@ -2186,30 +2168,17 @@ mod tests {
         .unwrap();
 
         let txn = tmp.db.begin_write().await.unwrap();
-        let st = stock::ActiveModel {
-            family_only: Set(false),
-            portfolio_id: Set(tmp.db.id),
-            id: Set(txn.next_id(LocalId::Stock).await.unwrap()),
-            name: Set("테스트종목".into()),
-            symbol: Set(Some("TEST".into())),
-            parent_id: NotSet,
-            display_name: NotSet,
-            asset_class: Set("equity".into()),
-            target_weight: Set(None),
-            exposures: Set("[]".into()),
-            strategy_tags: Set("[]".into()),
-            note: Set(None),
-            created_at: Set(now()),
-            updated_at: Set(now()),
-        }
-        .insert(&txn.conn)
-        .await
-        .unwrap();
+        let stock_id = upsert_stock_in_txn(&txn, StockInput {
+            name: Some("테스트종목".into()),
+            symbol: Some(Some("TEST".into())),
+            asset_class: Some(EQUITY.into()),
+            ..Default::default()
+        }, &mut Vec::new()).await.unwrap();
 
         let inserted = holding::ActiveModel {
             portfolio_id: Set(tmp.db.id),
             id: Set(txn.next_id(LocalId::Holding).await.unwrap()),
-            stock_id: Set(st.id),
+            stock_id: Set(stock_id),
             api_provider: Set(None),
             owner: Set("가족".into()),
             account_id: Set(None),
@@ -2234,7 +2203,7 @@ mod tests {
         let err = update_stock_allocations(
             &tmp.db,
             vec![StockAllocationInput {
-                id: st.id,
+                id: stock_id,
                 asset_class: "equity".into(),
                 sector: Some(Some("AI".into())),
                 sector_allocations: None,
@@ -2250,7 +2219,7 @@ mod tests {
         update_stock_allocations(
             &tmp.db,
             vec![StockAllocationInput {
-                id: st.id,
+                id: stock_id,
                 asset_class: "equity".into(),
                 sector: Some(Some("AI".into())),
                 sector_allocations: None,
@@ -2263,10 +2232,10 @@ mod tests {
 
         let reloaded_holding = model::load_holding(&tmp.db, inserted.id).await.unwrap().unwrap();
         assert_eq!(reloaded_holding.market_value, 1_234_567.0);
-        let reloaded_stock = model::load_stock(&tmp.db, st.id).await.unwrap().unwrap();
+        let reloaded_stock = model::load_stock(&tmp.db, stock_id).await.unwrap().unwrap();
         assert_eq!(reloaded_stock.target_weight, Some(5.0));
 
-        let changes = model::load_sector_changes(&tmp.db, Some(st.id), 10).await.unwrap();
+        let changes = model::load_sector_changes(&tmp.db, Some(stock_id), 10).await.unwrap();
         assert_eq!(changes.len(), 1);
         assert_eq!(changes[0].from_sector, None);
         assert_eq!(changes[0].to_sector.as_deref(), Some("AI"));
@@ -2283,9 +2252,9 @@ mod tests {
             ..Default::default()
         }]).await.unwrap().ids[0];
 
-        let id = add_watch_stock(&tmp.db, "NVDA", "엔비디아").await.unwrap().unwrap();
+        let id = add_watch_stock(&tmp.db, "NVDA", "엔비디아", None).await.unwrap().unwrap();
         assert_ne!(source, id);
-        assert!(add_watch_stock(&tmp.db, "NVDA.O", "재등록").await.unwrap().is_none());
+        assert!(add_watch_stock(&tmp.db, "NVDA.O", "재등록", None).await.unwrap().is_none());
 
         let original = model::load_stock(&tmp.db, source).await.unwrap().unwrap();
         assert!(original.symbol.is_none());
@@ -2422,7 +2391,7 @@ mod tests {
             .unwrap()
             .try_get_by_index(0)
             .unwrap();
-        assert_eq!(ver, 18);
+        assert_eq!(ver, 19);
 
         let accounts = model::load_accounts(&db).await.unwrap();
         assert_eq!(accounts.len(), 2);
