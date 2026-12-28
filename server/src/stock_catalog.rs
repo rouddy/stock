@@ -238,7 +238,8 @@ pub async fn save(
     Ok(stock_id)
 }
 
-async fn add_alias(conn: &DatabaseTransaction, broker: &str, name: &str, master_id: i64) -> Result<()> {
+// v19 이관은 이력 테이블을 만들기 전에도 실행된다.
+async fn insert_alias(conn: &DatabaseTransaction, broker: &str, name: &str, master_id: i64) -> Result<()> {
     let insert = match conn.get_database_backend() {
         DbBackend::MySql => {
             "INSERT INTO stock_aliases(broker,alias_name,stock_master_id) VALUES (?,?,?)
@@ -255,6 +256,33 @@ async fn add_alias(conn: &DatabaseTransaction, broker: &str, name: &str, master_
     Ok(())
 }
 
+pub(crate) async fn alias_event(conn: &DatabaseTransaction, broker: &str, name: &str, master_id: i64, action: &str, source: &str) -> Result<()> {
+    conn.execute_raw(sql(conn, "INSERT INTO stock_alias_events(broker,alias_name,stock_master_id,symbol,action,source,changed_at)
+        SELECT ?,?,id,symbol,?,?,? FROM stock_master WHERE id=?",
+        [broker.into(), name.into(), action.into(), source.into(), crate::ops::now().into(),master_id.into()])).await?;
+    Ok(())
+}
+
+/// 중지한 연결은 관리자가 직접 복구하기 전까지 외부 API로 재생성하지 않는다.
+pub(crate) async fn publish_alias(conn: &DatabaseTransaction, broker: &str, name: &str, master_id: i64, source: &str) -> Result<()> {
+    let (broker, name) = (broker.trim(), name.trim());
+    let args = || [broker.into(),name.into(),master_id.into()];
+    if source != "admin" {
+        let last = conn.query_one_raw(sql(conn, "SELECT action FROM stock_alias_events
+            WHERE broker=? AND alias_name=? AND stock_master_id=? ORDER BY id DESC LIMIT 1", args())).await?;
+        if let Some(last) = last && last.try_get::<String>("","action")? == "stop" {
+            return Ok(());
+        }
+    }
+    if conn.query_one_raw(sql(conn,
+        "SELECT 1 FROM stock_aliases WHERE broker=? AND alias_name=? AND stock_master_id=?", args())).await?.is_none() {
+        insert_alias(conn,broker,name,master_id).await?;
+        alias_event(conn,broker,name,master_id,"share",source).await?;
+    }
+    Ok(())
+}
+
+/// 기존 스키마의 연결만 이관한다. 신규 공유는 범위를 명시한 publish_alias를 사용한다.
 pub(super) async fn share_source(
     conn: &DatabaseTransaction,
     portfolio: i64,
@@ -268,10 +296,10 @@ pub(super) async fn share_source(
         .query_all_raw(sql(conn, query, [portfolio.into(), id.into()]))
         .await?;
     if brokers.is_empty() {
-        add_alias(conn, "", name, master_id).await?;
+        insert_alias(conn, "", name, master_id).await?;
     }
     for broker in brokers {
-        add_alias(conn, &broker.try_get::<String>("", "company")?, name, master_id).await?;
+        insert_alias(conn, &broker.try_get::<String>("", "company")?, name, master_id).await?;
     }
     Ok(())
 }
@@ -293,7 +321,7 @@ pub async fn remember_broker_name(
         .query_one_raw(sql(&db.conn, query, [db.id.into(), id.into()]))
         .await?
     {
-        add_alias(&db.conn, broker, name, row.try_get_by_index(0)?).await?;
+        publish_alias(&db.conn, broker, name, row.try_get_by_index(0)?, "broker").await?;
     }
     Ok(())
 }
@@ -381,6 +409,6 @@ pub async fn confirm_listing(
 ) -> Result<i64> {
     let key = canonical_symbol(symbol);
     let item = master(conn, name, &key, exchange).await?;
-    add_alias(conn, "", name, item.id).await?;
+    publish_alias(conn, "", name, item.id, "naver").await?;
     Ok(item.id)
 }

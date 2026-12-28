@@ -158,6 +158,7 @@ KB 잔고 요청은 설정에 저장한 계좌번호를 공급자에게 전달�
 | `POST` | `/api/admin/stocks/<id>/display-name` | 티커 보유 종목에 `{"display_name":"코히런트","expected_display_name":null,"expected_symbol":"COHR"}`로 표시명 저장. 공백을 제거한 뒤 빈 문자열이면 원본명 사용 |
 | `GET` | `/api/admin/stock-catalog` | 시스템 관리자 전용. 공통 종목 `masters`와 별칭 `aliases` 전체 조회 |
 | `POST`, `DELETE` | `/api/admin/stock-masters/<id>` | 시스템 관리자 전용. 공통 ID로 표준명·티커·거래소 수정 또는 참조가 없는 종목 삭제 |
+| `POST` | `/api/admin/stock-aliases/create` | 시스템 관리자 전용. `broker`, `alias_name`, `stock_master_id`, `symbol`로 별칭 추가 또는 공유 재개 |
 | `POST`, `DELETE` | `/api/admin/stock-aliases` | 시스템 관리자 전용. 증권사, 별칭, 연결할 공통 종목을 수정하거나 한 연결만 삭제 |
 | `POST` | `/api/import-xlsx` | 지원하는 증권사 잔고 파일(`.xlsx`, `.xls`, `.csv`)을 multipart로 업로드하고 원장에 반영. `dry_run=true`로 계좌별 `changes`(근거·삭제·중복·충돌)와 `preview_id`를 얻고 동일 파일·환율과 확인 번호를 함께 전송해 확정. 사이에 원장·결과가 바뀌면 409로 취소. 기존 직접 호출도 지원. 티커가 없고 미연결인 보유 주식의 원본명은 `unresolved_stocks`에 반환 |
 | `POST` | `/api/import-xlsx-path` | 서버에 있는 잔고 파일을 JSON의 `file_path`로 지정해 반영. 세션과 운영자 Bearer 토큰(`ROCKET_XLSX_PATH_IMPORT_TOKEN`) 모두 필요 |
@@ -194,6 +195,7 @@ GraphQL 쿼리는 `summary`, `stocks`, `holdings`, `accounts`, `strategy`, `sect
 
 - 공통 종목의 필드는 `id`, `name`, `symbol`, `exchange`입니다. `in_use`는 하나 이상의 원장이 참조하는지 나타냅니다. ID는 변경할 수 없습니다. 비워 둔 거래소는 `null`로 저장합니다. 변경한 티커는 거래소 접미사와 대소문자를 정규화한 뒤 중복을 검사합니다.
 - 별칭의 복합 키는 `broker`, `alias_name`, `stock_master_id`입니다. `broker`가 빈 문자열이면 공통 별칭입니다. `symbol`은 연결된 종목을 확인하는 값이고, `ambiguous`는 동일한 증권사와 별칭에 여러 종목이 연결된 상태를 뜻합니다.
+- 내 원장의 대표 연결과 티커 저장은 기본적으로 비공개입니다. 시스템 관리자만 `share_broker`에 해당 원본의 증권사명 또는 공통을 뜻하는 빈 문자열을 명시할 수 있습니다. 개인 원본의 연결 해제와 공통 별칭 삭제는 별개입니다. 삭제·수정한 이전 키는 관리자가 다시 공유하기 전까지 자동으로 등록되지 않습니다. 공통 목록의 `events`는 최근 100건이며 `affected`는 동일 표기와 범위의 미확정 관측 건수입니다.
 - 수정은 조회한 행을 `expected`, 변경할 행을 `value`에 담아 JSON으로 전달합니다. 삭제는 `expected`만 전달합니다. 저장 성공 시 `204`, 로그인하지 않으면 `401`, 권한이 없으면 `403`을 반환합니다. 입력 오류는 `400`, 원본 변경·키 중복·참조 중인 종목 삭제는 `409`입니다. [공통 종목 관리 구현](../server/src/web/stock_admin/catalog.rs)
 
 ### MCP와 MCP OAuth

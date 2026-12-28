@@ -9,11 +9,11 @@ use super::{JsonApiResult, begin_user_write, to_json_response};
 use crate::{
     auth::{HttpError, SystemAdmin, internal},
     research::canonical_symbol,
-    stock_catalog::sql,
+    stock_catalog::{alias_event, sql},
 };
 
 pub(super) fn routes() -> Vec<Route> {
-    routes![catalog, update_master, delete_master, update_alias, delete_alias]
+    routes![catalog, update_master, delete_master, create_alias, update_alias, delete_alias]
 }
 
 #[derive(Serialize, Deserialize, FromQueryResult, PartialEq)]
@@ -47,12 +47,26 @@ struct AliasRow {
     #[sea_orm(nested)]
     fields: Alias,
     ambiguous: bool,
+    affected: i64,
+    source: String,
 }
 
 #[derive(Serialize)]
 struct Catalog {
     masters: Vec<MasterRow>,
     aliases: Vec<AliasRow>,
+    events: Vec<AliasEvent>,
+}
+
+#[derive(Serialize, FromQueryResult)]
+struct AliasEvent {
+    broker: String,
+    alias_name: String,
+    stock_master_id: i64,
+    symbol: String,
+    action: String,
+    source: String,
+    changed_at: String,
 }
 
 // 원장의 소유자, 보유량, 전략 등은 조회하지 않는다.
@@ -61,7 +75,13 @@ const MASTERS: &str = "SELECT m.id,m.name,m.symbol,m.exchange,
     FROM stock_master m";
 const ALIASES: &str = "SELECT a.broker,a.alias_name,a.stock_master_id,m.symbol,
     EXISTS (SELECT 1 FROM stock_aliases b WHERE b.broker=a.broker AND b.alias_name=a.alias_name
-        AND b.stock_master_id<>a.stock_master_id) AS ambiguous
+        AND b.stock_master_id<>a.stock_master_id) AS ambiguous,
+    (SELECT COUNT(*) FROM portfolio_stock_mappings x JOIN portfolio_accounts c
+      ON c.id=x.account_id AND c.portfolio_id=x.portfolio_id
+      WHERE x.raw_name=a.alias_name AND (a.broker='' OR a.broker=c.company)
+        AND x.status='observed') AS affected,
+    COALESCE((SELECT e.source FROM stock_alias_events e WHERE e.broker=a.broker AND e.alias_name=a.alias_name
+        AND e.stock_master_id=a.stock_master_id ORDER BY e.id DESC LIMIT 1),'migration') AS source
     FROM stock_aliases a JOIN stock_master m ON m.id=a.stock_master_id";
 
 #[get("/admin/stock-catalog")]
@@ -79,8 +99,11 @@ async fn catalog(_admin: SystemAdmin, db: &State<DatabaseConnection>) -> JsonApi
     .all(&txn)
     .await
     .map_err(internal)?;
+    let events = AliasEvent::find_by_statement(sql(&txn,
+        "SELECT broker,alias_name,stock_master_id,symbol,action,source,changed_at
+         FROM stock_alias_events ORDER BY id DESC LIMIT 100",[])).all(&txn).await.map_err(internal)?;
     txn.commit().await.map_err(internal)?;
-    to_json_response(&Catalog { masters, aliases })
+    to_json_response(&Catalog { masters, aliases, events })
 }
 
 #[derive(Deserialize)]
@@ -233,6 +256,28 @@ async fn check_alias(txn: &DatabaseTransaction, expected: &Alias) -> Result<(), 
     Ok(())
 }
 
+async fn check_target(txn: &DatabaseTransaction, value: &Alias) -> Result<(),HttpError> {
+    let row = txn.query_one_raw(sql(txn, "SELECT symbol FROM stock_master WHERE id=?", [value.stock_master_id.into()]))
+        .await.map_err(internal)?.ok_or_else(stale)?;
+    if row.try_get::<String>("","symbol").map_err(internal)? != value.symbol {
+        return Err(stale());
+    }
+    Ok(())
+}
+
+#[post("/admin/stock-aliases/create", format = "json", data = "<value>")]
+async fn create_alias(admin: SystemAdmin, db: &State<DatabaseConnection>, value: Json<Alias>) -> Result<Status,HttpError> {
+    let broker = field(&value.broker, "증권사", false)?;
+    let name = field(&value.alias_name, "별칭", true)?;
+    let txn = begin_user_write(db, &admin.0).await?.conn;
+    check_target(&txn,&value).await?;
+    txn.execute_raw(sql(&txn, "INSERT INTO stock_aliases(broker,alias_name,stock_master_id) VALUES(?,?,?)",
+        [broker.as_str().into(),name.as_str().into(),value.stock_master_id.into()])).await.map_err(write_error)?;
+    alias_event(&txn,&broker,&name,value.stock_master_id,"share","admin").await.map_err(internal)?;
+    txn.commit().await.map_err(write_error)?;
+    Ok(Status::NoContent)
+}
+
 #[post("/admin/stock-aliases", format = "json", data = "<body>")]
 async fn update_alias(
     admin: SystemAdmin,
@@ -244,18 +289,9 @@ async fn update_alias(
     let name = field(&value.alias_name, "별칭", true)?;
     let txn = begin_user_write(db, &admin.0).await?.conn;
     check_alias(&txn, &expected).await?;
-    let target = txn
-        .query_one_raw(sql(
-            &txn,
-            "SELECT symbol FROM stock_master WHERE id=?",
-            [value.stock_master_id.into()],
-        ))
-        .await
-        .map_err(internal)?
-        .ok_or_else(stale)?;
-    if target.try_get::<String>("", "symbol").map_err(internal)? != value.symbol {
-        return Err(stale());
-    }
+    check_target(&txn,&value).await?;
+    alias_event(&txn,&expected.broker,&expected.alias_name,expected.stock_master_id,"stop","admin").await.map_err(internal)?;
+    alias_event(&txn,&broker,&name,value.stock_master_id,"share","admin").await.map_err(internal)?;
     txn.execute_raw(sql(
         &txn,
         "UPDATE stock_aliases SET broker=?,alias_name=?,stock_master_id=?
@@ -284,6 +320,7 @@ async fn delete_alias(
     let txn = begin_user_write(db, &admin.0).await?.conn;
     let alias = body.into_inner().expected;
     check_alias(&txn, &alias).await?;
+    alias_event(&txn,&alias.broker,&alias.alias_name,alias.stock_master_id,"stop","admin").await.map_err(internal)?;
     txn.execute_raw(sql(
         &txn,
         "DELETE FROM stock_aliases WHERE broker=? AND alias_name=? AND stock_master_id=?",

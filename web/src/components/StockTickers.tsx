@@ -16,8 +16,9 @@ function label(stock: ManagedStock) {
   return stock.display_name ?? stock.name
 }
 
-export function StockTickers({ active, assetClasses, onDirtyChange, onBusyChange, onSaved }: {
+export function StockTickers({ active, systemAdmin, assetClasses, onDirtyChange, onBusyChange, onSaved }: {
   active: boolean
+  systemAdmin: boolean
   assetClasses: AssetClassConfig[]
   onDirtyChange: (dirty: boolean) => void
   onBusyChange: (busy: boolean) => void
@@ -28,6 +29,7 @@ export function StockTickers({ active, assetClasses, onDirtyChange, onBusyChange
   const [search, setSearch] = useState('')
   const [filter, setFilter] = useState('all')
   const [edit, setEdit] = useState<Edit | null>(null)
+  const [shareBroker, setShareBroker] = useState<string | null>(null)
   const [choices, setChoices] = useState(defaultChoices)
   const [draft, setDraft] = useState('')
   const [quote, setQuote] = useState<TickerQuote | null>(null)
@@ -95,6 +97,7 @@ export function StockTickers({ active, assetClasses, onDirtyChange, onBusyChange
 
   function open(next: Edit | null, initial?: string) {
     focusId.current = null
+    setShareBroker(null)
     setChoices(defaultChoices)
     setEdit(next)
     setDraft(initial ?? (next ? originalValue(next) : ''))
@@ -109,6 +112,7 @@ export function StockTickers({ active, assetClasses, onDirtyChange, onBusyChange
   }
 
   function change(next: string) {
+    setShareBroker(null)
     setChoices(defaultChoices)
     setDraft(next)
     setQuote(null)
@@ -154,12 +158,13 @@ export function StockTickers({ active, assetClasses, onDirtyChange, onBusyChange
       return
     }
 
+    if (shareBroker !== null && !window.confirm(`‘${stock.name}’을 ${shareBroker || '모든 증권사'}의 공유 별칭으로 등록할까요? 다른 사용자가 잔고를 가져올 때 적용됩니다.`)) return
     setPending('save')
     try {
       let updated: ManagedStock
       let feedback: string
       if (mode === 'parent') {
-        const result = await api.saveStockParent(stock, selectedParent ?? null, choices)
+        const result = await api.saveStockParent(stock, selectedParent ?? null, choices, shareBroker)
         updated = { ...stock, ...result }
         feedback = selectedParent
           ? `${stock.name} → ${label(selectedParent)} (${selectedParent.symbol}) 연결을 저장했습니다.`
@@ -170,7 +175,7 @@ export function StockTickers({ active, assetClasses, onDirtyChange, onBusyChange
         feedback = `${stock.symbol} 표시명 ‘${label(updated)}’ 저장 완료`
       } else {
         if (!quote || duplicate) return
-        const result = await api.saveTicker(stock, quote.symbol)
+        const result = await api.saveTicker(stock, quote.symbol, shareBroker)
         updated = { ...stock, symbol: result.symbol, symbol_key: result.symbol }
         feedback = `${stock.name} 티커 ${result.symbol} 저장 완료`
       }
@@ -248,7 +253,18 @@ export function StockTickers({ active, assetClasses, onDirtyChange, onBusyChange
             onClick={() => open({ stock: edit.stock, mode: 'parent' }, String(duplicate.id))}>대표 종목으로 선택</button>}
         </p>}
       </>}
-      {edit.mode !== 'name' && value && <p className="card-sub">이 원본명의 연결 정보는 내 원장에만 저장됩니다.</p>}
+      {edit.mode !== 'name' && value && (systemAdmin && (selectedParent || (quote && !duplicate)) ?
+        <div className="ticker-tools">
+          <label htmlFor="share-broker">원본명 공유 범위</label>
+          <select id="share-broker" className="cell-select" disabled={busy} value={shareBroker == null ? 'private' : `share:${shareBroker}`}
+            onChange={e => setShareBroker(e.target.value === 'private' ? null : e.target.value.slice(6))}>
+            <option value="private">내 원장만</option>
+            {[...new Set(edit.stock.positions.map(p => p.company))].map(company => company &&
+              <option key={company} value={`share:${company}`}>증권사별 · {company}</option>)}
+            <option value="share:">공통 · 모든 증권사</option>
+          </select>
+          <span className="meta">기존 공유를 중지하려면 별칭 탭에서 삭제하세요.</span>
+        </div> : <p className="card-sub">이 원본명의 연결 정보는 내 원장에만 저장됩니다.</p>)}
       {children && children.length > 0 && <p className="card-sub">함께 변경되는 원본 {fmtNum(children.length)}건 · {children.map(s => s.name).join(', ')}</p>}
       <div className="ticker-tools">
         <button type="submit" className="button primary" disabled={busy || !dirty || (checking && !value) || !!duplicate || (copy && !choices.reason.trim())}>
