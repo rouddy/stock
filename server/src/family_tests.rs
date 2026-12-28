@@ -147,10 +147,12 @@ async fn sector_etf_top_ten_can_only_create_new_watch_stocks() {
     assert!(rows[3]["currentSectorWeight"].is_null());
 
     let url = "/api/sectors/1/watchlist";
+    assert_eq!(post(&client,&session,url,json!({"etf":"XTEST","symbol":"C9"}),"combined").await.0,Status::Conflict);
     for (symbol, status) in [("C1",Status::BadRequest), ("C10",Status::BadRequest),
         ("C11",Status::Conflict), ("C12",Status::Ok), ("C12",Status::Conflict),
         ("C9",Status::Ok), ("C9",Status::Conflict)] {
-        let req = json!({"etf":"XTEST","symbol":symbol});
+        let reviewed = if symbol == "C9" { vec![2] } else { vec![] };
+        let req = json!({"etf":"XTEST","symbol":symbol,"reviewed":reviewed});
         assert_eq!(post(&client,&session,url,req,"combined").await.0, status);
     }
     let (_, updated) = post(&client, &session, "/api/graphql", query, "combined").await;
@@ -219,6 +221,7 @@ async fn mysql_family_and_tokens() {
     let copy_user = login(&client, "choice", "choice@example.com").await;
     personal_stock_tests::check_link_choices(&client, &copy_user).await;
     personal_stock_tests::check_recheck(&client).await;
+    personal_stock_tests::check_family_names(&client).await;
     super::mcp_oauth_tests::check_oauth(&client, owner).await;
 }
 

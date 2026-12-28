@@ -22,6 +22,10 @@ pub struct SectorEtf {
 #[derive(Default, Serialize, SimpleObject)]
 pub struct EtfRow {
     pub name: String,
+    /// ETF가 제공한 원문. 원장의 한글 표시명과 별도로 보존한다.
+    pub provider_name: Option<String>,
+    /// 신규 추가 전에 검토할 내 원장의 무티커 보유 종목 ID. 이름만으로 비중을 합산하지 않는다.
+    pub unresolved_ids: Vec<i64>,
     pub symbol: Option<String>,
     pub exchange: Option<String>,
     pub etf_weight: Option<f64>,
@@ -55,6 +59,7 @@ pub(super) fn rows(p: &Portfolio, sector: &Sector, basket: &Basket) -> Result<Ve
                 (
                     EtfRow {
                         name: h.name.clone(),
+                        provider_name: Some(h.name.clone()),
                         symbol: Some(symbol),
                         etf_weight: Some(0.0),
                         target_sector_weight: (budget > 0.0).then_some(0.0),
@@ -68,6 +73,7 @@ pub(super) fn rows(p: &Portfolio, sector: &Sector, basket: &Basket) -> Result<Ve
         } else {
             rows.push(EtfRow {
                 name: h.name.clone(),
+                provider_name: Some(h.name.clone()),
                 symbol: (!h.symbol.is_empty()).then(|| h.symbol.clone()),
                 exchange: Some(h.exchange.clone()),
                 etf_weight: h.weight,
@@ -79,8 +85,9 @@ pub(super) fn rows(p: &Portfolio, sector: &Sector, basket: &Basket) -> Result<Ve
 
     let mut names_without_ticker = BTreeSet::new();
     for stock in &p.stocks {
-        if stock.symbol.is_none() {
-            names_without_ticker.insert(stock.name.to_ascii_uppercase());
+        if stock.symbol.is_none() && stock.asset_class == crate::model::EQUITY
+            && p.holdings.iter().any(|h| h.stock_id == stock.id && crate::model::has_balance(h.quantity,h.market_value)) {
+            names_without_ticker.insert(stock.name.trim().to_ascii_uppercase());
         }
         let member = stock
             .symbol
@@ -92,6 +99,7 @@ pub(super) fn rows(p: &Portfolio, sector: &Sector, basket: &Basket) -> Result<Ve
                 && row.id.is_none()
             {
                 row.tracked_stock_id = Some(stock.id);
+                row.name.clone_from(&stock.name);
             }
             continue;
         }
@@ -136,8 +144,10 @@ pub(super) fn rows(p: &Portfolio, sector: &Sector, basket: &Basket) -> Result<Ve
     }
     rows.extend(members.into_values().map(|(mut row, amounts)| {
         // ETF 티커로 관심종목을 추가할 수 있어도 이름만 같은 원장 종목의 보유 비중은 확정할 수 없다.
+        let provided = row.provider_name.as_deref().unwrap_or(&row.name);
+        row.unresolved_ids = crate::stock_review::unresolved(p,provided);
         if row.held != Some(true)
-            && names_without_ticker.contains(&row.name.trim().to_ascii_uppercase())
+            && (!row.unresolved_ids.is_empty() || names_without_ticker.contains(&provided.trim().to_ascii_uppercase()))
         {
             if row.id.is_none() && row.tracked_stock_id.is_none() {
                 row.target_sector_weight = None;

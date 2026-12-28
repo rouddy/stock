@@ -240,6 +240,10 @@ pub struct StockInput {
 }
 
 pub async fn upsert_stocks(db: &PortfolioDb, items: Vec<StockInput>) -> Result<WriteResult> {
+    write_stocks(db,items,false).await
+}
+
+pub async fn write_stocks(db:&PortfolioDb,items:Vec<StockInput>,create_only:bool)->Result<WriteResult> {
     if items.is_empty() {
         bail!("stocks 배열이 비어 있습니다");
     }
@@ -253,6 +257,15 @@ pub async fn upsert_stocks(db: &PortfolioDb, items: Vec<StockInput>) -> Result<W
             .or_else(|| item.symbol.as_ref().and_then(|s| s.clone()))
             .or_else(|| item.id.map(|id| format!("id={id}")))
             .unwrap_or_default();
+        if create_only {
+            let existing = model::load_stocks(&txn).await?;
+            let symbol = item.symbol.as_ref().and_then(|s|s.as_deref()).map(str::trim).filter(|s|!s.is_empty());
+            let name = item.name.as_deref().unwrap_or_default().trim();
+            if item.id.is_some() || symbol.is_some_and(|code| Stock::by_symbol(&existing, code).is_some()) ||
+                existing.iter().any(|s| s.name.eq_ignore_ascii_case(name) && (symbol.is_none() || s.symbol.is_none())) {
+                bail!("이미 원장에 있는 종목입니다. 종목 관리에서 원본을 확인하세요");
+            }
+        }
         let id = upsert_stock_in_txn(&txn, item, &mut warnings)
             .await
             .with_context(|| format!("stocks[{idx}] ({label}) 처리 실패"))?;
@@ -433,8 +446,10 @@ pub async fn watch_etf_stock(
     etf: &str,
     symbol: &str,
     name: &str,
+    reviewed: &[i64],
 ) -> Result<i64> {
     let txn = db.begin_write().await?;
+    crate::stock_review::ensure_reviewed(&txn,name,reviewed).await?;
     let sector = model::load_sectors(&txn).await?.into_iter()
         .find(|s| s.id == sector_id && s.benchmark_etfs.iter().any(|code| code == etf))
         .context("벤치마크 설정이 변경되었습니다. 새로고침하세요")?;
@@ -444,8 +459,9 @@ pub async fn watch_etf_stock(
     Ok(id)
 }
 
-pub async fn add_watch_stock(db: &PortfolioDb, symbol: &str, name: &str, market: Option<&str>) -> Result<Option<i64>> {
+pub async fn add_watch_stock(db: &PortfolioDb, symbol: &str, name: &str, market: Option<&str>, reviewed: &[i64]) -> Result<Option<i64>> {
     let txn = db.begin_write().await?;
+    crate::stock_review::ensure_reviewed(&txn,name,reviewed).await?;
     // 신규 종목은 확인된 거래소까지 함께 생성한다. 기존 종목의 관리자 수정값은 유지한다.
     stock_catalog::confirm_listing(&txn.conn, symbol, name, market).await?;
     let id = add_watch_stock_in_txn(&txn, symbol, name, None).await?;
@@ -637,7 +653,13 @@ pub(crate) async fn update_combined_allocations_in_txn(
             asset_class: Set(code),
             ..Default::default()
         };
+        let member_stock_id = item.id;
         item.id = stock_catalog::save(txn, None, active, &source.name, source.symbol.as_deref(), None).await?;
+        if source.symbol.is_none() && source.asset_class == EQUITY {
+            txn.conn.execute_raw(stock_catalog::sql(&txn.conn,
+                "INSERT INTO portfolio_family_stock_links(portfolio_id,stock_id,member_stock_id) VALUES(?,?,?)",
+                [txn.id.into(), item.id.into(), member_stock_id.into()])).await?;
+        }
     }
     allocations_in_txn(txn, items).await
 }
@@ -2256,9 +2278,9 @@ mod tests {
             ..Default::default()
         }]).await.unwrap().ids[0];
 
-        let id = add_watch_stock(&tmp.db, "NVDA", "엔비디아", None).await.unwrap().unwrap();
+        let id = add_watch_stock(&tmp.db, "NVDA", "엔비디아", None, &[]).await.unwrap().unwrap();
         assert_ne!(source, id);
-        assert!(add_watch_stock(&tmp.db, "NVDA.O", "재등록", None).await.unwrap().is_none());
+        assert!(add_watch_stock(&tmp.db, "NVDA.O", "재등록", None, &[]).await.unwrap().is_none());
 
         let original = model::load_stock(&tmp.db, source).await.unwrap().unwrap();
         assert!(original.symbol.is_none());

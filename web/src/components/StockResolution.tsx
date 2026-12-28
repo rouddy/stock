@@ -124,3 +124,17 @@ export function LinkSettings({ source, target, linked, choices, busy, onChange }
     </>}
   </>
 }
+
+export function ReviewLinks({ ids, symbol }: { ids: number[]; symbol: string }) {
+  if (ids.length === 0) return null
+  return <small className="review-links">
+    비슷한 미확인 보유 주식
+    {ids.map(id => <a key={id} className="text-link" href={`#settings?${new URLSearchParams({
+      tab: 'tickers', source: String(id), ticker: symbol,
+    })}`}>원본 ID {id} 확인</a>)}
+  </small>
+}
+
+export function confirmSeparateWatch(ids: number[]) {
+  return !ids.length || window.confirm(`비슷한 미확인 보유 주식(ID ${ids.join(', ')})이 있습니다. 원본과 별개의 관심종목으로 추가할까요? 같은 주식이면 취소하고 원본을 확인하세요.`)
+}

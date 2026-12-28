@@ -91,6 +91,8 @@ export interface SectorEtf {
     matchStatus: 'matched' | 'etf_only' | 'unresolved'
     held: boolean | null
     trackedStockId: number | null
+    providerName: string | null
+    unresolvedIds: number[]
   }[]
 }
 
@@ -229,6 +231,7 @@ export interface StockSearchResult {
   code: string
   market: string
   registered: boolean
+  unresolved_ids: number[]
 }
 
 export interface HoldingView {
@@ -798,15 +801,15 @@ export const api = {
         sectorEtf(sectorId: $sectorId, symbol: $symbol) {
           symbol name source sourceUrl asOf
           rows {
-            name symbol etfWeight currentSectorWeight currentDiffPp fullDiffPp matchStatus held trackedStockId
+            name symbol etfWeight currentSectorWeight currentDiffPp fullDiffPp matchStatus held trackedStockId providerName unresolvedIds
             holding { fullValueKrw allocatedValueKrw allocationPct fullWeight }
           }
         }
       }`, { sectorId, symbol }, signal)
     return data.sectorEtf
   },
-  watchEtfStock: (view: PortfolioView, sectorId: number, etf: string, symbol: string) =>
-    requestJson<{ id: number }>('POST', `/api/sectors/${sectorId}/watchlist`, { etf, symbol }, view),
+  watchEtfStock: (view: PortfolioView, sectorId: number, etf: string, symbol: string, reviewed: number[]) =>
+    requestJson<{ id: number }>('POST', `/api/sectors/${sectorId}/watchlist`, { etf, symbol, reviewed }, view),
   createAccount: (account: AccountCreatePayload) =>
     requestJson<unknown>('POST', '/api/accounts', { accounts: [{ ...account, create_only: true }] }),
   deleteAccount: (id: number) => requestJson<DeleteResult>('DELETE', '/api/accounts', { ids: [id] }),
@@ -827,10 +830,10 @@ export const api = {
     requestJson<SaveStocksAllocationResult>('POST', '/api/allocation/stocks', { stocks }, view),
   searchStocks: (view: PortfolioView, query: string, signal: AbortSignal) =>
     requestJson<StockSearchResult[]>('GET', `/api/stocks/search?${new URLSearchParams({ query })}`, undefined, view, signal),
-  addWatchStock: (view: PortfolioView, code: string) =>
-    requestJson<{ id: number; name: string }>('POST', '/api/stocks/watchlist', { code }, view),
-  upsertStocks: (stocks: StockUpsertPayload[]) =>
-    requestJson<UpsertStocksResult>('POST', '/api/stocks', { stocks }),
+  addWatchStock: (view: PortfolioView, code: string, reviewed: number[]) =>
+    requestJson<{ id: number; name: string }>('POST', '/api/stocks/watchlist', { code, reviewed }, view),
+  createStocks: (stocks: StockUpsertPayload[]) =>
+    requestJson<UpsertStocksResult>('POST', '/api/stocks', { stocks, create_only: true }),
   recheckStocks: () => requestJson<StockReview>('GET', '/api/me/stocks/recheck'),
   applyRecheck: (items: { id: number; revision: string }[]) =>
     requestJson<{ applied: number[] }>('POST', '/api/me/stocks/recheck', items),

@@ -1,4 +1,5 @@
 import { useEffect, useId, useRef, useState, type FormEvent } from 'react'
+import { ReviewLinks, confirmSeparateWatch } from './StockResolution'
 import { api, type PortfolioView, type StockSearchResult } from '../api'
 
 export function WatchStockDialog({ view, onSaved }: { view: PortfolioView; onSaved: () => Promise<void> }) {
@@ -48,12 +49,12 @@ export function WatchStockDialog({ view, onSaved }: { view: PortfolioView; onSav
   }
 
   async function add(stock: StockSearchResult) {
-    if (adding || stock.registered) return
+    if (adding || stock.registered || !confirmSeparateWatch(stock.unresolved_ids)) return
     setAdding(stock.code)
     setNotice('')
     setError('')
     try {
-      const saved = await api.addWatchStock(view, stock.code)
+      const saved = await api.addWatchStock(view, stock.code, stock.unresolved_ids)
       setResults((rows) => rows?.map((row) => row.symbol === stock.symbol ? { ...row, registered: true } : row) ?? null)
       setNotice(`${saved.name}을(를) 모니터링에 추가했습니다.`)
       await onSaved()
@@ -93,6 +94,7 @@ export function WatchStockDialog({ view, onSaved }: { view: PortfolioView; onSav
           <div>
             <strong>{stock.name}</strong>
             <small>{stock.symbol} · {stock.market}</small>
+            <ReviewLinks ids={stock.unresolved_ids} symbol={stock.symbol} />
           </div>
           {stock.registered ? <span className="muted">등록됨</span> :
             <button type="button" className="button sm" aria-label={`${stock.name} 모니터링에 추가`}
