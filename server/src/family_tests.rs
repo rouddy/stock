@@ -10,6 +10,9 @@ use sea_orm::ConnectionTrait;
 use crate::portfolio_db::PortfolioDb;
 use serde_json::{Value, json};
 
+#[path = "stock_catalog_tests.rs"]
+mod stock_catalog_tests;
+
 type Session = Cookie<'static>;
 
 async fn post(client: &Client, who: &Session, url: &str, body: Value, view: &str) -> (Status, Value) {
@@ -200,6 +203,7 @@ async fn mysql_family_and_tokens() {
     check_management(&client).await;
     check_templates(&client).await;
     check_zero_balance_classification(&client).await;
+    stock_catalog_tests::check_catalog(&client, &owner).await;
     check_stock_parents(&client).await;
     super::mcp_oauth_tests::check_oauth(&client, owner).await;
 }
@@ -429,6 +433,7 @@ async fn ticker_management_uses_the_admin_ledger_and_preserves_other_stock_field
     }
 
     let db: &DatabaseConnection = client.rocket().state().unwrap();
+    let cfg: &AppConfig = client.rocket().state().unwrap();
     let user = auth::User::from_row(db.query_one_raw(auth::sql(db,
         "SELECT u.*, p.id AS portfolio_id FROM users u JOIN portfolios p ON p.user_id=u.id WHERE email=?",
         ["owner@example.com".into()],
@@ -436,18 +441,22 @@ async fn ticker_management_uses_the_admin_ledger_and_preserves_other_stock_field
     let quote = |symbol: &str| crate::research::market_caps::TickerQuote {
         symbol: symbol.into(), name: "코히런트".into(), price: 1.0, exchange: None, currency: None,
     };
-    assert_eq!(save_admin_ticker(db, &user, 1, &None, &quote("005930")).await.unwrap_err().0, Status::Conflict);
-    save_admin_ticker(db, &user, 1, &None, &quote("COHR")).await.unwrap();
-    assert_eq!(save_admin_ticker(db, &user, 1, &None, &quote("MRVL")).await.unwrap_err().0, Status::Conflict);
+    assert_eq!(save_admin_ticker(db, cfg, &user, 1, &None, &quote("005930")).await.unwrap_err().0, Status::Conflict);
+    save_admin_ticker(db, cfg, &user, 1, &None, &quote("COHR")).await.unwrap();
+    assert_eq!(save_admin_ticker(db, cfg, &user, 1, &None, &quote("MRVL")).await.unwrap_err().0, Status::Conflict);
     let own = PortfolioDb::new(db.clone(), user.portfolio_id);
     let saved = crate::model::load_stock(&own, 1).await.unwrap().unwrap();
     assert_eq!(saved.symbol.as_deref(), Some("COHR"));
+    let txn = own.begin().await.unwrap();
+    assert!(matches!(crate::stock_catalog::lookup(&txn, "", "코히어런트", None).await.unwrap(),
+        crate::stock_catalog::Match::Missing));
+    txn.commit().await.unwrap();
     assert_eq!(saved.target_weight, Some(4.0));
     assert_eq!(saved.note.as_deref(), Some("광통신"));
 
     let transfer = format!("/api/family/transfer/{}", session_info(&client, &member).await["user"]["id"]);
     assert_eq!(post(&client, &admin, &transfer, json!({}), "personal").await.0, Status::NoContent);
-    assert_eq!(save_admin_ticker(db, &user, 1, &Some("COHR".into()), &quote("MRVL")).await.unwrap_err().0, Status::Forbidden);
+    assert_eq!(save_admin_ticker(db, cfg, &user, 1, &Some("COHR".into()), &quote("MRVL")).await.unwrap_err().0, Status::Forbidden);
 }
 
 #[tokio::test]
@@ -550,6 +559,7 @@ async fn check_stock_parents(client: &Client) {
         {"name":"Coherent","symbol":"COHR","asset_class":"equity","target_weight":4}
     ]}), "personal").await;
     let db: &DatabaseConnection = client.rocket().state().unwrap();
+    let cfg: &AppConfig = client.rocket().state().unwrap();
     let user = auth::User::from_row(db.query_one_raw(auth::sql(db,
         "SELECT u.*, p.id AS portfolio_id FROM users u JOIN portfolios p ON p.user_id=u.id WHERE email=?",
         ["stock-admin@example.com".into()],
@@ -557,7 +567,7 @@ async fn check_stock_parents(client: &Client) {
     let quote = crate::research::market_caps::TickerQuote {
         symbol: "NEW".into(), name: "새 종목".into(), price: 1.0, exchange: None, currency: None,
     };
-    save_admin_ticker(db, &user, 2, &Some("COHR".into()), &quote).await.unwrap();
+    save_admin_ticker(db, cfg, &user, 2, &Some("COHR".into()), &quote).await.unwrap();
     let own = PortfolioDb::new(db.clone(), user.portfolio_id);
     assert_eq!(crate::model::load_stock(&own, 3).await.unwrap().unwrap().parent_id, Some(2));
     let view = dashboard(client, &member, "personal").await;

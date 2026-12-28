@@ -26,3 +26,5 @@ static_dir = "../web/dist"
 public_url = "http://localhost:8000"
 ## 기존 단일 원장을 이어받을 계정의 첫 로그인 전에 지정한다.
 # legacy_owner_email = "owner@example.com"
+## 공통 종목과 별칭을 관리할 Google 계정. 미설정 시 시스템 관리 권한을 부여하지 않는다.
+# system_admin_email = "admin@example.com"

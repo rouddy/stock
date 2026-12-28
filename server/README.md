@@ -116,6 +116,7 @@ stock-portfolio [명령] [옵션]
 | `google_client_id`, `google_client_secret` | 없음 | Google OAuth 웹 클라이언트 인증 정보 |
 | `public_url` | `http://localhost:8000` | 브라우저에서 접근하는 서비스의 Origin. 승인 리디렉션 URI는 여기에 `/api/auth/google/callback`을 붙인 주소 |
 | `legacy_owner_email` | 없음 | 기존 원장을 사용할 Google 계정 이메일. 이 사용자의 첫 로그인 전에 설정 |
+| `system_admin_email` | 없음 | 공통 종목과 별칭을 관리하는 Google 계정 하나. 미설정 시 누구에게도 부여하지 않음 |
 
 웹 API는 Google 로그인으로 발급된 `portfolio_session` 쿠키를 확인합니다. CLI에서 호출할 때는 로그인 세션 쿠키를 함께 전달합니다. `X-Portfolio-View`로 `combined` 또는 `personal`을 지정합니다. 생략하면 모든 계정이 `personal`을 사용하고 잘못된 헤더 값은 `400`을 반환합니다. `combined`는 현재 가족의 잔고와 계좌를 포함하며, 분류·목표·한도는 로그인한 사람의 원장에서 가져옵니다. 두 범위 모두 변경은 자기 원장에만 적용됩니다. 서버 파일 경로를 읽는 HTTP 임포트에는 추가로 `xlsx_path_import_token`을 Bearer 토큰으로 전달해야 합니다.
 
@@ -271,7 +272,7 @@ flowchart LR
 | `DELETE` | `/api/stocks`, `/api/stocks/<id>` | `api_delete_stocks`, `api_delete_stock_one` | 모니터링 종목 삭제 (보유 주식 0일 때만 성공) |
 | `POST` | `/api/import-xlsx` | `import_xlsx_upload` | 증권사 잔고 파일(`.xlsx`, `.xls`, `.csv`) multipart 업로드 동기화 (`dry_run`, `allow_new_account`, `valuation_date` 지원) |
 | `GET`, `POST`, `DELETE` | `/api/auth/mcp-token` | 상태 조회, 발급·교체, 폐기 | 개인 전용이 기본값. `POST /api/auth/mcp-token?family_read=true`로 해당 토큰에 가족 조회 허용 |
-| `GET` | `/api/auth/session` | `session` | 로그인 사용자, 가족 구성원, 받은 초대, 관리자가 보낸 초대 |
+| `GET` | `/api/auth/session` | `session` | 로그인 사용자, 시스템 관리자 여부(`is_system_admin`), 가족 구성원, 받은 초대, 관리자가 보낸 초대 |
 | `POST` | `/api/family/invitations` | `invite` | 관리자가 `{"email":"member@example.com"}`으로 7일간 유효한 초대 생성 |
 | `POST` | `/api/family/invitations/<id>/accept` | `accept` | 받은 초대 수락 |
 | `DELETE` | `/api/family/invitations/<id>` | `cancel_invitation` | 보낸 사람은 취소, 받은 사람은 거절 |
@@ -295,6 +296,9 @@ flowchart LR
 | `POST` | `/api/admin/stocks/<id>/ticker` | `admin_save_ticker` | 시세 재확인 후 티커 등록·변경 |
 | `POST` | `/api/admin/stocks/<id>/parent` | `admin_save_parent` | 티커 없는 원본의 대표 종목 지정·변경·해제 |
 | `POST` | `/api/admin/stocks/<id>/display-name` | `admin_save_display_name` | 티커가 있는 종목의 표시명 지정·해제 |
+| `GET` | `/api/admin/stock-catalog` | `catalog` | 시스템 관리자가 공통 종목·별칭과 참조 상태 조회 |
+| `POST/DELETE` | `/api/admin/stock-masters/<id>` | `update_master`, `delete_master` | 공통 종목 수정·삭제 |
+| `POST/DELETE` | `/api/admin/stock-aliases` | `update_alias`, `delete_alias` | 증권사·별칭·공통 종목 ID로 특정한 연결 수정·삭제 |
 | `GET/POST/DELETE` | `/api/integrations/kb` | KB 연결 설정 | 상태 조회 / 토큰 발급 확인 후 키 쌍 저장 / 연결 해제 |
 | `POST` | `/api/integrations/kb/test` | KB 연결 확인 | 저장된 키로 환율 조회, 성공 시 확인 시각 갱신 |
 | `POST` | `/mcp` | `mcp_post` | MCP JSON-RPC. `McpAccess` 가드(Origin → 토큰), 본문 최대 4 MiB |
@@ -311,7 +315,8 @@ KB증권은 XLSX와 CSV(CP949 또는 UTF-8), 미래에셋증권은 XLS, 메리�
 - 티커가 없으면 내 원장의 원본명과 직접 연결한 대표 종목을 우선합니다. 새 주식이거나 같은 계좌·통화에 미확인 주식이 하나 있으면 같은 증권사에서 확인한 별칭, 증권사 구분 없는 공통 별칭 순으로 찾습니다. 같은 우선순위에서 여러 티커가 일치하면 내장 사전으로도 추정하지 않습니다. 끝까지 식별하지 못한 종목과 현금은 원장 안에만 보관합니다.
 - 재가져오기에서 코드나 확인된 별칭을 찾으면 같은 계좌·통화의 동명 원본 한 건에 티커를 보완할 수 있습니다. 원본과 티커 보유 행이 이미 따로 있으면 공유 별칭만으로 두 행을 합치지 않습니다. 수동으로 연결을 해제한 원본은 티커 없는 파일을 다시 가져와도 자동으로 연결되지 않습니다.
 - API에서 티커가 빠져도 종목명과 수량·평가에 필요한 값이 있으면 가져옵니다. 이름과 코드가 모두 없거나 평가할 수 없으면 해당 조회 결과로 잔고를 교체하지 않습니다. 티커 없는 잔고의 매도 반영은 같은 API가 동기화했던 행과 이번에 조회한 시장으로 제한합니다.
-- 관리자는 **설정 → 종목 관리**에서 같은 원장의 티커 보유 종목에 원본을 연결합니다. 가족 전용 분류와 다른 원장은 관리 대상에서 제외합니다. 티커를 직접 등록하거나 변경할 때는 네이버 시세를 확인합니다. 요청별 입력은 [API 목록](../docs/APIS.md)에 있습니다.
+- 가족 관리자는 **설정 → 종목 관리**에서 같은 원장의 티커 보유 종목에 원본을 연결합니다. 가족 전용 분류와 다른 원장은 관리 대상에서 제외합니다. 내 원장의 티커를 등록하거나 변경할 때는 네이버 시세를 확인합니다.
+- 시스템 관리자는 **공통 종목**과 **별칭**을 직접 편집합니다. 로그인 계정의 Google 인증 이메일을 서버의 `ROCKET_SYSTEM_ADMIN_EMAIL`과 대소문자를 구분하지 않고 비교합니다. 가족 가입 여부, 관리자 이전, 기본 원장 소유권은 시스템 권한에 영향을 주지 않습니다. 개인·가족 보기와 무관하게 공유 데이터에 적용됩니다. 요청별 입력은 [API 목록](../docs/APIS.md)에 있습니다.
 
 `POST /api/import-xlsx`의 계좌 동기화 시각은 파일명에 있는 `YYYY-MM-DD` 날짜의 한국 시간 자정과 엑셀 문서의 생성 시각 순으로 확인합니다. CSV는 파일명의 날짜를 확인합니다. 기준 시각을 확인할 수 없으면 서버가 업로드를 받은 시각을 사용합니다. 파일에 포함된 계좌 중 하나라도 마지막 동기화 시각이 업로드 기준 시각보다 최신이면 파일 전체를 거절합니다. `POST /api/import-xlsx-path`와 CLI의 `import` 명령은 서버가 잔고를 반영한 시각을 기록합니다.
 
@@ -604,9 +609,9 @@ erDiagram
 
 #### stock_master와 stock_aliases — 모든 원장이 공유하는 종목 정보
 
-`stock_master`에는 공통 ID, 표준명(`name`), 티커(`symbol`), 거래소(`exchange`)를 저장합니다. 같은 티커를 등록할 때 기존 공통 ID를 재사용합니다. 일반 종목 수정은 기존 공통 이름을 덮어쓰지 않습니다. 시세 조회로 확인된 표준명과 거래소는 공통으로 갱신합니다.
+`stock_master`에는 공통 ID, 표준명(`name`), 티커(`symbol`), 거래소(`exchange`)를 저장합니다. 같은 티커를 등록할 때 기존 공통 ID와 표준명·거래소를 유지합니다. 시스템 관리자가 티커를 수정하면 같은 ID를 참조하는 모든 원장과 별칭이 새 티커를 따릅니다. 원장별 원본명, 표시명, 배분과 잔고는 보존합니다. 하나라도 원장이나 별칭에서 참조하는 종목은 삭제를 거절합니다.
 
-`stock_aliases`의 기본 키는 `(broker, alias_name, stock_master_id)`입니다. 이관 시 기존 주식의 티커와 대표 연결을 등록합니다. 이후에는 관리자가 확인하거나 증권사 API가 직접 제공한 원본명과 티커를 다른 원장의 가져오기에도 사용합니다. 업로드한 파일이나 내장 규칙만으로 새 공통 별칭을 만들지 않습니다. 증권사를 특정할 수 없거나 공인 종목명이면 `broker`가 빈 문자열입니다. 사용자·계좌·잔고·배분 정보는 이 두 테이블에 저장하지 않습니다.
+`stock_aliases`의 기본 키는 `(broker, alias_name, stock_master_id)`입니다. 이관 시 기존 주식의 티커와 대표 연결을 등록합니다. 이후에는 시스템 관리자가 확인한 원본명과 티커, 관심종목 등록 시 확인한 공인 종목명, 증권사 API가 직접 제공한 원본명과 티커를 다른 원장의 가져오기에도 사용합니다. 같은 정보가 시세나 증권사 API에서 다시 확인되면 삭제한 별칭이 재등록될 수 있습니다. 일반 가족 관리자의 수동 연결, 업로드한 파일이나 내장 규칙만으로 새 공통 별칭을 만들지 않습니다. 증권사를 특정할 수 없거나 공인 종목명이면 `broker`가 빈 문자열입니다. 사용자·계좌·잔고·배분 정보는 이 두 테이블에 저장하지 않습니다.
 
 #### portfolio_stocks — 원장별 종목 설정
 

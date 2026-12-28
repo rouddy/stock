@@ -85,6 +85,12 @@ spec:
                   name: stock-secret
                   key: ROCKET_LEGACY_OWNER_EMAIL
                   optional: true
+            - name: ROCKET_SYSTEM_ADMIN_EMAIL
+              valueFrom:
+                secretKeyRef:
+                  name: stock-secret
+                  key: ROCKET_SYSTEM_ADMIN_EMAIL
+                  optional: true
           volumeMounts:
             - name: web
               mountPath: /app/web

@@ -1,12 +1,12 @@
-//! 관리자 본인 원장의 종목 연결과 표시명, 네이버 시세로 검증한 티커를 관리한다.
+//! 가족 관리자의 원장 관리와 시스템 관리자의 공통 종목 관리를 구분한다.
 use rocket::{Route, State, get, http::Status, post, routes, serde::json::Json};
 use sea_orm::{
-    ActiveModelTrait, ConnectionTrait, DatabaseConnection, DbBackend, Set,
+    ActiveModelTrait, ConnectionTrait, DatabaseConnection, DatabaseTransaction, DbBackend, Set,
 };
 use serde::Deserialize;
 use serde_json::json;
 
-use super::{JsonApiResult, to_json_response};
+use super::{AppConfig, JsonApiResult, to_json_response};
 use crate::{
     auth,
     entity::stock,
@@ -16,14 +16,18 @@ use crate::{
     research::{self, market_caps},
 };
 
+mod catalog;
+
 pub(super) fn routes() -> Vec<Route> {
-    routes![
+    let mut all = routes![
         admin_stocks,
         admin_ticker_quote,
         admin_save_ticker,
         admin_save_parent,
         admin_save_display_name
-    ]
+    ];
+    all.extend(catalog::routes());
+    all
 }
 
 fn require_stock_admin(user: &auth::User) -> Result<(), auth::HttpError> {
@@ -93,25 +97,27 @@ struct TickerUpdate {
 #[post("/admin/stocks/<id>/ticker", format = "json", data = "<input>")]
 async fn admin_save_ticker(
     user: auth::User,
+    cfg: &State<AppConfig>,
     db: &State<DatabaseConnection>,
     id: i64,
     input: Json<TickerUpdate>,
 ) -> JsonApiResult {
     require_stock_admin(&user)?;
     let quote = checked_ticker_quote(&input.symbol).await?;
-    save_admin_ticker(db.inner(), &user, id, &input.expected_symbol, &quote).await?;
+    save_admin_ticker(db.inner(), cfg, &user, id, &input.expected_symbol, &quote).await?;
     to_json_response(&quote)
 }
 
 pub(super) async fn save_admin_ticker(
     db: &DatabaseConnection,
+    cfg: &AppConfig,
     user: &auth::User,
     id: i64,
     expected_symbol: &Option<String>,
     quote: &market_caps::TickerQuote,
 ) -> Result<(), auth::HttpError> {
     let symbol = quote.symbol.as_str();
-    edit_stock(db, user, id, |current, stocks| {
+    edit_stock(db, cfg, user, id, |current, stocks| {
         if &current.symbol != expected_symbol || current.parent_id.is_some() {
             return Err((
                 Status::Conflict,
@@ -145,11 +151,12 @@ struct ParentUpdate {
 #[post("/admin/stocks/<id>/parent", format = "json", data = "<input>")]
 async fn admin_save_parent(
     user: auth::User,
+    cfg: &State<AppConfig>,
     db: &State<DatabaseConnection>,
     id: i64,
     input: Json<ParentUpdate>,
 ) -> JsonApiResult {
-    edit_stock(db.inner(), &user, id, |current, stocks| {
+    edit_stock(db.inner(), cfg, &user, id, |current, stocks| {
         if current.symbol.is_some() {
             return Err((
                 Status::BadRequest,
@@ -199,13 +206,14 @@ struct DisplayNameUpdate {
 #[post("/admin/stocks/<id>/display-name", format = "json", data = "<input>")]
 async fn admin_save_display_name(
     user: auth::User,
+    cfg: &State<AppConfig>,
     db: &State<DatabaseConnection>,
     id: i64,
     input: Json<DisplayNameUpdate>,
 ) -> JsonApiResult {
     let name = input.display_name.trim();
     let display = (!name.is_empty()).then(|| name.to_owned());
-    edit_stock(db.inner(), &user, id, |current, _| {
+    edit_stock(db.inner(), cfg, &user, id, |current, _| {
         if current.symbol.is_none() {
             return Err((
                 Status::BadRequest,
@@ -238,32 +246,43 @@ enum Change<'a> {
     Display(Option<&'a str>),
 }
 
-async fn edit_stock<'a>(
+async fn begin_admin_write(
     db: &DatabaseConnection,
     user: &auth::User,
-    id: i64,
-    apply: impl FnOnce(&Stock, &[Stock]) -> Result<Change<'a>, auth::HttpError>,
-) -> Result<(), auth::HttpError> {
-    require_stock_admin(user)?;
+) -> Result<PortfolioDb<DatabaseTransaction>, auth::HttpError> {
     let txn = PortfolioDb::new(db.clone(), user.portfolio_id)
         .begin_write()
         .await
         .map_err(auth::internal)?;
     // 조회 중에 관리 권한을 잃었을 수 있으므로 쓰기 직전에 현재 권한을 잠그고 확인한다.
     let admin_sql = if db.get_database_backend() == DbBackend::MySql {
-        "SELECT id FROM users WHERE id=? AND parent_id IS NULL FOR UPDATE"
+        "SELECT email,parent_id FROM users WHERE id=? FOR UPDATE"
     } else {
-        "SELECT id FROM users WHERE id=? AND parent_id IS NULL"
+        "SELECT email,parent_id FROM users WHERE id=?"
     };
-    if txn
+    let row = txn
         .conn
         .query_one_raw(auth::sql(db, admin_sql, [user.id.into()]))
         .await
         .map_err(auth::internal)?
-        .is_none()
+        .ok_or((Status::Forbidden, "사용자를 확인할 수 없습니다".into()))?;
+    if row.try_get::<String>("", "email").map_err(auth::internal)? != user.email
+        || row.try_get::<Option<i64>>("", "parent_id").map_err(auth::internal)? != user.parent_id
     {
-        return Err((Status::Forbidden, "관리자만 종목을 관리할 수 있습니다".into()));
+        return Err((Status::Forbidden, "사용자 권한이 바뀌었습니다. 새로고침하세요".into()));
     }
+    Ok(txn)
+}
+
+async fn edit_stock<'a>(
+    db: &DatabaseConnection,
+    cfg: &AppConfig,
+    user: &auth::User,
+    id: i64,
+    apply: impl FnOnce(&Stock, &[Stock]) -> Result<Change<'a>, auth::HttpError>,
+) -> Result<(), auth::HttpError> {
+    require_stock_admin(user)?;
+    let txn = begin_admin_write(db, user).await?;
     let stocks = model::load_stocks(&txn).await.map_err(auth::internal)?;
     let current = stocks
         .iter()
@@ -277,7 +296,11 @@ async fn edit_stock<'a>(
     };
     match apply(current, &stocks)? {
         Change::Link(parent) => {
-            stock_catalog::link(&txn, id, parent).await.map_err(auth::internal)?;
+            let master = stock_catalog::link(&txn, id, parent).await.map_err(auth::internal)?;
+            if let Some(master_id) = master && user.is_system_admin(cfg) {
+                stock_catalog::share_source(&txn.conn, txn.id, id, &current.name, master_id)
+                    .await.map_err(auth::internal)?;
+            }
             edit.update(&txn.conn).await.map_err(auth::internal)?;
         }
         Change::Display(display) => {
@@ -285,15 +308,23 @@ async fn edit_stock<'a>(
                 .await.map_err(auth::internal)?;
         }
         Change::Ticker(quote) => {
-            let master_id = stock_catalog::confirm_listing(&txn.conn, &quote.symbol, &quote.name,
-                quote.exchange.as_deref()).await.map_err(auth::internal)?;
+            let publish = user.is_system_admin(cfg);
+            let master_id = if publish {
+                stock_catalog::confirm_listing(&txn.conn, &quote.symbol, &quote.name, quote.exchange.as_deref())
+                    .await.map_err(auth::internal)?
+            } else {
+                stock_catalog::master(&txn.conn, &quote.name, &quote.symbol, quote.exchange.as_deref())
+                    .await.map_err(auth::internal)?.id
+            };
             stock_catalog::save(&txn, Some(id), edit, &current.name, Some(&quote.symbol),
                 current.display_name.as_deref()).await.map_err(auth::internal)?;
             // 기존 원본은 같은 대표 행을 계속 참조한다. 공통 별칭의 과거 확인 결과와
             // 새 티커가 다르면 다른 사용자의 가져오기에서 자동 선택을 보류한다.
-            for source in stocks.iter().filter(|s| s.id == id || s.parent_id == Some(id)) {
-                stock_catalog::share_source(&txn.conn, txn.id, source.id, &source.name, master_id)
-                    .await.map_err(auth::internal)?;
+            if publish {
+                for source in stocks.iter().filter(|s| s.id == id || s.parent_id == Some(id)) {
+                    stock_catalog::share_source(&txn.conn, txn.id, source.id, &source.name, master_id)
+                        .await.map_err(auth::internal)?;
+                }
             }
         }
     }

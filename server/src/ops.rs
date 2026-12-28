@@ -445,9 +445,12 @@ pub async fn watch_etf_stock(
 
 pub async fn add_watch_stock(db: &PortfolioDb, symbol: &str, name: &str, market: Option<&str>) -> Result<Option<i64>> {
     let txn = db.begin_write().await?;
+    // 신규 종목은 확인된 거래소까지 함께 생성한다. 기존 종목의 관리자 수정값은 유지한다.
+    stock_catalog::confirm_listing(&txn.conn, symbol, name, market).await?;
     let id = add_watch_stock_in_txn(&txn, symbol, name, None).await?;
-    if id.is_some() {
-        stock_catalog::confirm_listing(&txn.conn, symbol, name, market).await?;
+    if id.is_none() {
+        txn.rollback().await?;
+        return Ok(None);
     }
     txn.commit().await?;
     Ok(id)

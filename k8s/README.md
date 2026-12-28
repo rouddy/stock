@@ -20,6 +20,8 @@
    (umask 077; cp -n k8s/setup/secret.env.example k8s/setup/secret.env)
    ```
 
+   공통 종목과 별칭을 관리할 Google 계정 하나를 `ROCKET_SYSTEM_ADMIN_EMAIL`에 지정합니다. 생략하면 누구에게도 시스템 관리 권한이 부여되지 않습니다. 기존 원장의 소유자와 가족 관리자는 별도로 지정해야 시스템 관리자가 됩니다. 이메일은 서버의 `stock-secret`에서 읽으며 웹 빌드에는 포함하지 않습니다.
+
 4. CircleCI의 성공한 `master` 워크플로에서 **build-web → Artifacts → web/stock-web_<버전>.zip**을 내려받습니다. ZIP 루트에는 `index.html`, `assets/`, `version`이 있습니다. 아래 예의 파일명을 내려받은 버전으로 바꿉니다.
 5. 연결된 클러스터를 확인하고 Secret을 등록한 뒤, 웹 ZIP을 먼저 배포하고 서버를 시작합니다. 노드에서 Longhorn의 ReadWriteMany(NFSv4) 볼륨을 마운트할 수 있어야 합니다.
 

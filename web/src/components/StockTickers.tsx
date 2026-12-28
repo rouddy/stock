@@ -1,7 +1,6 @@
 import { useEffect, useState, type FormEvent } from 'react'
 import { api, type AssetClassConfig, type ManagedStock, type TickerQuote } from '../api'
 import { fmtNum } from '../format'
-import { Card } from './Cards'
 
 type Mode = 'ticker' | 'parent' | 'name'
 type Edit = { stock: ManagedStock; mode: Mode }
@@ -16,10 +15,12 @@ function label(stock: ManagedStock) {
   return stock.display_name ?? stock.name
 }
 
-export function StockTickers({ active, assetClasses, onDirtyChange, onSaved }: {
+export function StockTickers({ active, assetClasses, systemAdmin, onDirtyChange, onBusyChange, onSaved }: {
   active: boolean
   assetClasses: AssetClassConfig[]
+  systemAdmin: boolean
   onDirtyChange: (dirty: boolean) => void
+  onBusyChange: (busy: boolean) => void
   onSaved: () => Promise<void>
 }) {
   const [stocks, setStocks] = useState<ManagedStock[]>([])
@@ -36,6 +37,11 @@ export function StockTickers({ active, assetClasses, onDirtyChange, onSaved }: {
   const [revision, setRevision] = useState(0)
   const value = edit?.mode === 'ticker' ? draft.trim().toUpperCase() : draft.trim()
   const dirty = edit != null && value !== originalValue(edit)
+
+  useEffect(() => {
+    onBusyChange(pending !== null)
+    return () => onBusyChange(false)
+  }, [pending, onBusyChange])
 
   useEffect(() => {
     onDirtyChange(dirty)
@@ -148,7 +154,7 @@ export function StockTickers({ active, assetClasses, onDirtyChange, onSaved }: {
   }
 
   const checking = edit?.mode === 'ticker' && !quote
-  return <Card title="종목 관리" sub="내 원장의 보유 종목과 관심종목을 관리합니다. 현금과 예수금은 티커 없이 둘 수 있습니다.">
+  return <>
     <div className="ticker-tools">
       <input className="cell-input" type="search" aria-label="종목명·티커·ID 검색" placeholder="종목명·티커·ID 검색"
         value={search} onChange={event => setSearch(event.target.value)} />
@@ -199,7 +205,9 @@ export function StockTickers({ active, assetClasses, onDirtyChange, onSaved }: {
             onClick={() => open({ stock: edit.stock, mode: 'parent' }, String(duplicate.id))}>대표 종목으로 선택</button>}
         </p>}
       </>}
-      {edit.mode !== 'name' && value && <p className="card-sub">저장한 원본명과 티커는 다른 사용자가 같은 증권사 잔고를 가져올 때도 사용됩니다. 섹터 배분과 목표 비중은 각자 관리합니다.</p>}
+      {edit.mode !== 'name' && value && <p className="card-sub">{systemAdmin
+        ? '시스템 관리자가 연결한 원본명은 다른 사용자가 잔고를 가져올 때도 별칭으로 사용됩니다.'
+        : '이 원본명의 연결 정보는 내 원장에만 저장됩니다.'}</p>}
       {children && children.length > 0 && <p className="card-sub">함께 변경되는 원본 {fmtNum(children.length)}건 · {children.map(s => s.name).join(', ')}</p>}
       <div className="ticker-tools">
         <button type="submit" className="button primary" disabled={busy || !dirty || (checking && !value) || !!duplicate}>
@@ -236,5 +244,5 @@ export function StockTickers({ active, assetClasses, onDirtyChange, onSaved }: {
         </tr>
       })}</tbody>
     </table></div> : !loading && !listError && <p className="empty">{stocks.length ? '조건에 맞는 종목이 없습니다.' : '등록된 종목이 없습니다.'}</p>}
-  </Card>
+  </>
 }

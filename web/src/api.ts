@@ -528,6 +528,7 @@ export type PortfolioView = 'combined' | 'personal'
 interface User { id: number; email: string; parent_id: number | null }
 export interface FamilySession {
   user: User
+  is_system_admin: boolean
   members: User[]
   invitations: { id: number; from: string }[]
   sent_invitations: { id: number; email: string }[]
@@ -611,6 +612,27 @@ export interface ManagedStock {
   parent_id: number | null
   display_name: string | null
   asset_class: string
+}
+
+export interface StockMaster {
+  id: number
+  name: string
+  symbol: string
+  exchange: string | null
+  in_use: boolean
+}
+
+export interface StockAlias {
+  broker: string
+  alias_name: string
+  stock_master_id: number
+  symbol: string
+  ambiguous: boolean
+}
+
+export interface StockCatalog {
+  masters: StockMaster[]
+  aliases: StockAlias[]
 }
 
 export interface TickerQuote {
@@ -766,6 +788,16 @@ export const api = {
   upsertStocks: (stocks: StockUpsertPayload[]) =>
     requestJson<UpsertStocksResult>('POST', '/api/stocks', { stocks }),
   managedStocks: () => requestJson<ManagedStock[]>('GET', '/api/admin/stocks'),
+  stockCatalog: (signal: AbortSignal) =>
+    requestJson<StockCatalog>('GET', '/api/admin/stock-catalog', undefined, undefined, signal),
+  updateMaster: (expected: StockMaster, value: StockMaster) =>
+    requestJson<void>('POST', `/api/admin/stock-masters/${expected.id}`, { expected, value }),
+  deleteMaster: (expected: StockMaster) =>
+    requestJson<void>('DELETE', `/api/admin/stock-masters/${expected.id}`, { expected }),
+  updateAlias: (expected: StockAlias, value: StockAlias) =>
+    requestJson<void>('POST', '/api/admin/stock-aliases', { expected, value }),
+  deleteAlias: (expected: StockAlias) =>
+    requestJson<void>('DELETE', '/api/admin/stock-aliases', { expected }),
   checkTicker: (symbol: string) => requestJson<TickerQuote>('POST', '/api/admin/stocks/ticker-quote', { symbol }),
   saveTicker: (id: number, symbol: string, expected_symbol: string | null) =>
     requestJson<TickerQuote>('POST', `/api/admin/stocks/${id}/ticker`, { symbol, expected_symbol }),

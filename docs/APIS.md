@@ -133,7 +133,7 @@ KB 잔고 요청은 설정에 저장한 계좌번호를 공급자에게 전달�
 | 메서드 | 경로 | 용도 및 인증 예외 |
 |---|---|---|
 | `GET` | `/api/health` | 프로세스 생존 확인. 인증 없이 `ok` 반환 |
-| `GET` | `/api/auth/session` | 로그인 여부 확인. 인증 없이 호출 가능하며 사용자·가족·초대 정보는 세션이 있을 때 반환 |
+| `GET` | `/api/auth/session` | 로그인 여부 확인. 인증 없이 호출 가능하며 세션이 있으면 사용자·가족·초대 정보와 `is_system_admin` 반환 |
 | `GET` | `/api/auth/google` | Google 로그인 시작. `mcp=true`일 때 진행 중인 MCP 승인에 연결 |
 | `GET` | `/api/auth/google/callback` | Google 콜백. 로그인 흐름 쿠키의 state와 승인 코드 확인 후 Stock 세션 발급 |
 | `POST` | `/api/auth/logout` | 웹 세션 폐기 |
@@ -149,9 +149,12 @@ KB 잔고 요청은 설정에 저장한 계좌번호를 공급자에게 전달�
 | `DELETE` | `/api/stocks`, `/api/stocks/<id>` | `ids` 목록 또는 경로의 ID로 보유 잔고가 없는 종목 삭제 |
 | `GET` | `/api/admin/stocks` | 관리자 본인 원장의 보유·관심 종목과 연결된 원본 조회. `id`와 `parent_id`는 원장 안의 ID이며 `name`, `symbol`, 정규화한 `symbol_key`, `display_name`, `asset_class`도 반환 |
 | `POST` | `/api/admin/stocks/ticker-quote` | 관리자가 `{ "symbol": "COHR" }`로 네이버 시세 확인 |
-| `POST` | `/api/admin/stocks/<id>/ticker` | 관리자가 `symbol`과 현재 `expected_symbol`을 전달해 내 종목의 티커 변경. 네이버 시세 재확인 후 공통 종목 정보와 가져오기용 별칭 저장 |
+| `POST` | `/api/admin/stocks/<id>/ticker` | 가족 관리자가 `symbol`과 현재 `expected_symbol`을 전달해 네이버 시세 재확인 후 내 종목의 티커 변경 |
 | `POST` | `/api/admin/stocks/<id>/parent` | 티커 없는 원본에 `{"parent_id":2,"expected_parent_id":null,"expected_parent_symbol":"COHR"}`로 대표 종목 지정. 해제 시 `parent_id`와 `expected_parent_symbol`을 `null`로 보내고 기존 대표 ID를 `expected_parent_id`로 전달 |
 | `POST` | `/api/admin/stocks/<id>/display-name` | 티커 보유 종목에 `{"display_name":"코히런트","expected_display_name":null,"expected_symbol":"COHR"}`로 표시명 저장. 공백을 제거한 뒤 빈 문자열이면 원본명 사용 |
+| `GET` | `/api/admin/stock-catalog` | 시스템 관리자 전용. 공통 종목 `masters`와 별칭 `aliases` 전체 조회 |
+| `POST`, `DELETE` | `/api/admin/stock-masters/<id>` | 시스템 관리자 전용. 공통 ID로 표준명·티커·거래소 수정 또는 참조가 없는 종목 삭제 |
+| `POST`, `DELETE` | `/api/admin/stock-aliases` | 시스템 관리자 전용. 증권사, 별칭, 연결할 공통 종목을 수정하거나 한 연결만 삭제 |
 | `POST` | `/api/import-xlsx` | 지원하는 증권사 잔고 파일(`.xlsx`, `.xls`, `.csv`)을 multipart로 업로드하고 원장에 반영. `dry_run`으로 미리보기 가능. 티커가 없고 미연결인 보유 주식의 원본명은 `unresolved_stocks`에 반환 |
 | `POST` | `/api/import-xlsx-path` | 서버에 있는 잔고 파일을 JSON의 `file_path`로 지정해 반영. 세션과 운영자 Bearer 토큰(`ROCKET_XLSX_PATH_IMPORT_TOKEN`) 모두 필요 |
 | `POST` | `/api/allocation/asset-classes` | 자산군 일괄 저장 |
@@ -180,6 +183,14 @@ KB 잔고 요청은 설정에 저장한 계좌번호를 공급자에게 전달�
 | `POST` | `/api/integrations/kb/test` | 저장된 KB 키로 환율 조회 후 연결 확인 시각 갱신 |
 
 GraphQL 쿼리는 `summary`, `stocks`, `holdings`, `accounts`, `strategy`, `sectorChanges`, `sectorMarketCaps`, `etfBenchmarks`, `etfListings`, `sectorEtf`입니다. [인자와 반환 타입](graphql.md#3-query-레퍼런스) · [REST 라우트 상세](../server/README.md#52-라우트) · [전략 공유·복사 구현](../server/src/strategy_templates.rs)
+
+### 공통 종목과 별칭 관리
+
+서버는 Google 인증 이메일이 `ROCKET_SYSTEM_ADMIN_EMAIL`과 일치하는지 확인합니다. 가족 대표나 기본 원장 소유자에게 자동으로 부여되는 권한은 없습니다. `X-Portfolio-View`와 무관하게 모든 사용자가 공유하는 데이터에 적용됩니다. 내 원장에서 티커·대표 종목을 수동으로 연결하면 시스템 관리자가 확인한 원본명만 공유합니다.
+
+- 공통 종목의 필드는 `id`, `name`, `symbol`, `exchange`입니다. `in_use`는 하나 이상의 원장이 참조하는지 나타냅니다. ID는 변경할 수 없습니다. 비워 둔 거래소는 `null`로 저장합니다. 변경한 티커는 거래소 접미사와 대소문자를 정규화한 뒤 중복을 검사합니다.
+- 별칭의 복합 키는 `broker`, `alias_name`, `stock_master_id`입니다. `broker`가 빈 문자열이면 공통 별칭입니다. `symbol`은 연결된 종목을 확인하는 값이고, `ambiguous`는 동일한 증권사와 별칭에 여러 종목이 연결된 상태를 뜻합니다.
+- 수정은 조회한 행을 `expected`, 변경할 행을 `value`에 담아 JSON으로 전달합니다. 삭제는 `expected`만 전달합니다. 저장 성공 시 `204`, 로그인하지 않으면 `401`, 권한이 없으면 `403`을 반환합니다. 입력 오류는 `400`, 원본 변경·키 중복·참조 중인 종목 삭제는 `409`입니다. [공통 종목 관리 구현](../server/src/web/stock_admin/catalog.rs)
 
 ### MCP와 MCP OAuth
 

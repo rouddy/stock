@@ -1000,7 +1000,70 @@ button.sort:hover {
   white-space: nowrap;
 }
 
+.stock-tabs {
+  white-space: nowrap;
+}
+
+.stock-tabs button:not(:last-child, :first-child) {
+  border-radius: 0;
+  border-left: 0;
+}
+
+.stock-tabs button:disabled {
+  cursor: default;
+}
+
+.catalog-tools input[type="search"] {
+  width: min(100%, 22rem);
+}
+
+.catalog-fields {
+  display: grid;
+  grid-template-columns: minmax(0, 1.3fr) minmax(0, 1fr) minmax(0, 1.3fr);
+  gap: 10px;
+}
+
+.catalog-fields label {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 4px;
+  color: var(--text-secondary);
+  font-size: 12.5px;
+}
+
+.catalog-fields .cell-select {
+  width: 100%;
+}
+
+.catalog-links {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.catalog-table .name-cell {
+  min-width: 8rem;
+}
+
+.catalog-table .catalog-warning {
+  color: var(--status-critical);
+}
+
+.catalog-more {
+  display: block;
+  margin: 14px auto 0;
+}
+
 @media (max-width: 760px) {
+  .catalog-fields {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .catalog-table tbody tr {
+    grid-template-columns: minmax(0, 1.5fr) minmax(0, 1fr);
+  }
+
   .ticker-tools input[type="search"] {
     width: 100%;
   }

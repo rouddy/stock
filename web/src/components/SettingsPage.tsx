@@ -22,12 +22,20 @@ import { SegmentedBar } from './Charts'
 import { LevelBadge, StatusBadge } from './StatusBadge'
 import { TipRows } from './Tooltip'
 import { StockTickers } from './StockTickers'
+import { StockCatalogEditor } from './StockCatalogEditor'
 
 const EQUITY = 'equity'
 const CODE_RE = /^[a-z0-9_]+$/
 const UNCLASSIFIED_FILTER = '__unclassified__'
 
 type SettingsTabId = 'allocation' | 'philosophy' | 'import' | 'integrations' | 'tickers' | 'mcp'
+type StockTab = 'personal' | 'masters' | 'aliases'
+
+const STOCK_TABS = {
+  masters: { title: '공통 종목', sub: '모든 사용자가 공유하는 종목입니다. 원장과 별칭에서 사용하지 않는 종목만 삭제할 수 있습니다.' },
+  aliases: { title: '별칭', sub: '티커가 없는 잔고를 가져올 때 증권사별 별칭을 먼저 찾고, 그다음 공통 별칭을 찾습니다. 같은 조건에 여러 종목이 있으면 자동으로 연결하지 않습니다.' },
+  personal: { title: '내 원장', sub: '내 원장의 보유 종목과 관심종목을 관리합니다. 현금과 예수금은 티커 없이 둘 수 있습니다.' },
+}
 
 const SETTINGS_TABS: { id: SettingsTabId; label: string }[] = [
   { id: 'allocation', label: '자산배분' },
@@ -1899,7 +1907,8 @@ export function SettingsPage({
   onSaved,
   onDirtyChange,
   initialTab,
-  admin,
+  familyAdmin,
+  systemAdmin,
 }: {
   data: Dashboard
   view: PortfolioView
@@ -1908,12 +1917,14 @@ export function SettingsPage({
   onSaved: () => Promise<void>
   onDirtyChange: (dirty: boolean) => void
   initialTab: string | null
-  admin: boolean
+  familyAdmin: boolean
+  systemAdmin: boolean
 }) {
-  const tabs = SETTINGS_TABS.filter(tab => admin || tab.id !== 'tickers')
+  const canManageStocks = familyAdmin || systemAdmin
+  const tabs = SETTINGS_TABS.filter(tab => canManageStocks || tab.id !== 'tickers')
   const [selectedTab, setActiveTab] = useState<SettingsTabId>(() =>
     tabs.find(tab => tab.id === initialTab)?.id ?? 'allocation')
-  const activeTab = selectedTab === 'tickers' && !admin ? 'allocation' : selectedTab
+  const activeTab = selectedTab === 'tickers' && !canManageStocks ? 'allocation' : selectedTab
   function selectTab(tab: SettingsTabId) {
     setActiveTab(tab)
     if (tab === 'integrations') setVisitedIntegrations(true)
@@ -1927,6 +1938,17 @@ export function SettingsPage({
   const [visitedIntegrations, setVisitedIntegrations] = useState(activeTab === 'integrations')
   const [visitedTickers, setVisitedTickers] = useState(activeTab === 'tickers')
   const [dirtyTickers, setDirtyTickers] = useState(false)
+  const [busyTickers, setBusyTickers] = useState(false)
+  const [stockView, setStockView] = useState<{ tab: StockTab; masterId?: number }>({ tab: systemAdmin ? 'masters' : 'personal' })
+  const stockTab = !systemAdmin ? 'personal' : !familyAdmin && stockView.tab === 'personal' ? 'masters' : stockView.tab
+  function selectStockTab(tab: StockTab, masterId?: number) {
+    if (busyTickers) return
+    if (tab !== stockTab) {
+      if (dirtyTickers && !window.confirm('저장하지 않은 변경사항을 버리고 이동할까요?')) return
+      setStockView({ tab, masterId })
+    }
+    if (activeTab !== 'tickers') selectTab('tickers')
+  }
   const [dirtyIntegrations, setDirtyIntegrations] = useState(false)
   const [dirtyStocks, setDirtyStocks] = useState(false)
   const [filterAssetClass, setFilterAssetClass] = useState('')
@@ -1940,8 +1962,8 @@ export function SettingsPage({
   }, [initialSectorId])
 
   useEffect(() => {
-    onDirtyChange(dirtyAc || dirtySec || dirtyStocks || dirtyIntegrations || dirtyPhilosophy || (admin && dirtyTickers))
-  }, [admin, dirtyAc, dirtySec, dirtyStocks, dirtyIntegrations, dirtyPhilosophy, dirtyTickers, onDirtyChange])
+    onDirtyChange(dirtyAc || dirtySec || dirtyStocks || dirtyIntegrations || dirtyPhilosophy || (canManageStocks && dirtyTickers))
+  }, [canManageStocks, dirtyAc, dirtySec, dirtyStocks, dirtyIntegrations, dirtyPhilosophy, dirtyTickers, onDirtyChange])
 
   useEffect(() => {
     if (filterAssetClass && !data.strategy.assetClasses.some((a) => a.code === filterAssetClass)) {
@@ -2037,13 +2059,24 @@ export function SettingsPage({
         </div>
       </div>
       <div hidden={activeTab !== 'import'} role="tabpanel" id="panel-import" aria-labelledby="tab-import">
-        <HoldingsImport onSaved={onSaved} onManageStocks={admin ? () => selectTab('tickers') : undefined} />
+        <HoldingsImport onSaved={onSaved} onManageStocks={familyAdmin ? () => selectStockTab('personal') : undefined} />
       </div>
       {visitedIntegrations && <div hidden={activeTab !== 'integrations'} role="tabpanel" id="panel-integrations" aria-labelledby="tab-integrations">
         <Integrations onDirtyChange={setDirtyIntegrations} onSaved={onSaved} />
       </div>}
-      {admin && visitedTickers && <div hidden={activeTab !== 'tickers'} role="tabpanel" id="panel-tickers" aria-labelledby="tab-tickers">
-        <StockTickers active={activeTab === 'tickers'} assetClasses={data.strategy.assetClasses} onDirtyChange={setDirtyTickers} onSaved={onSaved} />
+      {canManageStocks && visitedTickers && <div hidden={activeTab !== 'tickers'} role="tabpanel" id="panel-tickers" aria-labelledby="tab-tickers">
+        <Card title="종목 관리" sub={STOCK_TABS[stockTab].sub} actions={systemAdmin &&
+          <div className="toggle stock-tabs" role="group" aria-label="종목 관리 범위">
+            {(Object.keys(STOCK_TABS) as StockTab[]).filter(tab => familyAdmin || tab !== 'personal').map(tab =>
+              <button type="button" key={tab} aria-pressed={stockTab === tab} disabled={busyTickers}
+                onClick={() => selectStockTab(tab)}>{STOCK_TABS[tab].title}</button>)}
+          </div>}>
+          {stockTab === 'personal'
+            ? <StockTickers active={activeTab === 'tickers'} assetClasses={data.strategy.assetClasses} systemAdmin={systemAdmin}
+                onDirtyChange={setDirtyTickers} onBusyChange={setBusyTickers} onSaved={onSaved} />
+            : <StockCatalogEditor key={stockTab} tab={stockTab} active={activeTab === 'tickers'} initialMasterId={stockView.masterId}
+                onShowAliases={id => selectStockTab('aliases', id)} onDirtyChange={setDirtyTickers} onBusyChange={setBusyTickers} onSaved={onSaved} />}
+        </Card>
       </div>}
       {activeTab === 'mcp' && <div role="tabpanel" id="panel-mcp" aria-labelledby="tab-mcp">
         <McpToken key={memberIds.join(',')} />
