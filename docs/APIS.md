@@ -155,7 +155,7 @@ KB 잔고 요청은 설정에 저장한 계좌번호를 공급자에게 전달�
 | `GET` | `/api/admin/stock-catalog` | 시스템 관리자 전용. 공통 종목 `masters`와 별칭 `aliases` 전체 조회 |
 | `POST`, `DELETE` | `/api/admin/stock-masters/<id>` | 시스템 관리자 전용. 공통 ID로 표준명·티커·거래소 수정 또는 참조가 없는 종목 삭제 |
 | `POST`, `DELETE` | `/api/admin/stock-aliases` | 시스템 관리자 전용. 증권사, 별칭, 연결할 공통 종목을 수정하거나 한 연결만 삭제 |
-| `POST` | `/api/import-xlsx` | 지원하는 증권사 잔고 파일(`.xlsx`, `.xls`, `.csv`)을 multipart로 업로드하고 원장에 반영. `dry_run`으로 미리보기 가능. 티커가 없고 미연결인 보유 주식의 원본명은 `unresolved_stocks`에 반환 |
+| `POST` | `/api/import-xlsx` | 지원하는 증권사 잔고 파일(`.xlsx`, `.xls`, `.csv`)을 multipart로 업로드하고 원장에 반영. `dry_run=true`로 계좌별 `changes`(근거·삭제·중복·충돌)와 `preview_id`를 얻고 동일 파일·환율과 확인 번호를 함께 전송해 확정. 사이에 원장·결과가 바뀌면 409로 취소. 기존 직접 호출도 지원. 티커가 없고 미연결인 보유 주식의 원본명은 `unresolved_stocks`에 반환 |
 | `POST` | `/api/import-xlsx-path` | 서버에 있는 잔고 파일을 JSON의 `file_path`로 지정해 반영. 세션과 운영자 Bearer 토큰(`ROCKET_XLSX_PATH_IMPORT_TOKEN`) 모두 필요 |
 | `POST` | `/api/allocation/asset-classes` | 자산군 일괄 저장 |
 | `POST` | `/api/allocation/sectors` | 섹터 및 벤치마크 ETF 코드 목록 일괄 저장 |

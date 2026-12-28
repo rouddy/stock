@@ -205,6 +205,7 @@ async fn run(cli: Cli) -> Result<()> {
             for file in files_to_import {
                 println!("==> 엑셀 가져오는 중: {}", file.display());
                 let opts = xlsx_import::ImportOptions {
+                    preview_id: None,
                     account_number: cli.account.as_deref(),
                     company: cli.company.as_deref(),
                     dry_run: false,

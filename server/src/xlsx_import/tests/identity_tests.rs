@@ -216,3 +216,80 @@ fn s12_domestic_digits_are_repaired_without_modifying_foreign_numbers() {
         Some("5930")
     );
 }
+
+#[tokio::test]
+async fn s11_preview_detects_removal_split_rows_and_intervening_changes() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let db = crate::db::connect(&dir.path().join("preview.db")).await?;
+    let input = async |lines: &str, opts: ImportOptions<'_>| {
+        let bytes =
+            format!("구분,계좌번호,종목명,구분,잔고수량,평가금액,티커\n{lines}").into_bytes();
+        let db = &db;
+        import_bytes(db, bytes, Some("kb-2026-12-28.csv"), Utc::now(), &opts).await
+    };
+    let before =
+        "주식,100-01,기존종목,KRW,1,30000,123456\n주식,100-01,남는주식,KRW,1,12000,543210\n";
+    let after =
+        "주식,100-01,남는주식,KRW,2,24000,543210\n주식,100-01,다른표기,KRW,3,36000,543210\n";
+    input(before, ImportOptions::default()).await?;
+    let dry = ImportOptions {
+        dry_run: true,
+        ..Default::default()
+    };
+    let preview = input(after, dry.clone()).await?;
+    let a = &preview.accounts[0];
+    assert_eq!((a.inserted, a.updated, a.deleted), (1, 1, 1));
+    assert_eq!(a.changes.iter().filter(|c| c.duplicate).count(), 2);
+    let removed = a.changes.iter().find(|c| c.action == "delete").unwrap();
+    assert_eq!(
+        (removed.previous_quantity, removed.previous_value),
+        (Some(1.), Some(30000.))
+    );
+    assert_eq!(model::load_holdings(&db).await?.len(), 2);
+    let confirm = ImportOptions {
+        preview_id: preview.preview_id.as_deref(),
+        ..Default::default()
+    };
+    assert!(
+        input(before, confirm.clone())
+            .await
+            .unwrap_err()
+            .is::<StalePreview>()
+    );
+    crate::ops::upsert_stocks(
+        &db,
+        vec![StockInput {
+            id: Some(1),
+            note: Some(Some("수정 중".into())),
+            ..Default::default()
+        }],
+    )
+    .await?;
+    assert!(
+        input(after, confirm)
+            .await
+            .unwrap_err()
+            .is::<StalePreview>()
+    );
+    assert_eq!(
+        model::load_holdings(&db)
+            .await?
+            .iter()
+            .map(|h| h.market_value)
+            .sum::<f64>(),
+        42000.
+    );
+    let fresh = input(after, dry).await?;
+    input(
+        after,
+        ImportOptions {
+            preview_id: fresh.preview_id.as_deref(),
+            ..Default::default()
+        },
+    )
+    .await?;
+    let balances = model::load_holdings(&db).await?;
+    assert_eq!(balances.iter().map(|h| h.market_value).sum::<f64>(), 60000.);
+    assert!(balances.iter().all(|h| h.stock_id == 2));
+    Ok(())
+}
