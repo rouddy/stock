@@ -1,10 +1,13 @@
 //! 임시 원장과 서로 다른 로그인 세션으로 실제 HTTP 진입점을 검증한다.
 use super::{
+    stock_admin::save_admin_ticker,
     tests::{login, test_client, web_query},
     *,
 };
 use rocket::http::{Cookie, Header};
 use rocket::local::asynchronous::Client;
+use sea_orm::ConnectionTrait;
+use crate::portfolio_db::PortfolioDb;
 use serde_json::{Value, json};
 
 type Session = Cookie<'static>;
@@ -167,6 +170,9 @@ async fn mysql_family_and_tokens() {
     let dir = tempfile::tempdir().unwrap();
     let (client, owner) = super::tests::client_for(target.clone(), dir.path(), false).await;
     super::tests::check_integration_settings(&client, &owner).await;
+    // MySQL DDL 적용 직후 버전 기록 전에 중단된 상황을 재현한다.
+    let db: &DatabaseConnection = client.rocket().state().unwrap();
+    assert_eq!(db.execute_unprepared("DELETE FROM schema_migrations WHERE version=12").await.unwrap().rows_affected(), 1);
     check_family(client, owner).await;
     // Reconnect to verify migration replay and persistent member routing.
     let (client, owner) = super::tests::client_for(target, dir.path(), false).await;
@@ -174,6 +180,7 @@ async fn mysql_family_and_tokens() {
     check_management(&client).await;
     check_templates(&client).await;
     check_zero_balance_classification(&client).await;
+    check_stock_parents(&client).await;
     super::mcp_oauth_tests::check_oauth(&client, owner).await;
 }
 
@@ -371,6 +378,149 @@ async fn join(client: &Client, admin: &Session, member: &Session) {
     let id = session_info(client, member).await["invitations"][0]["id"].as_i64().unwrap();
     let url = format!("/api/family/invitations/{id}/accept");
     assert_eq!(post(client, member, &url, json!({}), "personal").await.0, Status::NoContent);
+}
+
+#[tokio::test]
+async fn ticker_management_uses_the_admin_ledger_and_preserves_other_stock_fields() {
+    let (client, _dir, admin) = test_client(false).await;
+    let member = login(&client, "ticker-member", "ticker-member@example.com").await;
+    join(&client, &admin, &member).await;
+    save(&client, &admin, "/api/stocks", json!({"stocks":[
+        {"name":"코히어런트","asset_class":"equity","target_weight":4.0,"note":"광통신"},
+        {"name":"삼성전자","asset_class":"equity","symbol":"005930.KS"}
+    ]}), "personal").await;
+    save(&client, &member, "/api/stocks", json!({"stocks":[
+        {"name":"가족 보유 종목","asset_class":"equity","symbol":"MRVL"}
+    ]}), "personal").await;
+
+    let url = "/api/admin/stocks";
+    assert_eq!(client.get(url).dispatch().await.status(), Status::Unauthorized);
+    assert_eq!(client.get(url).cookie(member.clone()).dispatch().await.status(), Status::Forbidden);
+    let rows = client.get(url).cookie(admin.clone()).header(Header::new("X-Portfolio-View", "combined"))
+        .dispatch().await.into_json::<Value>().await.unwrap();
+    let rows = rows.as_array().unwrap();
+    assert_eq!(rows.len(), 2);
+    assert!(rows.iter().any(|row| row["id"] == 1 && row["name"] == "코히어런트" && row["symbol"].is_null()));
+
+    for url in ["/api/admin/stocks/ticker-quote", "/api/admin/stocks/1/ticker"] {
+        let invalid = json!({"symbol":"COHR,MRVL","expected_symbol":null});
+        assert_eq!(post(&client, &member, url, invalid.clone(), "personal").await.0, Status::Forbidden);
+        assert_eq!(post(&client, &admin, url, invalid, "personal").await.0, Status::BadRequest);
+    }
+
+    let db: &DatabaseConnection = client.rocket().state().unwrap();
+    let user = auth::User::from_row(db.query_one_raw(auth::sql(db,
+        "SELECT u.*, p.id AS portfolio_id FROM users u JOIN portfolios p ON p.user_id=u.id WHERE email=?",
+        ["owner@example.com".into()],
+    )).await.unwrap().unwrap()).unwrap();
+    assert_eq!(save_admin_ticker(db, &user, 1, &None, "005930").await.unwrap_err().0, Status::Conflict);
+    save_admin_ticker(db, &user, 1, &None, "COHR").await.unwrap();
+    assert_eq!(save_admin_ticker(db, &user, 1, &None, "MRVL").await.unwrap_err().0, Status::Conflict);
+    let own = PortfolioDb::new(db.clone(), user.portfolio_id);
+    let saved = crate::model::load_stock(&own, 1).await.unwrap().unwrap();
+    assert_eq!(saved.symbol.as_deref(), Some("COHR"));
+    assert_eq!(saved.target_weight, Some(4.0));
+    assert_eq!(saved.note.as_deref(), Some("광통신"));
+
+    let transfer = format!("/api/family/transfer/{}", session_info(&client, &member).await["user"]["id"]);
+    assert_eq!(post(&client, &admin, &transfer, json!({}), "personal").await.0, Status::NoContent);
+    assert_eq!(save_admin_ticker(db, &user, 1, &Some("COHR".into()), "MRVL").await.unwrap_err().0, Status::Forbidden);
+}
+
+#[tokio::test]
+async fn stock_parents_combine_broker_names_without_changing_account_balances() {
+    let (client, _dir, _) = test_client(false).await;
+    check_stock_parents(&client).await;
+}
+
+async fn check_stock_parents(client: &Client) {
+    let admin = login(client, "stock-admin", "stock-admin@example.com").await;
+    let member = login(client, "stock-member", "stock-member@example.com").await;
+    join(client, &admin, &member).await;
+    save(client, &admin, "/api/accounts", json!({"accounts":[
+        {"company":"KB증권","account_number":"111","account_type":"general"},
+        {"company":"삼성증권","account_number":"222","account_type":"general"}
+    ]}), "personal").await;
+    save(client, &admin, "/api/allocation/sectors", json!({"upsert":[
+        {"name":"AI 광통신","benchmark_etfs":["XOPT"]}, {"name":"원래 분류"}
+    ]}), "personal").await;
+    save(client, &admin, "/api/stocks", json!({"stocks":[
+        {"name":"코히어런트","asset_class":"equity","sector":"원래 분류","target_weight":8},
+        {"name":"Coherent","symbol":"COHR","asset_class":"equity","sector":"AI 광통신","target_weight":12},
+        {"name":"코히런트 주식","asset_class":"equity"},
+        {"name":"마벨","symbol":"MRVL","asset_class":"equity"}
+    ]}), "personal").await;
+    save(client, &admin, "/api/holdings", json!({"holdings":[
+        {"stock_id":1,"account_id":1,"quantity":2,"market_value":200},
+        {"stock_id":3,"account_id":2,"quantity":3,"market_value":300}
+    ]}), "personal").await;
+    let link = json!({"parent_id":2,"expected_parent_id":null,"expected_parent_symbol":"COHR"});
+    let name = json!({"display_name":" 코히런트 ","expected_display_name":null,"expected_symbol":"COHR"});
+    let source_url = "/api/admin/stocks/1/parent";
+    let name_url = "/api/admin/stocks/2/display-name";
+    for (url, body) in [(source_url, link.clone()), (name_url, name.clone())] {
+        assert_eq!(post(client, &member, url, body, "combined").await.0, Status::Forbidden);
+    }
+    for target in [1, 3, 999] {
+        assert_eq!(post(client, &admin, source_url, json!({"parent_id":target}), "personal").await.0, Status::BadRequest);
+    }
+    assert_eq!(post(client, &admin, "/api/admin/stocks/2/parent", link.clone(), "personal").await.0, Status::BadRequest);
+    assert_eq!(post(client, &admin, "/api/admin/stocks/1/display-name", name.clone(), "personal").await.0, Status::BadRequest);
+    assert_eq!(post(client, &admin, source_url, json!({"parent_id":2,"expected_parent_symbol":"OLD"}), "personal").await.0, Status::Conflict);
+    save(client, &admin, source_url, link.clone(), "personal").await;
+    save(client, &admin, "/api/admin/stocks/3/parent", link.clone(), "combined").await;
+    save(client, &admin, name_url, name.clone(), "personal").await;
+    // 목록 조회 후에 다른 세션이 수정한 값을 덮어쓰거나 일반 종목 API로 관계를 깨지 않는다.
+    assert_eq!(post(client, &admin, source_url, link, "personal").await.0, Status::Conflict);
+    assert_eq!(post(client, &admin, name_url, name, "personal").await.0, Status::Conflict);
+    for item in [json!({"id":1,"symbol":"NEW"}), json!({"id":2,"symbol":null})] {
+        assert_eq!(post(client, &admin, "/api/stocks", json!({"stocks":[item]}), "personal").await.0, Status::BadRequest);
+    }
+    let rows = client.get("/api/admin/stocks").cookie(admin.clone()).dispatch().await.into_json::<Value>().await.unwrap();
+    let rows = rows.as_array().unwrap();
+    assert_eq!(rows.len(), 4);
+    assert!(rows.iter().any(|r| r["id"] == 1 && r["name"] == "코히어런트" && r["parent_id"] == 2 && r["symbol"].is_null()));
+    assert!(rows.iter().any(|r| r["id"] == 2 && r["name"] == "Coherent" && r["display_name"] == "코히런트"));
+    let view = dashboard(client, &admin, "personal").await;
+    let holdings = view["holdings"].as_array().unwrap();
+    assert_eq!(holdings.len(), 2);
+    assert!(holdings.iter().all(|h| h["stockId"] == 2));
+    assert_ne!(holdings[0]["accountId"], holdings[1]["accountId"]);
+    assert_ne!(holdings[0]["id"], holdings[1]["id"]);
+    assert_eq!(view["stocks"].as_array().unwrap().len(), 2);
+    let parent = view["stocks"].as_array().unwrap().iter().find(|s| s["id"] == 2).unwrap();
+    assert_eq!(parent["name"], "코히런트");
+    assert_eq!(parent["sector"], "AI 광통신");
+    assert_eq!(parent["targetWeight"], 12.0);
+    assert_eq!(parent["valueKrw"], 500.0);
+    crate::research::cache_test_fund("XOPT", b"Fund Holdings as of,\"Nov 27, 2026\"\nTicker,Name,Asset Class,Exchange,Weight (%)\nCOHR,Coherent,Equity,NYSE,20\n").await;
+    let (_, etf) = post(client, &admin, "/api/graphql", json!({"query":r#"{
+        sectorEtf(sectorId:1,symbol:"XOPT") { rows { held matchStatus name symbol currentSectorWeight } }
+    }"#}), "personal").await;
+    assert_eq!(etf["data"]["sectorEtf"]["rows"][0], json!({
+        "held":true,"matchStatus":"matched","name":"코히런트","symbol":"COHR","currentSectorWeight":100.0
+    }), "{etf}");
+    save(client, &admin, "/api/market-data", json!({"prices":[{"symbol":"COHR.K","price":150}]}), "personal").await;
+    save(client, &admin, "/api/holdings", json!({"holdings":[{"id":1,"stock_id":2,"quantity":2}]}), "personal").await;
+    assert_eq!(dashboard(client, &admin, "personal").await["summary"]["totalValue"], 750.0);
+    // 다른 원장에서도 연결된 원본 두 건은 한 종목이다. 내 전략과 메모는 공유하지 않는다.
+    let family = dashboard(client, &member, "combined").await;
+    assert_eq!(family["stocks"].as_array().unwrap().len(), 1);
+    assert_eq!(family["stocks"][0]["name"], "코히런트");
+    assert_eq!(family["stocks"][0]["valueKrw"], 750.0);
+    assert!(family["stocks"][0]["targetWeight"].is_null());
+    assert!(family["stocks"][0]["sector"].is_null());
+    save(client, &admin, source_url, json!({"parent_id":4,"expected_parent_id":2,"expected_parent_symbol":"MRVL"}), "personal").await;
+    save(client, &admin, source_url, json!({"parent_id":null,"expected_parent_id":4}), "personal").await;
+    save(client, &admin, name_url, json!({"display_name":"","expected_display_name":"코히런트","expected_symbol":"COHR"}), "personal").await;
+    let view = dashboard(client, &admin, "personal").await;
+    let stocks = view["stocks"].as_array().unwrap();
+    let source = stocks.iter().find(|s| s["id"] == 1).unwrap();
+    assert_eq!(source["name"], "코히어런트");
+    assert_eq!(source["sector"], "원래 분류");
+    assert_eq!(source["targetWeight"], 8.0);
+    assert_eq!(source["valueKrw"], 300.0);
+    assert!(stocks.iter().any(|s| s["id"] == 2 && s["name"] == "Coherent" && s["valueKrw"] == 450.0));
 }
 
 #[tokio::test]

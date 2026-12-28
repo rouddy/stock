@@ -8,7 +8,7 @@ use anyhow::{Context, Result, anyhow, bail, ensure};
 use chrono::Utc;
 use reqwest::{Method, RequestBuilder, Url};
 use sea_orm::{
-    ActiveModelTrait, ColumnTrait, ConnectionTrait, DbBackend, EntityTrait, QueryFilter, Set,
+    ActiveModelTrait, ConnectionTrait, DbBackend, Set,
     Statement,
 };
 use serde::Deserialize;
@@ -331,6 +331,9 @@ fn target(symbol: &str) -> Option<QuoteTarget> {
         Some((s, "NAS" | "NASDAQ")) => (s, &["NAS"], "USD"),
         Some((s, "NYS" | "NYSE")) => (s, &["NYS"], "USD"),
         Some((s, "AMX" | "AMEX")) => (s, &["AMX"], "USD"),
+        Some((s, "O" | "K")) if (1..=5).contains(&s.len()) && s.bytes().all(|c| c.is_ascii_uppercase()) => {
+            (s, &["NAS", "NYS", "AMX"], "USD")
+        }
         _ if symbol.len() == 6 && symbol.as_bytes()[0].is_ascii_digit() => {
             (symbol, &["KRX"], "KRW")
         }
@@ -637,7 +640,11 @@ pub(super) async fn pending_quotes(
         .conn
         .query_all_raw(store.db.statement(
             "SELECT s.id,s.symbol,h.id FROM portfolio_stocks s
-             LEFT JOIN portfolio_holdings h ON h.portfolio_id=s.portfolio_id AND h.stock_id=s.id
+             LEFT JOIN (
+                 SELECT h.portfolio_id, h.id, COALESCE(raw.parent_id, h.stock_id) AS stock_id
+                 FROM portfolio_holdings h JOIN portfolio_stocks raw
+                   ON raw.portfolio_id=h.portfolio_id AND raw.id=h.stock_id
+             ) h ON h.portfolio_id=s.portfolio_id AND h.stock_id=s.id
              WHERE s.portfolio_id=? AND s.symbol IS NOT NULL AND s.asset_class<>'cash'",
         ))
         .await?;
@@ -694,11 +701,9 @@ async fn save_quotes(
         return Ok(0);
     }
     let txn = store.db.begin_write().await?;
-    let held = holding::Entity::find()
-        .filter(holding::Column::PortfolioId.eq(txn.id))
-        .all(&txn.conn)
-        .await?;
-    let stocks = model::load_stocks(&txn).await?;
+    let mut held = model::load_holdings(&txn).await?;
+    let mut stocks = model::load_stocks(&txn).await?;
+    model::resolve_stocks(&mut stocks, &mut held);
     let stamp = ops::now();
     let query = if txn.conn.get_database_backend() == DbBackend::MySql {
         "INSERT INTO stock_quotes (portfolio_id,stock_id,currency,price,source,updated_at) VALUES (?,?,?,?,?,?)
@@ -780,6 +785,35 @@ async fn save_quotes(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn quotes_cover_linked_holdings_once_and_keep_broker_prices() -> Result<()> {
+        assert!(target("COHR.K") == target("COHR"));
+        assert!(target("MRVL.O") == target("MRVL"));
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("portfolio.db");
+        let store = Store::new(crate::db::connect(&path).await?, &path);
+        let db = &store.db;
+        db.conn.execute_unprepared(
+            "INSERT INTO portfolio_stocks(portfolio_id,id,name,symbol,asset_class,parent_id)
+             VALUES (0,1,'대표','005930','equity',NULL),(0,2,'원본',NULL,'equity',1);
+             INSERT INTO portfolio_holdings(portfolio_id,id,stock_id,currency,quantity,price,market_value)
+             VALUES (0,3,2,'KRW',2,100,200),(0,4,2,'KRW',1,90,90)"
+        ).await?;
+        let priced = HashSet::from([3]);
+        assert!(pending_quotes(&store, &HashSet::from([3, 4])).await?.0.is_empty());
+        let (mut stocks, invalid) = pending_quotes(&store, &priced).await?;
+        assert_eq!((stocks.len(), invalid), (1, 0));
+        let stock = stocks.pop().unwrap();
+        assert_eq!(stock.stock_id, 1);
+        let prices = [(stock, Price { value: 110.0, source: "test" })];
+        assert_eq!(save_quotes(&store, &prices, &priced).await?, 1);
+        let rows = model::load_holdings(db).await?;
+        assert_eq!(rows[0].market_value, 200.0);
+        assert_eq!(rows[1].market_value, 110.0);
+        assert!(rows.iter().all(|h| h.stock_id == 2));
+        Ok(())
+    }
 
     #[tokio::test]
     async fn quote_promotes_a_family_classification_only_after_valuation_becomes_nonzero() -> Result<()> {

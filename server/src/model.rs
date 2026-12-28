@@ -272,13 +272,15 @@ pub fn unclassified_sector_weight(weights: &SectorWeights) -> f64 {
     if remaining > SECTOR_WEIGHT_EPSILON { remaining } else { 0.0 }
 }
 
-/// 종목 마스터 (모니터링 · 분류 · 목표 비중 · 태그 · 메모, 1종목 1행)
+/// 저장 시 원본 단위, 포트폴리오 조회 시 대표 종목 단위로 사용한다.
 #[derive(Debug, Clone)]
 pub struct Stock {
     pub family_only: bool,
     pub id: i64,
     pub name: String,
     pub symbol: Option<String>,
+    pub parent_id: Option<i64>,
+    pub display_name: Option<String>,
     pub asset_class: String,
     pub sector_weights: SectorWeights,
     pub target_weight: Option<f64>,
@@ -298,6 +300,8 @@ impl From<stock::Model> for Stock {
             id: m.id,
             name: m.name,
             symbol: m.symbol,
+            parent_id: m.parent_id,
+            display_name: m.display_name,
             asset_class: m.asset_class,
             sector_weights: SectorWeights::new(),
             target_weight: m.target_weight,
@@ -308,6 +312,21 @@ impl From<stock::Model> for Stock {
 }
 
 impl Stock {
+    pub fn effective_id(&self) -> i64 {
+        self.parent_id.unwrap_or(self.id)
+    }
+
+    /// 원본 표기를 먼저 찾고, 거래소 접미사만 다른 경우 후보가 하나일 때만 선택한다.
+    pub fn by_symbol<'a>(stocks: &'a [Self], symbol: &str) -> Option<&'a Self> {
+        if let Some(exact) = stocks.iter().find(|s| s.symbol.as_deref().is_some_and(|x| x.eq_ignore_ascii_case(symbol))) {
+            return Some(exact);
+        }
+        let key = crate::research::canonical_symbol(symbol);
+        let mut matches = stocks.iter().filter(|s| s.symbol.as_deref().is_some_and(|x| crate::research::canonical_symbol(x) == key));
+        let first = matches.next()?;
+        matches.next().is_none().then_some(first)
+    }
+
     pub fn sector_fraction(&self, sector_id: i64) -> f64 {
         self.sector_weights.get(&sector_id).copied().unwrap_or_default() / 100.0
     }
@@ -415,6 +434,10 @@ pub struct Portfolio {
 }
 
 impl Portfolio {
+    pub(crate) fn resolve_stocks(&mut self) {
+        resolve_stocks(&mut self.stocks, &mut self.holdings);
+    }
+
     pub fn fx(&self, currency: &str) -> Option<f64> {
         self.fx_rates.iter().find(|f| f.currency == currency).map(|f| f.rate)
     }
@@ -564,7 +587,8 @@ pub async fn load_sector_changes<C: ConnectionTrait>(db: &PortfolioDb<C>, stock_
 }
 
 pub async fn load_portfolio<C: ConnectionTrait>(db: &PortfolioDb<C>) -> Result<Portfolio> {
-    let mut portfolio = load_with_classifications(db).await?;
+    let mut portfolio = load_raw_portfolio(db).await?;
+    portfolio.resolve_stocks();
     // 가족 전용 분류에 연결된 빈 잔고는 원장에 보존하되 개인 계좌별 건수에서도 제외한다.
     let hidden: HashSet<_> = portfolio.stocks.iter().filter(|s| s.family_only).map(|s| s.id).collect();
     if !hidden.is_empty() {
@@ -574,8 +598,24 @@ pub async fn load_portfolio<C: ConnectionTrait>(db: &PortfolioDb<C>) -> Result<P
     Ok(portfolio)
 }
 
-/// 가족 잔고 매칭과 잔고 저장 결과 확인을 위해 가족 전용 분류까지 포함한 원장을 읽는다.
-pub(crate) async fn load_with_classifications<C: ConnectionTrait>(db: &PortfolioDb<C>) -> Result<Portfolio> {
+/// 원본 종목과 계좌별 잔고는 그대로 두고 조회용 사본에만 대표 종목과 표시명을 적용한다.
+pub(crate) fn resolve_stocks(stocks: &mut Vec<Stock>, holdings: &mut [Holding]) {
+    let parents: HashMap<_, _> = stocks.iter().filter_map(|s| Some((s.id, s.parent_id?))).collect();
+    for holding in holdings {
+        if let Some(&parent) = parents.get(&holding.stock_id) {
+            holding.stock_id = parent;
+        }
+    }
+    stocks.retain(|s| s.parent_id.is_none());
+    for stock in stocks {
+        if let Some(display_name) = &stock.display_name {
+            stock.name.clone_from(display_name);
+        }
+    }
+}
+
+/// 가족 잔고 매칭을 위해 연결된 원본명과 가족 전용 분류까지 포함한다. 조회 전 resolve_stocks를 호출한다.
+pub(crate) async fn load_raw_portfolio<C: ConnectionTrait>(db: &PortfolioDb<C>) -> Result<Portfolio> {
     Ok(Portfolio {
         settings: load_settings(db).await?,
         fx_rates: load_fx_rates(db).await?,

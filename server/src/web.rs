@@ -27,6 +27,8 @@ use crate::{
     integrations, mcp, mcp_auth_log, mcp_oauth, ops, summary,
 };
 
+mod stock_admin;
+
 #[derive(Clone, Deserialize)]
 pub struct AppConfig {
     #[serde(default = "default_database_path")]
@@ -284,7 +286,8 @@ async fn api_upsert_holdings(db: Scope, data: Data<'_>) -> JsonApiResult {
     } else {
         // 개인 화면에서 숨긴 빈 잔고도 저장 응답에는 ID가 있어야 이후 갱신할 수 있다.
         let txn = db.inner().begin().await.map_err(auth::internal)?;
-        let ledger = crate::model::load_with_classifications(&txn).await.map_err(auth::internal)?;
+        let mut ledger = crate::model::load_raw_portfolio(&txn).await.map_err(auth::internal)?;
+        ledger.resolve_stocks();
         txn.commit().await.map_err(auth::internal)?;
         ledger
     };
@@ -752,6 +755,7 @@ pub fn build(figment: Figment, config: AppConfig, db: DatabaseConnection) -> Roc
             },
         ))
         .mount("/api", auth::routes())
+        .mount("/api", stock_admin::routes())
         .mount("/api", crate::strategy_templates::routes())
         .mount(
             "/api",

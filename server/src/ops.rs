@@ -284,14 +284,12 @@ pub(crate) async fn upsert_stock_in_txn(db: &PortfolioDb<DatabaseTransaction>, i
         ),
         None => {
             if let Some(Some(sym)) = &req_symbol {
-                all_stocks
-                    .iter()
-                    .find(|s| s.symbol.as_deref().is_some_and(|x| x.eq_ignore_ascii_case(sym)))
+                Stock::by_symbol(&all_stocks, sym)
                     .or_else(|| {
                         req_name.and_then(|n| {
                             all_stocks
                                 .iter()
-                                .find(|s| s.symbol.is_none() && s.name.eq_ignore_ascii_case(n))
+                                .find(|s| s.symbol.is_none() && s.parent_id.is_none() && s.name.eq_ignore_ascii_case(n))
                         })
                     })
                     .cloned()
@@ -315,6 +313,8 @@ pub(crate) async fn upsert_stock_in_txn(db: &PortfolioDb<DatabaseTransaction>, i
         id: 0,
         name: String::new(),
         symbol: None,
+        parent_id: None,
+        display_name: None,
         asset_class: String::new(),
         sector_weights: SectorWeights::new(),
         target_weight: None,
@@ -324,6 +324,9 @@ pub(crate) async fn upsert_stock_in_txn(db: &PortfolioDb<DatabaseTransaction>, i
         updated_at: String::new(),
     });
 
+    if let Some(parent) = s.parent_id {
+        bail!("대표 종목(id={parent})에 연결된 원본입니다. 대표 종목에서 수정하세요");
+    }
     if let Some(name) = &input.name {
         s.name = non_empty("name", name)?;
     }
@@ -331,7 +334,13 @@ pub(crate) async fn upsert_stock_in_txn(db: &PortfolioDb<DatabaseTransaction>, i
         bail!("새 종목에는 name이 필요합니다");
     }
     if let Some(sym) = req_symbol {
+        if sym != s.symbol && all_stocks.iter().any(|other| other.parent_id == Some(s.id)) {
+            bail!("연결된 원본이 있는 대표 종목입니다. 종목 관리에서 티커를 수정하세요");
+        }
         s.symbol = sym;
+        if s.symbol.is_none() {
+            s.display_name = None;
+        }
     }
 
     // 중복 검사 (다른 종목과 티커 또는 무티커 이름 충돌 방지)
@@ -390,6 +399,8 @@ pub(crate) async fn upsert_stock_in_txn(db: &PortfolioDb<DatabaseTransaction>, i
         id: NotSet,
         name: Set(s.name.clone()),
         symbol: Set(s.symbol.clone()),
+        parent_id: NotSet,
+        display_name: Set(s.display_name.clone()),
         asset_class: Set(s.asset_class.clone()),
         target_weight: Set(s.target_weight),
         exposures: Set(serde_json::to_string(&s.exposures)?),
@@ -478,6 +489,13 @@ pub async fn delete_stocks(db: &PortfolioDb, ids: &[i64]) -> Result<Vec<String>>
 
 /// 보유분을 보호하고 FK가 걸린 빈 잔고 행만 종목과 함께 정리한다.
 async fn delete_unheld_stock(txn: &PortfolioDb<DatabaseTransaction>, stock: &Stock) -> Result<()> {
+    if stock.parent_id.is_some() || stock::Entity::find()
+        .filter(stock::Column::PortfolioId.eq(txn.id))
+        .filter(stock::Column::ParentId.eq(stock.id))
+        .one(&txn.conn).await?.is_some()
+    {
+        bail!("'{}' 종목을 삭제하려면 종목 관리에서 대표 종목 연결을 먼저 해제하세요", stock.name);
+    }
     let rows = holding::Entity::find()
         .filter(holding::Column::PortfolioId.eq(txn.id))
         .filter(holding::Column::StockId.eq(stock.id))
@@ -621,6 +639,9 @@ async fn allocations_in_txn(txn: &PortfolioDb<DatabaseTransaction>, items: Vec<S
         let old = model::load_stock(txn, item.id)
             .await?
             .ok_or_else(|| anyhow!("stocks[{idx}]: id={} 종목이 없습니다", item.id))?;
+        if let Some(parent) = old.parent_id {
+            bail!("대표 종목(id={parent})에 연결된 원본입니다. 대표 종목에서 분류를 수정하세요");
+        }
         let ac = item.asset_class.trim().to_ascii_lowercase();
         if !classes.iter().any(|a| a.code == ac) {
             bail!(
@@ -747,6 +768,8 @@ async fn upsert_holding_in_txn(db: &PortfolioDb<DatabaseTransaction>, input: Hol
     let is_new = existing.is_none();
 
     let stock_id = match (input.stock_id, &existing) {
+        (Some(sid), Some(old)) if sid != old.stock_id && model::load_stock(db, old.stock_id).await?
+            .is_some_and(|s| s.parent_id == Some(sid)) => old.stock_id,
         (Some(sid), _) => {
             if model::load_stock(db, sid).await?.is_none() {
                 bail!("stock_id={sid} 종목이 없습니다");
@@ -768,9 +791,7 @@ async fn upsert_holding_in_txn(db: &PortfolioDb<DatabaseTransaction>, input: Hol
                 req_name.and_then(|name| stocks.iter().find(|s| s.symbol.is_none() && s.name.eq_ignore_ascii_case(name)))
             };
             let matched = if let Some(sym) = &req_sym {
-                stocks
-                    .iter()
-                    .find(|s| s.symbol.as_deref().is_some_and(|x| x.eq_ignore_ascii_case(sym)))
+                Stock::by_symbol(&stocks, sym)
                     // 자동 등록이 이름만 같은 가족 분류를 관심 종목으로 덮어쓰지 않도록 먼저 연결한다.
                     .or_else(|| by_name_without_symbol().filter(|s| s.family_only))
                     .map(|s| s.id)
@@ -903,6 +924,7 @@ async fn upsert_holding_in_txn(db: &PortfolioDb<DatabaseTransaction>, input: Hol
         portfolio_id: Set(db.id),
         id: NotSet,
         stock_id: Set(h.stock_id),
+        api_provider: Set(None),
         owner: Set(h.owner.clone()),
         account_id: Set(h.account_id),
         currency: Set(h.currency.clone()),
@@ -933,8 +955,9 @@ async fn upsert_holding_in_txn(db: &PortfolioDb<DatabaseTransaction>, input: Hol
 
 /// 같은 계좌에 같은 종목(stock_id)의 보유 행이 중복 등록된 경우 경고를 만든다.
 async fn same_account_holding_warnings<C: ConnectionTrait>(db: &PortfolioDb<C>, saved: &[i64]) -> Result<Vec<String>> {
-    let holdings = model::load_holdings(db).await?;
-    let stocks = model::load_stocks(db).await?;
+    let mut holdings = model::load_holdings(db).await?;
+    let mut stocks = model::load_stocks(db).await?;
+    model::resolve_stocks(&mut stocks, &mut holdings);
     let mut warnings = Vec::new();
     let mut checked: Vec<(i64, i64)> = Vec::new();
     for h in holdings.iter().filter(|h| saved.contains(&h.id)) {
@@ -1180,52 +1203,31 @@ pub async fn update_market_data(db: &PortfolioDb, input: MarketDataInput) -> Res
         }
     }
 
-    let stocks = model::load_stocks(&txn).await?;
+    let mut stocks = model::load_stocks(&txn).await?;
+    let mut holdings = model::load_holdings(&txn).await?;
+    let ids: BTreeMap<_, _> = stocks.iter().map(|s| (s.id, s.effective_id())).collect();
+    model::resolve_stocks(&mut stocks, &mut holdings);
     let mut updates = Vec::new();
     for (idx, p) in input.prices.unwrap_or_default().into_iter().enumerate() {
         let price = check_non_negative("price", p.price).with_context(|| format!("prices[{idx}]"))?;
-        let targets: Vec<Holding> = match (p.id, p.stock_id, &p.symbol) {
+        let targets: Vec<_> = match (p.id, p.stock_id, &p.symbol) {
             (Some(id), _, _) => vec![
-                model::load_holding(&txn, id).await?.ok_or_else(|| anyhow!("prices[{idx}]: id={id} 보유 내역이 없습니다"))?,
+                holdings.iter().find(|h| h.id == id).ok_or_else(|| anyhow!("prices[{idx}]: id={id} 보유 내역이 없습니다"))?,
             ],
             (None, Some(sid), _) => {
-                if !stocks.iter().any(|s| s.id == sid) {
-                    bail!("prices[{idx}]: stock_id={sid} 종목이 없습니다");
-                }
-                let rows: Vec<Holding> = holding::Entity::find().filter(holding::Column::PortfolioId.eq(txn.id))
-                    .filter(holding::Column::StockId.eq(sid))
-                    .order_by_asc(holding::Column::Id)
-                    .all(&txn.conn)
-                    .await?
-                    .into_iter()
-                    .map(Into::into)
-                    .collect();
-                if rows.is_empty() {
-                    bail!("prices[{idx}]: stock_id={sid} 종목의 보유 잔고가 없습니다");
-                }
-                rows
+                let id = ids.get(&sid).ok_or_else(|| anyhow!("prices[{idx}]: stock_id={sid} 종목이 없습니다"))?;
+                holdings.iter().filter(|h| h.stock_id == *id).collect()
             }
             (None, None, Some(symbol)) => {
-                let upper = symbol.trim().to_ascii_uppercase();
-                let st = stocks
-                    .iter()
-                    .find(|s| s.symbol.as_deref().is_some_and(|x| x.eq_ignore_ascii_case(&upper)))
+                let st = Stock::by_symbol(&stocks, symbol.trim())
                     .ok_or_else(|| anyhow!("prices[{idx}]: symbol '{symbol}' 종목이 없습니다"))?;
-                let rows: Vec<Holding> = holding::Entity::find().filter(holding::Column::PortfolioId.eq(txn.id))
-                    .filter(holding::Column::StockId.eq(st.id))
-                    .order_by_asc(holding::Column::Id)
-                    .all(&txn.conn)
-                    .await?
-                    .into_iter()
-                    .map(Into::into)
-                    .collect();
-                if rows.is_empty() {
-                    bail!("prices[{idx}]: symbol '{symbol}' 종목의 보유 잔고가 없습니다");
-                }
-                rows
+                holdings.iter().filter(|h| h.stock_id == st.id).collect()
             }
             (None, None, None) => bail!("prices[{idx}]: id, stock_id 또는 symbol이 필요합니다"),
         };
+        if targets.is_empty() {
+            bail!("prices[{idx}]: 종목의 보유 잔고가 없습니다");
+        }
         for h in targets {
             let name = stocks
                 .iter()
@@ -2164,6 +2166,8 @@ mod tests {
             id: Set(txn.next_id(LocalId::Stock).await.unwrap()),
             name: Set("테스트종목".into()),
             symbol: Set(Some("TEST".into())),
+            parent_id: NotSet,
+            display_name: NotSet,
             asset_class: Set("equity".into()),
             target_weight: Set(None),
             exposures: Set("[]".into()),
@@ -2180,6 +2184,7 @@ mod tests {
             portfolio_id: Set(tmp.db.id),
             id: Set(txn.next_id(LocalId::Holding).await.unwrap()),
             stock_id: Set(st.id),
+            api_provider: Set(None),
             owner: Set("가족".into()),
             account_id: Set(None),
             currency: Set("KRW".into()),
@@ -2367,7 +2372,7 @@ mod tests {
             .unwrap()
             .try_get_by_index(0)
             .unwrap();
-        assert_eq!(ver, 17);
+        assert_eq!(ver, 18);
 
         let accounts = model::load_accounts(&db).await.unwrap();
         assert_eq!(accounts.len(), 2);

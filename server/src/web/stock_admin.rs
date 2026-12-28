@@ -1,0 +1,285 @@
+//! 관리자 본인 원장의 종목 연결과 표시명, 네이버 시세로 검증한 티커를 관리한다.
+use rocket::{Route, State, get, http::Status, post, routes, serde::json::Json};
+use sea_orm::{
+    ActiveModelTrait, ColumnTrait, ConnectionTrait, DatabaseConnection, DbBackend, EntityTrait, QueryFilter,
+    QueryOrder, Set,
+};
+use serde::Deserialize;
+use serde_json::json;
+
+use super::{JsonApiResult, to_json_response};
+use crate::{
+    auth,
+    entity::stock,
+    ops,
+    portfolio_db::PortfolioDb,
+    research::{self, market_caps},
+};
+
+pub(super) fn routes() -> Vec<Route> {
+    routes![
+        admin_stocks,
+        admin_ticker_quote,
+        admin_save_ticker,
+        admin_save_parent,
+        admin_save_display_name
+    ]
+}
+
+fn require_stock_admin(user: &auth::User) -> Result<(), auth::HttpError> {
+    if user.parent_id.is_some() {
+        return Err((Status::Forbidden, "관리자만 종목을 관리할 수 있습니다".into()));
+    }
+    Ok(())
+}
+
+#[get("/admin/stocks")]
+async fn admin_stocks(user: auth::User, db: &State<DatabaseConnection>) -> JsonApiResult {
+    require_stock_admin(&user)?;
+    let stocks = stock::Entity::find()
+        .filter(stock::Column::PortfolioId.eq(user.portfolio_id))
+        .filter(stock::Column::FamilyOnly.eq(false))
+        .order_by_asc(stock::Column::Name)
+        .order_by_asc(stock::Column::Id)
+        .all(db.inner())
+        .await
+        .map_err(auth::internal)?;
+    let rows: Vec<_> = stocks
+        .into_iter()
+        .map(|stock| {
+            json!({
+                "id": stock.id, "name": stock.name, "symbol": stock.symbol, "asset_class": stock.asset_class,
+                "symbol_key": stock.symbol.as_deref().map(research::canonical_symbol),
+                "parent_id": stock.parent_id, "display_name": stock.display_name,
+            })
+        })
+        .collect();
+    to_json_response(&rows)
+}
+
+#[derive(Deserialize)]
+struct TickerLookup {
+    symbol: String,
+}
+
+async fn checked_ticker_quote(symbol: &str) -> Result<market_caps::TickerQuote, auth::HttpError> {
+    let key = market_caps::ticker_lookup_key(symbol).ok_or((
+        Status::BadRequest,
+        "네이버에서 조회할 수 있는 종목코드 형식을 입력하세요".into(),
+    ))?;
+    market_caps::ticker_quote(&key)
+        .await
+        .map_err(|err| {
+            eprintln!("[네이버 시세] {err:#}");
+            (
+                Status::BadGateway,
+                "네이버 시세를 불러오지 못했습니다. 잠시 후 다시 시도하세요".into(),
+            )
+        })?
+        .ok_or((
+            Status::UnprocessableEntity,
+            "이 티커의 네이버 시세를 찾을 수 없습니다".into(),
+        ))
+}
+
+#[post("/admin/stocks/ticker-quote", format = "json", data = "<input>")]
+async fn admin_ticker_quote(user: auth::User, input: Json<TickerLookup>) -> JsonApiResult {
+    require_stock_admin(&user)?;
+    to_json_response(&checked_ticker_quote(&input.symbol).await?)
+}
+
+#[derive(Deserialize)]
+struct TickerUpdate {
+    symbol: String,
+    expected_symbol: Option<String>,
+}
+
+#[post("/admin/stocks/<id>/ticker", format = "json", data = "<input>")]
+async fn admin_save_ticker(
+    user: auth::User,
+    db: &State<DatabaseConnection>,
+    id: i64,
+    input: Json<TickerUpdate>,
+) -> JsonApiResult {
+    require_stock_admin(&user)?;
+    let quote = checked_ticker_quote(&input.symbol).await?;
+    save_admin_ticker(db.inner(), &user, id, &input.expected_symbol, &quote.symbol).await?;
+    to_json_response(&quote)
+}
+
+pub(super) async fn save_admin_ticker(
+    db: &DatabaseConnection,
+    user: &auth::User,
+    id: i64,
+    expected_symbol: &Option<String>,
+    symbol: &str,
+) -> Result<(), auth::HttpError> {
+    edit_stock(db, user, id, |current, stocks, edit| {
+        if &current.symbol != expected_symbol || current.parent_id.is_some() {
+            return Err((
+                Status::Conflict,
+                "티커나 대표 종목이 변경됐습니다. 종목 목록을 새로고침하세요".into(),
+            ));
+        }
+        if let Some(other) = stocks.iter().find(|stock| {
+            stock.id != id
+                && stock
+                    .symbol
+                    .as_deref()
+                    .is_some_and(|existing| research::canonical_symbol(existing) == symbol)
+        }) {
+            return Err((
+                Status::Conflict,
+                format!("{symbol} 티커는 이미 {} 종목에 등록되어 있습니다", other.name),
+            ));
+        }
+        edit.symbol = Set(Some(symbol.into()));
+        Ok(())
+    })
+    .await
+}
+
+#[derive(Deserialize)]
+struct ParentUpdate {
+    parent_id: Option<i64>,
+    expected_parent_id: Option<i64>,
+    expected_parent_symbol: Option<String>,
+}
+
+#[post("/admin/stocks/<id>/parent", format = "json", data = "<input>")]
+async fn admin_save_parent(
+    user: auth::User,
+    db: &State<DatabaseConnection>,
+    id: i64,
+    input: Json<ParentUpdate>,
+) -> JsonApiResult {
+    edit_stock(db.inner(), &user, id, |current, stocks, edit| {
+        if current.symbol.is_some() {
+            return Err((
+                Status::BadRequest,
+                "티커가 없는 종목만 대표 종목에 연결할 수 있습니다".into(),
+            ));
+        }
+        if current.parent_id != input.expected_parent_id {
+            return Err((
+                Status::Conflict,
+                "대표 종목이 변경됐습니다. 종목 목록을 새로고침하세요".into(),
+            ));
+        }
+        if let Some(parent_id) = input.parent_id {
+            let parent = stocks
+                .iter()
+                .find(|s| {
+                    s.id == parent_id
+                        && !s.family_only
+                        && s.id != id
+                        && s.parent_id.is_none()
+                        && s.symbol.as_deref().is_some_and(|x| !x.trim().is_empty())
+                })
+                .ok_or((
+                    Status::BadRequest,
+                    "내 원장에서 티커가 있는 다른 종목을 선택하세요".into(),
+                ))?;
+            if parent.symbol != input.expected_parent_symbol {
+                return Err((
+                    Status::Conflict,
+                    "선택한 대표 종목의 티커가 변경됐습니다. 종목 목록을 새로고침하세요".into(),
+                ));
+            }
+        }
+        edit.parent_id = Set(input.parent_id);
+        Ok(())
+    })
+    .await?;
+    to_json_response(&json!({"parent_id": input.parent_id}))
+}
+
+#[derive(Deserialize)]
+struct DisplayNameUpdate {
+    display_name: String,
+    expected_display_name: Option<String>,
+    expected_symbol: String,
+}
+
+#[post("/admin/stocks/<id>/display-name", format = "json", data = "<input>")]
+async fn admin_save_display_name(
+    user: auth::User,
+    db: &State<DatabaseConnection>,
+    id: i64,
+    input: Json<DisplayNameUpdate>,
+) -> JsonApiResult {
+    let name = input.display_name.trim();
+    let display = (!name.is_empty()).then(|| name.to_owned());
+    edit_stock(db.inner(), &user, id, |current, _, edit| {
+        if current.symbol.is_none() {
+            return Err((
+                Status::BadRequest,
+                "티커가 있는 종목에서 표시명을 변경하세요".into(),
+            ));
+        }
+        if current.symbol.as_deref() != Some(&input.expected_symbol)
+            || current.display_name != input.expected_display_name
+        {
+            return Err((
+                Status::Conflict,
+                "티커나 표시명이 변경됐습니다. 종목 목록을 새로고침하세요".into(),
+            ));
+        }
+        if name.chars().count() > 255 || name.chars().any(char::is_control) {
+            return Err((
+                Status::BadRequest,
+                "표시명은 줄바꿈 없이 255자 이내로 입력하세요".into(),
+            ));
+        }
+        edit.display_name = Set(display.clone());
+        Ok(())
+    })
+    .await?;
+    to_json_response(&json!({"display_name": display}))
+}
+
+async fn edit_stock(
+    db: &DatabaseConnection,
+    user: &auth::User,
+    id: i64,
+    apply: impl FnOnce(&stock::Model, &[stock::Model], &mut stock::ActiveModel) -> Result<(), auth::HttpError>,
+) -> Result<(), auth::HttpError> {
+    require_stock_admin(user)?;
+    let txn = PortfolioDb::new(db.clone(), user.portfolio_id)
+        .begin_write()
+        .await
+        .map_err(auth::internal)?;
+    // 조회 중에 관리 권한을 잃었을 수 있으므로 쓰기 직전에 현재 권한을 잠그고 확인한다.
+    let admin_sql = if db.get_database_backend() == DbBackend::MySql {
+        "SELECT id FROM users WHERE id=? AND parent_id IS NULL FOR UPDATE"
+    } else {
+        "SELECT id FROM users WHERE id=? AND parent_id IS NULL"
+    };
+    if txn
+        .conn
+        .query_one_raw(auth::sql(db, admin_sql, [user.id.into()]))
+        .await
+        .map_err(auth::internal)?
+        .is_none()
+    {
+        return Err((Status::Forbidden, "관리자만 종목을 관리할 수 있습니다".into()));
+    }
+    let stocks = stock::Entity::find()
+        .filter(stock::Column::PortfolioId.eq(txn.id))
+        .all(&txn.conn)
+        .await
+        .map_err(auth::internal)?;
+    let current = stocks
+        .iter()
+        .find(|stock| stock.id == id && !stock.family_only)
+        .ok_or((Status::NotFound, "내 원장에서 종목을 찾을 수 없습니다".into()))?;
+    let mut edit = stock::ActiveModel {
+        portfolio_id: Set(txn.id),
+        id: Set(id),
+        updated_at: Set(ops::now()),
+        ..Default::default()
+    };
+    apply(current, &stocks, &mut edit)?;
+    edit.update(&txn.conn).await.map_err(auth::internal)?;
+    txn.commit().await.map_err(auth::internal)
+}

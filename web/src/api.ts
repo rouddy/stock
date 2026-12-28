@@ -595,6 +595,24 @@ export interface StockUpsertPayload {
   sector_change_reason?: string
 }
 
+export interface ManagedStock {
+  id: number
+  name: string
+  symbol: string | null
+  symbol_key: string | null
+  parent_id: number | null
+  display_name: string | null
+  asset_class: string
+}
+
+export interface TickerQuote {
+  symbol: string
+  name: string
+  price: number
+  currency: string | null
+  exchange: string | null
+}
+
 export interface AccountCreatePayload {
   company: string
   account_number: string
@@ -734,6 +752,18 @@ export const api = {
     requestJson<SaveStocksAllocationResult>('POST', '/api/allocation/stocks', { stocks }, view),
   upsertStocks: (stocks: StockUpsertPayload[]) =>
     requestJson<UpsertStocksResult>('POST', '/api/stocks', { stocks }),
+  managedStocks: () => requestJson<ManagedStock[]>('GET', '/api/admin/stocks'),
+  checkTicker: (symbol: string) => requestJson<TickerQuote>('POST', '/api/admin/stocks/ticker-quote', { symbol }),
+  saveTicker: (id: number, symbol: string, expected_symbol: string | null) =>
+    requestJson<TickerQuote>('POST', `/api/admin/stocks/${id}/ticker`, { symbol, expected_symbol }),
+  saveStockParent: (stock: ManagedStock, parent: ManagedStock | null) =>
+    requestJson<{ parent_id: number | null }>('POST', `/api/admin/stocks/${stock.id}/parent`, {
+      parent_id: parent?.id ?? null, expected_parent_id: stock.parent_id, expected_parent_symbol: parent?.symbol ?? null,
+    }),
+  saveStockDisplayName: (stock: ManagedStock, display_name: string) =>
+    requestJson<{ display_name: string | null }>('POST', `/api/admin/stocks/${stock.id}/display-name`, {
+      display_name, expected_display_name: stock.display_name, expected_symbol: stock.symbol,
+    }),
   deleteStocks: (view: PortfolioView, ids: number[]) =>
     requestJson<DeleteResult>('DELETE', '/api/stocks', { ids }, view),
 }

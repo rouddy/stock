@@ -144,7 +144,12 @@ KB 잔고 요청은 설정에 저장한 계좌번호를 공급자에게 전달�
 | `DELETE` | `/api/holdings`, `/api/holdings/<id>` | `ids` 목록 또는 경로의 ID로 잔고 삭제 |
 | `POST` | `/api/stocks` | 관리·모니터링 종목 등록·수정 |
 | `DELETE` | `/api/stocks`, `/api/stocks/<id>` | `ids` 목록 또는 경로의 ID로 보유 잔고가 없는 종목 삭제 |
-| `POST` | `/api/import-xlsx` | 지원하는 증권사 잔고 파일(`.xlsx`, `.xls`, `.csv`)을 multipart로 업로드하고 원장에 반영. `dry_run`으로 미리보기 가능 |
+| `GET` | `/api/admin/stocks` | 관리자 본인 원장의 보유·관심 종목과 연결된 원본 조회. `id`, `name`, `symbol`, 정규화한 `symbol_key`, `parent_id`, `display_name`, `asset_class` 반환 |
+| `POST` | `/api/admin/stocks/ticker-quote` | 관리자가 `{ "symbol": "COHR" }`로 네이버 시세 확인 |
+| `POST` | `/api/admin/stocks/<id>/ticker` | 관리자가 `symbol`과 현재 `expected_symbol`을 전달해 기존 종목의 티커 변경. 저장 전 네이버 시세 재조회 |
+| `POST` | `/api/admin/stocks/<id>/parent` | 티커 없는 원본에 `{"parent_id":2,"expected_parent_id":null,"expected_parent_symbol":"COHR"}`로 대표 종목 지정. 해제 시 `parent_id`와 `expected_parent_symbol`을 `null`로 보내고 기존 대표 ID를 `expected_parent_id`로 전달 |
+| `POST` | `/api/admin/stocks/<id>/display-name` | 티커 보유 종목에 `{"display_name":"코히런트","expected_display_name":null,"expected_symbol":"COHR"}`로 표시명 저장. 공백을 제거한 뒤 빈 문자열이면 원본명 사용 |
+| `POST` | `/api/import-xlsx` | 지원하는 증권사 잔고 파일(`.xlsx`, `.xls`, `.csv`)을 multipart로 업로드하고 원장에 반영. `dry_run`으로 미리보기 가능. 티커가 없고 미연결인 보유 주식의 원본명은 `unresolved_stocks`에 반환 |
 | `POST` | `/api/import-xlsx-path` | 서버에 있는 잔고 파일을 JSON의 `file_path`로 지정해 반영. 세션과 운영자 Bearer 토큰(`ROCKET_XLSX_PATH_IMPORT_TOKEN`) 모두 필요 |
 | `POST` | `/api/allocation/asset-classes` | 자산군 일괄 저장 |
 | `POST` | `/api/allocation/sectors` | 섹터 및 벤치마크 ETF 코드 목록 일괄 저장 |

@@ -210,6 +210,12 @@ async fn migrate_mysql(db: &DatabaseConnection, target: &DatabaseTarget) -> Resu
         db.execute_unprepared(include_str!("../migrations/mysql/011_family_strategies.sql")).await?;
         db.execute_unprepared("INSERT IGNORE INTO schema_migrations VALUES (11)").await?;
     }
+    if version < 12 {
+        for ddl in include_str!("../migrations/mysql/012_stock_parents.sql").split(';').map(str::trim).filter(|s| !s.is_empty()) {
+            mysql_add_column(db, ddl).await?;
+        }
+        db.execute_unprepared("INSERT IGNORE INTO schema_migrations VALUES (12)").await?;
+    }
     Ok(())
 }
 
@@ -280,7 +286,7 @@ async fn sqlite_version(db: &impl ConnectionTrait) -> Result<i64> {
 }
 
 async fn migrate_sqlite(db: &DatabaseConnection, target: &DatabaseTarget) -> Result<()> {
-    if sqlite_version(db).await? >= 17 {
+    if sqlite_version(db).await? >= 18 {
         return Ok(());
     }
     let txn = db
@@ -338,6 +344,10 @@ async fn migrate_sqlite(db: &DatabaseConnection, target: &DatabaseTarget) -> Res
         txn.execute_unprepared(include_str!("../migrations/017_family_strategies.sql")).await?;
         txn.execute_unprepared("PRAGMA user_version = 17").await?;
     }
+    if version < 18 {
+        txn.execute_unprepared(include_str!("../migrations/018_stock_parents.sql")).await?;
+        txn.execute_unprepared("PRAGMA user_version = 18").await?;
+    }
     txn.commit().await?;
     Ok(())
 }
@@ -373,6 +383,69 @@ mod tests {
             .unwrap();
         db.execute_unprepared(rows).await.unwrap();
         db.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn stock_parents_preserve_v17_ledger_and_restrict_cross_portfolio_links() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("v17.db");
+        legacy_sqlite(&path, "SELECT 1").await;
+        let db = sqlite_pool(&path, true).await?;
+        for sql in [
+            include_str!("../migrations/009_portfolios.sql"),
+            include_str!("../migrations/010_integrations.sql"),
+            include_str!("../migrations/011_account_sync.sql"),
+            include_str!("../migrations/012_stock_sector_allocations.sql"),
+            include_str!("../migrations/013_integration_lease.sql"),
+            include_str!("../migrations/014_sector_benchmarks.sql"),
+            include_str!("../migrations/015_family_classification.sql"),
+            include_str!("../migrations/016_mcp_family_read.sql"),
+            include_str!("../migrations/017_family_strategies.sql"),
+        ] {
+            db.execute_unprepared(sql).await?;
+        }
+        db.execute_unprepared("INSERT INTO portfolios(id) VALUES (0),(1)").await?;
+        for id in [0, 1] {
+            crate::portfolio_db::initialize(&db, id).await?;
+        }
+        db.execute_unprepared(
+            "INSERT INTO portfolio_accounts(portfolio_id,id,company,account_number,account_type)
+             VALUES (0,8,'KB증권','0123','general');
+             INSERT INTO portfolio_sectors(portfolio_id,id,name) VALUES (0,2,'광통신');
+             INSERT INTO portfolio_stocks(portfolio_id,id,name,symbol,asset_class,family_only,note) VALUES
+               (0,3,'코히어런트',NULL,'equity',FALSE,'유지'),
+               (0,4,'코히런트','COHR','equity',FALSE,NULL),
+               (0,5,'가족 분류','MRVL','equity',TRUE,NULL),
+               (1,6,'다른 원장','COHR','equity',FALSE,NULL);
+             INSERT INTO portfolio_stock_sector_allocations VALUES (0,4,2,100);
+             INSERT INTO stock_quotes VALUES (0,4,'KRW',123,'test','2026-12-01');
+             INSERT INTO portfolio_holdings(portfolio_id,id,stock_id,account_id,currency,quantity,market_value)
+               VALUES (0,7,3,8,'KRW',2,246);
+             PRAGMA user_version = 17",
+        ).await?;
+        db.close().await?;
+        let db = connect(&path).await?;
+        assert_eq!(sqlite_version(&db.conn).await?, 18);
+        let stock = model::load_stock(&db, 3).await?.unwrap();
+        assert_eq!(stock.note.as_deref(), Some("유지"));
+        assert_eq!((stock.parent_id, stock.display_name), (None, None));
+        assert!(model::load_stock(&db, 5).await?.unwrap().family_only);
+        assert_eq!(model::load_stock(&db, 4).await?.unwrap().sector_weights[&2], 100.0);
+        let quote = db.conn.query_one_raw(db.statement("SELECT price FROM stock_quotes WHERE portfolio_id=? AND stock_id=4"))
+            .await?.unwrap().try_get_by_index::<f64>(0)?;
+        assert_eq!(quote, 123.0);
+        for id in [3, 6] {
+            assert!(db.conn.execute_unprepared(&format!(
+                "UPDATE portfolio_stocks SET parent_id={id} WHERE portfolio_id=0 AND id=3"
+            )).await.is_err());
+        }
+        db.conn.execute_unprepared("UPDATE portfolio_stocks SET parent_id=4 WHERE portfolio_id=0 AND id=3").await?;
+        assert!(db.conn.execute_unprepared("DELETE FROM portfolio_stocks WHERE portfolio_id=0 AND id=4").await.is_err());
+        let holding = model::load_holding(&db, 7).await?.unwrap();
+        assert_eq!((holding.stock_id, holding.account_id, holding.market_value), (3, Some(8), 246.0));
+        assert_eq!(model::load_snapshot(&db).await?.holdings[0].stock_id, 4);
+        assert!(db.conn.query_all_raw(Statement::from_string(DbBackend::Sqlite, "PRAGMA foreign_key_check")).await?.is_empty());
+        Ok(())
     }
 
     #[tokio::test]

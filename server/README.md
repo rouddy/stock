@@ -287,6 +287,11 @@ flowchart LR
 | `POST` | `/api/allocation/sectors` | `save_sectors` | 섹터와 벤치마크 추가·수정·삭제 일괄 저장 |
 | `POST` | `/api/sectors/<id>/watchlist` | `watch_etf_stock` | 해당 섹터의 벤치마크 상위 종목을 관심종목으로 추가 |
 | `POST` | `/api/allocation/stocks` | `save_stocks_allocation` | 종목별 대분류·섹터 기여 비중·목표 비중 일괄 저장 |
+| `GET` | `/api/admin/stocks` | `admin_stocks` | 관리자 본인 원장의 종목 원본과 연결 상태 조회 |
+| `POST` | `/api/admin/stocks/ticker-quote` | `admin_ticker_quote` | 네이버 종목명·현재가 확인 |
+| `POST` | `/api/admin/stocks/<id>/ticker` | `admin_save_ticker` | 시세 재확인 후 티커 등록·변경 |
+| `POST` | `/api/admin/stocks/<id>/parent` | `admin_save_parent` | 티커 없는 원본의 대표 종목 지정·변경·해제 |
+| `POST` | `/api/admin/stocks/<id>/display-name` | `admin_save_display_name` | 티커가 있는 종목의 표시명 지정·해제 |
 | `GET/POST/DELETE` | `/api/integrations/kb` | KB 연결 설정 | 상태 조회 / 토큰 발급 확인 후 키 쌍 저장 / 연결 해제 |
 | `POST` | `/api/integrations/kb/test` | KB 연결 확인 | 저장된 키로 환율 조회, 성공 시 확인 시각 갱신 |
 | `POST` | `/mcp` | `mcp_post` | MCP JSON-RPC. `McpAccess` 가드(Origin → 토큰), 본문 최대 4 MiB |
@@ -296,6 +301,13 @@ flowchart LR
 정적 파일 서버는 rank 10이라 `/api/*`, `/mcp` 라우트가 먼저 매칭됩니다.
 
 KB증권은 XLSX와 CSV(CP949 또는 UTF-8), 미래에셋증권은 XLS, 메리츠증권·삼성증권·신한투자증권 및 일반 서식은 XLSX를 지원합니다.
+
+**종목 식별과 재가져오기**
+
+- 파일과 증권사 API는 우선 티커로 찾습니다. 거래소 접미사만 다르면 정규화한 코드가 한 종목과 일치할 때 사용합니다. KB·삼성 파일의 선택적 종목코드·티커 열도 읽습니다.
+- 티커가 없으면 원본명이 같은 티커 없는 행을 먼저 찾습니다. 이미 연결한 원본이면 같은 연결을 유지합니다. 한 이름에 여러 티커가 있으면 임의 선택을 피합니다. 기존 원본과 내장 종목 사전으로 식별하지 못하면 티커 없는 종목을 등록합니다. 이후 같은 계좌·통화에서 같은 이름으로 코드가 들어오고 동명 종목이 하나뿐이면 연결되지 않은 원본의 빈 티커를 보완할 수 있습니다.
+- API에서 티커가 빠져도 종목명과 수량·평가에 필요한 값이 있으면 가져옵니다. 이름과 코드가 모두 없거나 평가할 수 없으면 해당 조회 결과로 잔고를 교체하지 않습니다. 티커 없는 잔고의 매도 반영은 같은 API가 동기화했던 행과 이번에 조회한 시장으로 제한합니다.
+- 관리자는 **설정 → 종목 관리**에서 같은 원장의 티커 보유 종목에 원본을 연결합니다. 가족 전용 분류와 다른 원장은 관리 대상에서 제외합니다. 티커를 직접 등록하거나 변경할 때는 네이버 시세를 확인합니다. 요청별 입력은 [API 목록](../docs/APIS.md)에 있습니다.
 
 `POST /api/import-xlsx`의 계좌 동기화 시각은 파일명에 있는 `YYYY-MM-DD` 날짜의 한국 시간 자정과 엑셀 문서의 생성 시각 순으로 확인합니다. CSV는 파일명의 날짜를 확인합니다. 기준 시각을 확인할 수 없으면 서버가 업로드를 받은 시각을 사용합니다. 파일에 포함된 계좌 중 하나라도 마지막 동기화 시각이 업로드 기준 시각보다 최신이면 파일 전체를 거절합니다. `POST /api/import-xlsx-path`와 CLI의 `import` 명령은 서버가 잔고를 반영한 시각을 기록합니다.
 
@@ -343,6 +355,7 @@ erDiagram
     users ||--o{ sessions : authenticates
     users ||--o{ family_invitations : invites
     asset_classes ||--o{ stocks : "asset_class → code"
+    stocks |o--o{ stocks : "parent_id → id (동일 원장)"
     stocks ||--o{ stock_sector_allocations : "stock_id (ON DELETE CASCADE)"
     sectors ||--o{ stock_sector_allocations : "sector_id"
     stocks ||--o{ holdings : "stock_id → id (ON DELETE RESTRICT)"
@@ -409,7 +422,9 @@ erDiagram
     }
     stocks {
         INTEGER id PK "원장별 ID"
-        TEXT name
+        TEXT name "등록 원본명"
+        INTEGER parent_id FK "대표 종목, NULL 가능"
+        TEXT display_name "표시명, NULL 가능"
         TEXT symbol "대문자, NULL 가능 (부분 UNIQUE)"
         BOOLEAN family_only "가족 전용 분류, 기본 FALSE"
         TEXT asset_class FK "ON UPDATE CASCADE"
@@ -429,6 +444,7 @@ erDiagram
     holdings {
         INTEGER id PK "원장별 ID"
         INTEGER stock_id FK "NOT NULL, ON DELETE RESTRICT"
+        TEXT api_provider "마지막 동기화 API, NULL 가능"
         TEXT owner "기본 '가족'"
         INTEGER account_id FK "NULL 가능"
         TEXT currency FK
@@ -455,7 +471,8 @@ erDiagram
 ```
 
 `equity` 종목(`stocks`)은 하나 이상의 섹터에 평가액을 배정할 수 있습니다. 섹터 그룹은 구성 섹터들의 배정 금액을 합산합니다.
-`holdings`는 각 `stocks` 항목을 **어느 증권 계좌에 얼마만큼 보유 중인지** 나타내는 계좌별 보유 잔고 원장(0..N행)입니다. `family_only=FALSE`이고 보유 행이 0건인 `stocks`는 미보유 모니터링 종목이며, 보유 주식이 0일 때만 삭제할 수 있습니다.
+`portfolio_holdings`의 `account_id`와 `stock_id`는 같은 원장의 `portfolio_accounts`와 `portfolio_stocks`를 각각 참조합니다. 한 종목을 여러 계좌에서 보유하면 잔고 ID는 계좌별로 다릅니다. 원본을 연결해도 잔고 행과 원본 종목 ID는 유지됩니다.
+조회 시 `COALESCE(parent_id, id)` 기준으로 대표 종목을 결정합니다. 시세·자산배분·섹터·ETF 비교는 대표 종목을 사용하며 계좌별 수량과 평가액을 각각 한 번씩 반영합니다. 가족 전용 분류와 연결된 원본은 개인 관심종목 목록에서 제외합니다.
 `settings`는 원장별로 한 행을 가집니다.
 
 ### 6.2 테이블 상세
@@ -560,12 +577,14 @@ erDiagram
 
 계좌번호는 표시용 형식(하이픈 등)을 그대로 두고, 같은 계좌인지는 앱이 하이픈·공백을 빼고 비교합니다([6.4](#64-무결성-db와-애플리케이션의-역할)).
 
-#### stocks — 종목 마스터 (모니터링 · 분류 · 목표, 1종목 1행)
+#### stocks — 종목 마스터와 증권사 원본
 
 | 컬럼 | 타입 | NULL | 기본값 | 설명 |
 |---|---|---|---|---|
 | `id` | INTEGER PK | | 원장별 ID | |
-| `name` | TEXT | | — | 종목명 |
+| `name` | TEXT | | — | 가져오기 매칭에 사용하는 등록 원본명 |
+| `parent_id` | INTEGER | ✓ | | 티커가 없는 원본에서 같은 원장의 티커가 있는 대표 종목을 참조 |
+| `display_name` | TEXT | ✓ | | 티커가 있는 종목의 표시명. 비어 있으면 원본명 사용 |
 | `family_only` | BOOLEAN | | `FALSE` | 가족 보유분에만 적용하는 내 분류. 매수하거나 관심 등록하면 `FALSE`로 전환 |
 | `symbol` | TEXT | ✓ | | 티커. 대문자 저장, 부분 UNIQUE(`WHERE symbol IS NOT NULL`) |
 | `asset_class` | TEXT | | — | FK → `asset_classes.code` `ON UPDATE CASCADE` |
@@ -576,6 +595,8 @@ erDiagram
 | `created_at`, `updated_at` | TEXT | | `datetime('now')` | 앱이 쓰기마다 `updated_at`을 갱신 |
 
 이관용 `sector_id` 컬럼은 기존 레코드를 100% 비중으로 옮긴 뒤 비웁니다.
+
+`(portfolio_id, parent_id)`는 `portfolio_stocks(portfolio_id, id)`의 복합 외래 키입니다. 연결은 한 단계만 허용합니다. 원본의 분류, 목표, 메모는 보존하고 조회에는 대표 종목의 설정을 적용합니다. 연결을 해제하면 원래 설정으로 돌아갑니다. 연결 중인 대표 종목의 티커를 비우거나 관계에 참여하는 행을 삭제할 수 없습니다.
 
 #### stock_sector_allocations — 종목의 섹터 기여 비중
 
@@ -589,6 +610,7 @@ erDiagram
 |---|---|---|---|---|
 | `id` | INTEGER PK | | 원장별 ID | |
 | `stock_id` | INTEGER | | — | FK → `stocks.id` `ON DELETE RESTRICT` |
+| `api_provider` | TEXT | ✓ | | 마지막으로 가져온 증권사 API. 파일·수동 입력은 NULL |
 | `owner` | TEXT | | `'가족'` | 소유자 |
 | `account_id` | INTEGER | ✓ | | FK → `accounts.id`. NULL = 계좌 미지정(은행 예금·실물 금 등) |
 | `currency` | TEXT | | — | FK → `fx_rates.currency` |
@@ -701,6 +723,7 @@ MySQL은 `schema_migrations`, SQLite는 `PRAGMA user_version`에 스키마 버�
 | 15 | [015_family_classification.sql](migrations/015_family_classification.sql) | 가족 전용 분류 표시. 기존 종목은 모두 유지 (MySQL [버전 9](migrations/mysql/009_family_classification.sql)) |
 | 16 | [016_mcp_family_read.sql](migrations/016_mcp_family_read.sql) | 연결별 가족 조회 동의. 기존 연결은 개인 전용 (MySQL [버전 10](migrations/mysql/010_mcp_family_read.sql)) |
 | 17 | [017_family_strategies.sql](migrations/017_family_strategies.sql) | 사용자가 직접 공유한 전략 (MySQL [버전 11](migrations/mysql/011_family_strategies.sql)) |
+| 18 | [018_stock_parents.sql](migrations/018_stock_parents.sql) | 원본과 대표 종목의 관계, 표시명, 잔고 동기화 출처 (MySQL [버전 12](migrations/mysql/012_stock_parents.sql)) |
 
 **규칙**
 
