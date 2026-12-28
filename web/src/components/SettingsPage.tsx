@@ -1907,7 +1907,6 @@ export function SettingsPage({
   onSaved,
   onDirtyChange,
   initialTab,
-  familyAdmin,
   systemAdmin,
 }: {
   data: Dashboard
@@ -1917,14 +1916,12 @@ export function SettingsPage({
   onSaved: () => Promise<void>
   onDirtyChange: (dirty: boolean) => void
   initialTab: string | null
-  familyAdmin: boolean
   systemAdmin: boolean
 }) {
-  const canManageStocks = familyAdmin || systemAdmin
-  const tabs = SETTINGS_TABS.filter(tab => canManageStocks || tab.id !== 'tickers')
+  const tabs = SETTINGS_TABS
   const [selectedTab, setActiveTab] = useState<SettingsTabId>(() =>
     tabs.find(tab => tab.id === initialTab)?.id ?? 'allocation')
-  const activeTab = selectedTab === 'tickers' && !canManageStocks ? 'allocation' : selectedTab
+  const activeTab = selectedTab
   function selectTab(tab: SettingsTabId) {
     setActiveTab(tab)
     if (tab === 'integrations') setVisitedIntegrations(true)
@@ -1940,7 +1937,7 @@ export function SettingsPage({
   const [dirtyTickers, setDirtyTickers] = useState(false)
   const [busyTickers, setBusyTickers] = useState(false)
   const [stockView, setStockView] = useState<{ tab: StockTab; masterId?: number }>({ tab: systemAdmin ? 'masters' : 'personal' })
-  const stockTab = !systemAdmin ? 'personal' : !familyAdmin && stockView.tab === 'personal' ? 'masters' : stockView.tab
+  const stockTab = !systemAdmin ? 'personal' : stockView.tab
   function selectStockTab(tab: StockTab, masterId?: number) {
     if (busyTickers) return
     if (tab !== stockTab) {
@@ -1962,8 +1959,8 @@ export function SettingsPage({
   }, [initialSectorId])
 
   useEffect(() => {
-    onDirtyChange(dirtyAc || dirtySec || dirtyStocks || dirtyIntegrations || dirtyPhilosophy || (canManageStocks && dirtyTickers))
-  }, [canManageStocks, dirtyAc, dirtySec, dirtyStocks, dirtyIntegrations, dirtyPhilosophy, dirtyTickers, onDirtyChange])
+    onDirtyChange(dirtyAc || dirtySec || dirtyStocks || dirtyIntegrations || dirtyPhilosophy || dirtyTickers)
+  }, [dirtyAc, dirtySec, dirtyStocks, dirtyIntegrations, dirtyPhilosophy, dirtyTickers, onDirtyChange])
 
   useEffect(() => {
     if (filterAssetClass && !data.strategy.assetClasses.some((a) => a.code === filterAssetClass)) {
@@ -2059,20 +2056,20 @@ export function SettingsPage({
         </div>
       </div>
       <div hidden={activeTab !== 'import'} role="tabpanel" id="panel-import" aria-labelledby="tab-import">
-        <HoldingsImport onSaved={onSaved} onManageStocks={familyAdmin ? () => selectStockTab('personal') : undefined} />
+        <HoldingsImport onSaved={onSaved} onManageStocks={() => selectStockTab('personal')} />
       </div>
       {visitedIntegrations && <div hidden={activeTab !== 'integrations'} role="tabpanel" id="panel-integrations" aria-labelledby="tab-integrations">
         <Integrations onDirtyChange={setDirtyIntegrations} onSaved={onSaved} />
       </div>}
-      {canManageStocks && visitedTickers && <div hidden={activeTab !== 'tickers'} role="tabpanel" id="panel-tickers" aria-labelledby="tab-tickers">
+      {visitedTickers && <div hidden={activeTab !== 'tickers'} role="tabpanel" id="panel-tickers" aria-labelledby="tab-tickers">
         <Card title="종목 관리" sub={STOCK_TABS[stockTab].sub} actions={systemAdmin &&
           <div className="toggle stock-tabs" role="group" aria-label="종목 관리 범위">
-            {(Object.keys(STOCK_TABS) as StockTab[]).filter(tab => familyAdmin || tab !== 'personal').map(tab =>
+            {(Object.keys(STOCK_TABS) as StockTab[]).map(tab =>
               <button type="button" key={tab} aria-pressed={stockTab === tab} disabled={busyTickers}
                 onClick={() => selectStockTab(tab)}>{STOCK_TABS[tab].title}</button>)}
           </div>}>
           {stockTab === 'personal'
-            ? <StockTickers active={activeTab === 'tickers'} assetClasses={data.strategy.assetClasses} systemAdmin={systemAdmin}
+            ? <StockTickers active={activeTab === 'tickers'} assetClasses={data.strategy.assetClasses}
                 onDirtyChange={setDirtyTickers} onBusyChange={setBusyTickers} onSaved={onSaved} />
             : <StockCatalogEditor key={stockTab} tab={stockTab} active={activeTab === 'tickers'} initialMasterId={stockView.masterId}
                 onShowAliases={id => selectStockTab('aliases', id)} onDirtyChange={setDirtyTickers} onBusyChange={setBusyTickers} onSaved={onSaved} />}

@@ -1721,3 +1721,11 @@ tr.row-unclassified td:first-child {
 .import-preview table { min-width: 660px; }
 .import-preview th { position: sticky; top: 0; background: var(--surface-1); }
 .import-preview td:first-child { white-space: nowrap; }
+
+.resolution-results {
+  margin-top: 8px;
+  max-height: 240px;
+  overflow: auto;
+}
+.resolution-results .ticker-tools { padding: 6px 0; border-top: 1px solid var(--grid); }
+.resolution-results button { margin-left: auto; }

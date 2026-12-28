@@ -1,7 +1,6 @@
 //! 미리보기와 확정은 같은 트랜잭션 로직을 실행한다. 임시로 발급된 DB 전역 ID는 비교하지 않는다.
 use super::*;
 use crate::entity::stock_mapping;
-use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use sea_orm::QueryOrder;
 
 #[derive(Debug)]
@@ -28,12 +27,7 @@ pub(super) async fn revision(
         .order_by_asc(stock_mapping::Column::Id)
         .all(&db.conn)
         .await?;
-    fingerprint(&(db.id, data, rates, portfolio, mappings))
-}
-
-pub(super) fn fingerprint(input: &impl Serialize) -> Result<String> {
-    let digest = ring::digest::digest(&ring::digest::SHA256, &serde_json::to_vec(input)?);
-    Ok(URL_SAFE_NO_PAD.encode(digest.as_ref()))
+    model::fingerprint(&(db.id, data, rates, portfolio, mappings))
 }
 
 #[derive(Debug, Clone, Serialize)]

@@ -16,6 +16,12 @@ use crate::entity::{
     stock_sector_allocation,
 };
 
+pub(crate) fn fingerprint(input: &impl Serialize) -> Result<String> {
+    use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+    let digest = ring::digest::digest(&ring::digest::SHA256, &serde_json::to_vec(input)?);
+    Ok(URL_SAFE_NO_PAD.encode(digest.as_ref()))
+}
+
 pub const EQUITY: &str = "equity";
 pub const SECTOR_WEIGHT_EPSILON: f64 = 1e-8;
 pub const HOLDING_EPSILON: f64 = 1e-9;

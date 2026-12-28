@@ -1908,7 +1908,7 @@ async fn import_with_parser(
     };
     let mut result = apply_import(&txn, format, accounts_data, opts, snapshot_source).await?;
     if let Some(revision) = revision {
-        let id = preview::fingerprint(&(revision, &result.broker_format, &result.valuation_date, &result.accounts,
+        let id = model::fingerprint(&(revision, &result.broker_format, &result.valuation_date, &result.accounts,
             &result.unresolved_stocks, &result.warnings))?;
         if opts.preview_id.is_some_and(|expected| expected != id) {
             txn.rollback().await?;
