@@ -1544,7 +1544,20 @@ pub async fn apply_snapshot(
             let supplied_symbol = h.symbol.clone();
             let broker_supplied_code = api_provider.is_some() && h.symbol.is_some();
             let unique = name_counts[&(h.currency.clone(), h.name.trim().to_ascii_uppercase())] == 1;
-            let decision = identity.resolve(db, h, &known_stocks, &db_sectors, unique, &used_sources).await?;
+            let mut decision = identity.resolve(db, h, &known_stocks, &db_sectors, unique, &used_sources).await?;
+            if decision.evidence == "rule" && let Some(code) = h.symbol.as_deref()
+                && let Some(reason) = crate::stock_listings::conflict(&db.conn, code, stock_catalog::exchange_hint(code), true).await? {
+                decision = identity::Decision::review(h, None, reason);
+            }
+            if decision.conflict.is_none() && let Some(code) = h.symbol.as_deref()
+                && h.asset_class.as_deref().is_none_or(|ac| ac == EQUITY) {
+                if broker_supplied_code {
+                    crate::stock_listings::register(&db.conn, h.name.trim(), code, stock_catalog::exchange_hint(code), "broker").await?;
+                } else if decision.stock.is_none() {
+                    let key = crate::research::canonical_symbol(code);
+                    crate::stock_listings::register(&db.conn, &key, code, stock_catalog::exchange_hint(code), "file").await?;
+                }
+            }
             let prior_source = decision.prior;
             if let Some(reason) = &decision.conflict {
                 warnings.push(format!("{} · {} · {} — {reason}", account_data.company, account_data.account_number, h.name));

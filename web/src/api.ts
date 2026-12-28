@@ -667,6 +667,11 @@ export interface StockAlias {
 }
 
 export interface StockCatalog {
+  usage: Record<number, number>
+  listings: {
+    stock_master_id: number | null; name: string; symbol: string; exchange: string | null
+    source: string; verified: boolean; valid_from: string | null; valid_to: string | null
+  }[]
   masters: StockMaster[]
   aliases: StockAlias[]
   events: (Pick<StockAlias, 'broker' | 'alias_name' | 'stock_master_id' | 'symbol' | 'source'> & {
@@ -832,6 +837,8 @@ export const api = {
   managedStocks: () => requestJson<ManagedStock[]>('GET', '/api/me/stocks'),
   stockCatalog: (signal: AbortSignal) =>
     requestJson<StockCatalog>('GET', '/api/admin/stock-catalog', undefined, undefined, signal),
+  createMaster: (value: StockMaster, confirm_reuse: boolean) =>
+    requestJson<void>('POST', '/api/admin/stock-masters/create', { value, confirm_reuse }),
   updateMaster: (expected: StockMaster, value: StockMaster) =>
     requestJson<void>('POST', `/api/admin/stock-masters/${expected.id}`, { expected, value }),
   deleteMaster: (expected: StockMaster) =>

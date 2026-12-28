@@ -367,7 +367,7 @@ async fn watch_stock(db: Scope, data: Data<'_>) -> JsonApiResult {
         return Err(duplicate());
     }
     let id = ops::add_watch_stock(db.inner(), &stock.symbol, &stock.name, Some(&stock.market)).await
-        .map_err(auth::internal)?.ok_or_else(duplicate)?;
+        .map_err(stock_admin::listing_error)?.ok_or_else(duplicate)?;
     to_json_response(&json!({"id":id,"name":stock.name}))
 }
 

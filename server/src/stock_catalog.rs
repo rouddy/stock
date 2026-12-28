@@ -104,7 +104,7 @@ pub(super) fn exchange_hint(symbol: &str) -> Option<&'static str> {
 }
 
 /// 새 원장에서 같은 종목을 등록해도 기존 표준명과 다른 원장의 설정을 덮어쓰지 않는다.
-pub(super) async fn master(
+pub(super) async fn raw_master(
     conn: &DatabaseTransaction,
     name: &str,
     symbol: &str,
@@ -176,7 +176,6 @@ pub(super) async fn save_source(
 async fn listing_for_save(
     db: &PortfolioDb<DatabaseTransaction>,
     id: Option<i64>,
-    name: &str,
     symbol: &str,
 ) -> Result<Master> {
     let key = canonical_symbol(symbol);
@@ -194,7 +193,7 @@ async fn listing_for_save(
             return Ok(existing);
         }
     }
-    master(&db.conn, name, &key, exchange_hint(symbol)).await
+    crate::stock_listings::register(&db.conn, &key, &key, exchange_hint(symbol), "private").await
 }
 
 /// 신규·기존 종목의 개인 설정과 마스터 참조를 같은 쓰기 트랜잭션에서 저장한다.
@@ -211,7 +210,7 @@ pub async fn save(
         None => db.next_id(LocalId::Stock).await?,
     };
     let listed = match symbol {
-        Some(symbol) => Some(listing_for_save(db, id, name, symbol).await?),
+        Some(symbol) => Some(listing_for_save(db, id, symbol).await?),
         None => None,
     };
     row.id = Set(stock_id);
@@ -408,7 +407,7 @@ pub async fn confirm_listing(
     exchange: Option<&str>,
 ) -> Result<i64> {
     let key = canonical_symbol(symbol);
-    let item = master(conn, name, &key, exchange).await?;
+    let item = crate::stock_listings::register(conn, name, &key, exchange, "naver").await?;
     publish_alias(conn, "", name, item.id, "naver").await?;
     Ok(item.id)
 }

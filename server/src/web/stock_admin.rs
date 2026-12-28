@@ -392,8 +392,8 @@ async fn edit_stock<'a>(
             ("표시명 변경",display.unwrap_or("원본명 사용").to_string())
         }
         Change::Ticker(quote) => {
-            let master_id = stock_catalog::master(&txn.conn, &quote.name, &quote.symbol, quote.exchange.as_deref())
-                .await.map_err(auth::internal)?.id;
+            let master_id = crate::stock_listings::register(&txn.conn, &quote.name, &quote.symbol, quote.exchange.as_deref(), "naver")
+                .await.map_err(listing_error)?.id;
             stock_catalog::save(&txn, Some(id), edit, &current.name, Some(&quote.symbol),
                 current.display_name.as_deref()).await.map_err(auth::internal)?;
             crate::stock_mappings::decide(&txn, id, true).await.map_err(auth::internal)?;
@@ -430,4 +430,12 @@ async fn copy_settings(
     };
     ops::upsert_stock_in_txn(txn, update, &mut vec![]).await.map_err(auth::internal)?;
     Ok(())
+}
+
+pub(super) fn listing_error(err: anyhow::Error) -> auth::HttpError {
+    if err.is::<crate::stock_listings::ListingConflict>() {
+        (Status::Conflict,err.to_string())
+    } else {
+        auth::internal(err)
+    }
 }

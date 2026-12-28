@@ -62,7 +62,7 @@ async fn backfill(txn: &DatabaseTransaction) -> Result<()> {
         if ambiguous.contains(&(row.portfolio_id, symbol.clone())) {
             symbol = code.to_ascii_uppercase();
         }
-        let master = stock_catalog::master(txn, &row.name, &symbol, stock_catalog::exchange_hint(code)).await?;
+        let master = stock_catalog::raw_master(txn, &row.name, &symbol, stock_catalog::exchange_hint(code)).await?;
         txn.execute_raw(sql(
             txn,
             "UPDATE portfolio_stocks SET stock_master_id=? WHERE portfolio_id=? AND id=?",

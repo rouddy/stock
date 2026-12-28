@@ -32,7 +32,7 @@ impl Decision {
         }
     }
 
-    fn review(row: &mut ParsedHolding, original: Option<i64>, cause: impl Into<String>) -> Self {
+    pub(super) fn review(row: &mut ParsedHolding, original: Option<i64>, cause: impl Into<String>) -> Self {
         row.symbol = None;
         Self {
             conflict: Some(cause.into()),
@@ -158,6 +158,10 @@ impl<'a> AccountIdentity<'a> {
             let target = Stock::by_symbol(stocks, &code);
             let target_id = target.map(|s| s.id);
             let same = target_id.is_some_and(|id| confirmed.contains(&id));
+            if let Some(reason) = crate::stock_listings::conflict(&db.conn, &code, stock_catalog::exchange_hint(&code),
+                !self.api && !(manual && same)).await? {
+                return Ok(Decision::review(h, unresolved, reason));
+            }
             if !self.api {
                 if !key
                     .split('.')

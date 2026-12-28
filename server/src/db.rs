@@ -13,7 +13,7 @@ use reqwest::Url;
 use crate::db_merge;
 mod stock_master;
 
-pub(crate) const SQLITE_VERSION: i64 = 22;
+pub(crate) const SQLITE_VERSION: i64 = 23;
 use sea_orm::sqlx::sqlite::SqliteJournalMode;
 use sea_orm::{
     ConnectOptions, ConnectionTrait, Database, DatabaseConnection, DbBackend, DbErr, RuntimeErr,
@@ -242,6 +242,14 @@ async fn migrate_mysql(db: &DatabaseConnection, target: &DatabaseTarget) -> Resu
         db.execute_unprepared(include_str!("../migrations/mysql/016_stock_events.sql")).await?;
         db.execute_unprepared("INSERT IGNORE INTO schema_migrations VALUES (16)").await?;
     }
+    if version < 17 {
+        db.execute_unprepared(include_str!("../migrations/mysql/017_stock_listings.sql")).await?;
+        let txn = db.begin().await?;
+        if txn.execute_unprepared("INSERT IGNORE INTO schema_migrations VALUES (17)").await?.rows_affected() > 0 {
+            crate::stock_listings::backfill(&txn).await?;
+        }
+        txn.commit().await?;
+    }
     Ok(())
 }
 
@@ -390,6 +398,11 @@ async fn migrate_sqlite(db: &DatabaseConnection, target: &DatabaseTarget) -> Res
     if version < 22 {
         txn.execute_unprepared(include_str!("../migrations/022_stock_events.sql")).await?;
         txn.execute_unprepared("PRAGMA user_version = 22").await?;
+    }
+    if version < 23 {
+        txn.execute_unprepared(include_str!("../migrations/023_stock_listings.sql")).await?;
+        crate::stock_listings::backfill(&txn).await?;
+        txn.execute_unprepared("PRAGMA user_version = 23").await?;
     }
     txn.commit().await?;
     Ok(())
