@@ -1,0 +1,300 @@
+//! 시스템 관리자는 공통 행을 직접 관리한다. 개인 원장의 원본, 전략, 잔고는 수정하지 않는다.
+use rocket::{Route, State, delete, get, http::Status, post, routes, serde::json::Json};
+use sea_orm::{
+    ConnectionTrait, DatabaseConnection, DatabaseTransaction, DbErr, FromQueryResult, SqlErr, TransactionTrait,
+};
+use serde::{Deserialize, Serialize};
+
+use super::{JsonApiResult, begin_admin_write, to_json_response};
+use crate::{
+    auth::{HttpError, SystemAdmin, internal},
+    research::canonical_symbol,
+    stock_catalog::sql,
+};
+
+pub(super) fn routes() -> Vec<Route> {
+    routes![catalog, update_master, delete_master, update_alias, delete_alias]
+}
+
+#[derive(Serialize, Deserialize, FromQueryResult, PartialEq)]
+struct Master {
+    name: String,
+    symbol: String,
+    exchange: Option<String>,
+}
+
+#[derive(Serialize, FromQueryResult)]
+struct MasterRow {
+    id: i64,
+    #[serde(flatten)]
+    #[sea_orm(nested)]
+    fields: Master,
+    in_use: bool,
+}
+
+#[derive(Serialize, Deserialize, FromQueryResult, PartialEq)]
+struct Alias {
+    broker: String,
+    alias_name: String,
+    stock_master_id: i64,
+    // 목록을 연 뒤 연결 대상의 티커가 바뀌었거나 ID가 재사용된 경우를 구분한다.
+    symbol: String,
+}
+
+#[derive(Serialize, FromQueryResult)]
+struct AliasRow {
+    #[serde(flatten)]
+    #[sea_orm(nested)]
+    fields: Alias,
+    ambiguous: bool,
+}
+
+#[derive(Serialize)]
+struct Catalog {
+    masters: Vec<MasterRow>,
+    aliases: Vec<AliasRow>,
+}
+
+// 원장의 소유자, 보유량, 전략 등은 조회하지 않는다.
+const MASTERS: &str = "SELECT m.id,m.name,m.symbol,m.exchange,
+    EXISTS (SELECT 1 FROM portfolio_stocks p WHERE p.stock_master_id=m.id) AS in_use
+    FROM stock_master m";
+const ALIASES: &str = "SELECT a.broker,a.alias_name,a.stock_master_id,m.symbol,
+    EXISTS (SELECT 1 FROM stock_aliases b WHERE b.broker=a.broker AND b.alias_name=a.alias_name
+        AND b.stock_master_id<>a.stock_master_id) AS ambiguous
+    FROM stock_aliases a JOIN stock_master m ON m.id=a.stock_master_id";
+
+#[get("/admin/stock-catalog")]
+async fn catalog(_admin: SystemAdmin, db: &State<DatabaseConnection>) -> JsonApiResult {
+    let txn = db.begin().await.map_err(internal)?;
+    let masters = MasterRow::find_by_statement(sql(&txn, &format!("{MASTERS} ORDER BY m.symbol"), []))
+        .all(&txn)
+        .await
+        .map_err(internal)?;
+    let aliases = AliasRow::find_by_statement(sql(
+        &txn,
+        &format!("{ALIASES} ORDER BY a.alias_name,a.broker,a.stock_master_id"),
+        [],
+    ))
+    .all(&txn)
+    .await
+    .map_err(internal)?;
+    txn.commit().await.map_err(internal)?;
+    to_json_response(&Catalog { masters, aliases })
+}
+
+#[derive(Deserialize)]
+struct Update<T> {
+    expected: T,
+    value: T,
+}
+
+#[derive(Deserialize)]
+struct Delete<T> {
+    expected: T,
+}
+
+fn stale() -> HttpError {
+    (
+        Status::Conflict,
+        "공통 종목이나 별칭이 변경됐습니다. 목록을 새로고침하세요".into(),
+    )
+}
+
+fn write_error(err: DbErr) -> HttpError {
+    match err.sql_err() {
+        Some(SqlErr::UniqueConstraintViolation(_)) => {
+            (Status::Conflict, "같은 티커 또는 별칭 연결이 이미 있습니다".into())
+        }
+        Some(SqlErr::ForeignKeyConstraintViolation(_)) => stale(),
+        _ => internal(err),
+    }
+}
+
+fn field(value: &str, label: &str, required: bool) -> Result<String, HttpError> {
+    let text = value.trim();
+    if (required && text.is_empty()) || text.chars().count() > 255 || value.chars().any(char::is_control) {
+        return Err((
+            Status::BadRequest,
+            format!("{label} 항목을 줄바꿈 없이 255자 이내로 입력하세요"),
+        ));
+    }
+    Ok(text.to_owned())
+}
+
+async fn current_master(txn: &DatabaseTransaction, id: i64, expected: &Master) -> Result<MasterRow, HttpError> {
+    MasterRow::find_by_statement(sql(txn, &format!("{MASTERS} WHERE m.id=?"), [id.into()]))
+        .one(txn)
+        .await
+        .map_err(internal)?
+        .filter(|row| row.fields == *expected)
+        .ok_or_else(stale)
+}
+
+#[post("/admin/stock-masters/<id>", format = "json", data = "<body>")]
+async fn update_master(
+    admin: SystemAdmin,
+    db: &State<DatabaseConnection>,
+    id: i64,
+    body: Json<Update<Master>>,
+) -> Result<Status, HttpError> {
+    let Update { expected, value } = body.into_inner();
+    let name = field(&value.name, "표준명", true)?;
+    let exchange = field(value.exchange.as_deref().unwrap_or_default(), "거래소", false)?;
+    let exchange = (!exchange.is_empty()).then_some(exchange);
+    let mut symbol = field(&value.symbol, "티커", true)?;
+    let txn = begin_admin_write(db, &admin.0).await?.conn;
+    current_master(&txn, id, &expected).await?;
+    // 이관 시 별도 행으로 보존한 접미사는 다른 필드만 수정할 때 그대로 둔다.
+    if symbol != expected.symbol {
+        symbol = canonical_symbol(&symbol);
+        if !symbol
+            .split('.')
+            .all(|part| !part.is_empty() && part.bytes().all(|c| c.is_ascii_alphanumeric()))
+        {
+            return Err((Status::BadRequest, "올바른 종목 티커를 입력하세요".into()));
+        }
+        let others = txn
+            .query_all_raw(sql(&txn, "SELECT symbol FROM stock_master WHERE id<>?", [id.into()]))
+            .await
+            .map_err(internal)?;
+        for other in others {
+            let code: String = other.try_get("", "symbol").map_err(internal)?;
+            if canonical_symbol(&code) == symbol {
+                return Err((
+                    Status::Conflict,
+                    format!("{code} 티커는 다른 공통 종목에서 사용 중입니다"),
+                ));
+            }
+        }
+    }
+    txn.execute_raw(sql(
+        &txn,
+        "UPDATE stock_master SET name=?,symbol=?,exchange=? WHERE id=?",
+        [name.into(), symbol.into(), exchange.into(), id.into()],
+    ))
+    .await
+    .map_err(write_error)?;
+    txn.commit().await.map_err(write_error)?;
+    Ok(Status::NoContent)
+}
+
+#[delete("/admin/stock-masters/<id>", format = "json", data = "<body>")]
+async fn delete_master(
+    admin: SystemAdmin,
+    db: &State<DatabaseConnection>,
+    id: i64,
+    body: Json<Delete<Master>>,
+) -> Result<Status, HttpError> {
+    let txn = begin_admin_write(db, &admin.0).await?.conn;
+    if current_master(&txn, id, &body.expected).await?.in_use {
+        return Err((
+            Status::Conflict,
+            "원장에서 사용 중인 공통 종목은 삭제할 수 없습니다".into(),
+        ));
+    }
+    if txn
+        .query_one_raw(sql(
+            &txn,
+            "SELECT 1 FROM stock_aliases WHERE stock_master_id=? LIMIT 1",
+            [id.into()],
+        ))
+        .await
+        .map_err(internal)?
+        .is_some()
+    {
+        return Err((Status::Conflict, "연결된 별칭을 먼저 변경하거나 삭제하세요".into()));
+    }
+    txn.execute_raw(sql(&txn, "DELETE FROM stock_master WHERE id=?", [id.into()]))
+        .await
+        .map_err(write_error)?;
+    txn.commit().await.map_err(write_error)?;
+    Ok(Status::NoContent)
+}
+
+async fn check_alias(txn: &DatabaseTransaction, expected: &Alias) -> Result<(), HttpError> {
+    // 복합 키 비교는 DB에서 대소문자를 무시할 수 있어 조회한 원문까지 비교한다.
+    let query = format!("{ALIASES} WHERE a.broker=? AND a.alias_name=? AND a.stock_master_id=?");
+    let row = Alias::find_by_statement(sql(
+        txn,
+        &query,
+        [
+            expected.broker.as_str().into(),
+            expected.alias_name.as_str().into(),
+            expected.stock_master_id.into(),
+        ],
+    ))
+    .one(txn)
+    .await
+    .map_err(internal)?;
+    if row.as_ref() != Some(expected) {
+        return Err(stale());
+    }
+    Ok(())
+}
+
+#[post("/admin/stock-aliases", format = "json", data = "<body>")]
+async fn update_alias(
+    admin: SystemAdmin,
+    db: &State<DatabaseConnection>,
+    body: Json<Update<Alias>>,
+) -> Result<Status, HttpError> {
+    let Update { expected, value } = body.into_inner();
+    let broker = field(&value.broker, "증권사", false)?;
+    let name = field(&value.alias_name, "별칭", true)?;
+    let txn = begin_admin_write(db, &admin.0).await?.conn;
+    check_alias(&txn, &expected).await?;
+    let target = txn
+        .query_one_raw(sql(
+            &txn,
+            "SELECT symbol FROM stock_master WHERE id=?",
+            [value.stock_master_id.into()],
+        ))
+        .await
+        .map_err(internal)?
+        .ok_or_else(stale)?;
+    if target.try_get::<String>("", "symbol").map_err(internal)? != value.symbol {
+        return Err(stale());
+    }
+    txn.execute_raw(sql(
+        &txn,
+        "UPDATE stock_aliases SET broker=?,alias_name=?,stock_master_id=?
+        WHERE broker=? AND alias_name=? AND stock_master_id=?",
+        [
+            broker.into(),
+            name.into(),
+            value.stock_master_id.into(),
+            expected.broker.into(),
+            expected.alias_name.into(),
+            expected.stock_master_id.into(),
+        ],
+    ))
+    .await
+    .map_err(write_error)?;
+    txn.commit().await.map_err(write_error)?;
+    Ok(Status::NoContent)
+}
+
+#[delete("/admin/stock-aliases", format = "json", data = "<body>")]
+async fn delete_alias(
+    admin: SystemAdmin,
+    db: &State<DatabaseConnection>,
+    body: Json<Delete<Alias>>,
+) -> Result<Status, HttpError> {
+    let txn = begin_admin_write(db, &admin.0).await?.conn;
+    let alias = body.into_inner().expected;
+    check_alias(&txn, &alias).await?;
+    txn.execute_raw(sql(
+        &txn,
+        "DELETE FROM stock_aliases WHERE broker=? AND alias_name=? AND stock_master_id=?",
+        [
+            alias.broker.into(),
+            alias.alias_name.into(),
+            alias.stock_master_id.into(),
+        ],
+    ))
+    .await
+    .map_err(write_error)?;
+    txn.commit().await.map_err(write_error)?;
+    Ok(Status::NoContent)
+}

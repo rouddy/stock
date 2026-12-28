@@ -530,12 +530,14 @@ mod tests {
             ("수정한 국내 A", Some("005930.KS"), Some(3.)));
         assert_eq!(other.stock(6).unwrap().target_weight, Some(7.));
 
-        // 공통 종목명은 갱신하되, 다른 원본 표기·개인 표시명·접미사는 보존한다.
+        // 시세에서 확인한 이름은 별칭으로만 등록하고 표준명·원본·개인 표시명·접미사를 보존한다.
         let txn = owner.begin_write().await?;
         crate::stock_catalog::confirm_listing(&txn.conn, "COHR", "코히런트 공식명", Some("NYSE")).await?;
+        assert!(matches!(crate::stock_catalog::lookup(&txn, "", "코히런트 공식명", None).await?,
+            crate::stock_catalog::Match::Unique(symbol) if symbol == "COHR"));
         txn.commit().await?;
         let raw = model::load_stock(&owner, 2).await?.unwrap();
-        assert_eq!(raw.name, "코히런트 공식명");
+        assert_eq!(raw.name, "Coherent");
         assert_eq!(raw.display_name.as_deref(), Some("코히런트"));
         assert_eq!(raw.symbol.as_deref(), Some("COHR.K"));
         assert_eq!(model::load_stock(&member, 2).await?.unwrap().name, "다른 원본명");

@@ -1985,7 +1985,8 @@ mod tests {
             ..Default::default()
         }]).await?.ids[0];
         let txn = owner.begin_write().await?;
-        stock_catalog::link(&txn, 1, Some(parent)).await?;
+        let master = stock_catalog::link(&txn, 1, Some(parent)).await?.unwrap();
+        stock_catalog::share_source(&txn.conn, txn.id, 1, "코히어런트", master).await?;
         txn.commit().await?;
         let mut different = rows.clone();
         different[0].company = "다른 증권사".into();

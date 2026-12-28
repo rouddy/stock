@@ -48,6 +48,8 @@ pub struct AppConfig {
     #[serde(default)]
     pub legacy_owner_email: Option<String>,
     #[serde(default)]
+    pub system_admin_email: Option<String>,
+    #[serde(default)]
     pub mcp_allowed_origins: Vec<String>,
     #[serde(default)]
     pub mcp_oauth_redirect_uris: Vec<String>,
@@ -893,6 +895,7 @@ mod tests {
             mcp_oauth_redirect_uris: Vec::new(),
             mcp_oauth_allow_dynamic_redirects: false,
             legacy_owner_email: Some("owner@example.com".into()),
+            system_admin_email: Some("stock-admin@example.com".into()),
             google_client_id: "test-client".into(),
             google_client_secret: "test-secret".into(),
             public_url: default_public_url(),

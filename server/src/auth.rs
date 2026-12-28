@@ -42,6 +42,13 @@ pub struct User {
 }
 
 impl User {
+    /// 가족 대표 여부와 기존 원장의 소유권은 시스템 관리 권한을 부여하지 않는다.
+    pub fn is_system_admin(&self, cfg: &AppConfig) -> bool {
+        cfg.system_admin_email.as_deref().is_some_and(|email| {
+            !email.trim().is_empty() && self.email.eq_ignore_ascii_case(email.trim())
+        })
+    }
+
     pub fn from_row(row: QueryResult) -> Result<Self> {
         Ok(Self {
             id: row.try_get("", "id")?,
@@ -50,6 +57,22 @@ impl User {
             portfolio_id: row.try_get("", "portfolio_id")?,
             portfolio_key: row.try_get("", "portfolio_key")?,
         })
+    }
+}
+
+pub struct SystemAdmin(pub User);
+
+#[rocket::async_trait]
+impl<'r> FromRequest<'r> for SystemAdmin {
+    type Error = String;
+    async fn from_request(req: &'r Request<'_>) -> request::Outcome<Self, Self::Error> {
+        let cfg = req.rocket().state::<AppConfig>().unwrap();
+        match req.guard::<User>().await {
+            Outcome::Success(user) if user.is_system_admin(cfg) => Outcome::Success(Self(user)),
+            Outcome::Success(_) => Outcome::Error((Status::Forbidden, "시스템 관리자만 접근할 수 있습니다".into())),
+            Outcome::Error(err) => Outcome::Error(err),
+            Outcome::Forward(status) => Outcome::Forward(status),
+        }
     }
 }
 
@@ -404,7 +427,8 @@ async fn session(
                              "email":row.try_get::<String>("","email").map_err(internal)?}));
         }
     }
-    Ok(json!({"user":user, "members":members, "invitations":invitations, "sent_invitations":sent}))
+    Ok(json!({"user":user, "is_system_admin":user.is_system_admin(cfg),
+        "members":members, "invitations":invitations, "sent_invitations":sent}))
 }
 
 #[derive(Deserialize)]

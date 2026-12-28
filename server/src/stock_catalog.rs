@@ -117,17 +117,17 @@ pub(super) async fn master(
     let insert = match conn.get_database_backend() {
         DbBackend::MySql => {
             "INSERT INTO stock_master(name,symbol,exchange) VALUES(?,?,?)
-            ON DUPLICATE KEY UPDATE exchange=COALESCE(exchange,?)"
+            ON DUPLICATE KEY UPDATE id=id"
         }
         _ => {
             "INSERT INTO stock_master(name,symbol,exchange) VALUES(?,?,?)
-            ON CONFLICT(symbol) DO UPDATE SET exchange=COALESCE(stock_master.exchange,?)"
+            ON CONFLICT(symbol) DO NOTHING"
         }
     };
     conn.execute_raw(sql(
         conn,
         insert,
-        [name.into(), symbol.into(), exchange.into(), exchange.into()],
+        [name.into(), symbol.into(), exchange.into()],
     ))
     .await?;
     let select = "SELECT id, name, symbol FROM stock_master WHERE symbol=?";
@@ -298,7 +298,8 @@ pub async fn remember_broker_name(
     Ok(())
 }
 
-pub async fn link(db: &PortfolioDb<DatabaseTransaction>, id: i64, representative: Option<i64>) -> Result<()> {
+/// 원장 내부의 연결만 변경한다. 원본명을 공유할지는 호출자가 권한을 확인한 뒤 결정한다.
+pub async fn link(db: &PortfolioDb<DatabaseTransaction>, id: i64, representative: Option<i64>) -> Result<Option<i64>> {
     let master_id = match representative {
         None => None,
         Some(parent) => {
@@ -312,15 +313,13 @@ pub async fn link(db: &PortfolioDb<DatabaseTransaction>, id: i64, representative
             Some(row.try_get::<i64>("", "stock_master_id")?)
         }
     };
-    let query = "SELECT src.original_name FROM portfolio_stock_sources src JOIN portfolio_stocks s
+    let query = "SELECT 1 FROM portfolio_stock_sources src JOIN portfolio_stocks s
         ON s.portfolio_id=src.portfolio_id AND s.id=src.stock_id
         WHERE s.portfolio_id=? AND s.id=? AND s.stock_master_id IS NULL AND NOT s.family_only";
-    let row = db
-        .conn
+    db.conn
         .query_one_raw(sql(&db.conn, query, [db.id.into(), id.into()]))
         .await?
         .context("연결할 원본 종목을 찾을 수 없습니다")?;
-    let name: String = row.try_get("", "original_name")?;
     // 수동 해제 후 같은 파일을 다시 가져와도 공유 별칭이 사용자의 선택을 되돌리지 않게 한다.
     db.conn
         .execute_raw(sql(
@@ -330,10 +329,7 @@ pub async fn link(db: &PortfolioDb<DatabaseTransaction>, id: i64, representative
             [master_id.into(), master_id.is_some().into(), db.id.into(), id.into()],
         ))
         .await?;
-    if let Some(master_id) = master_id {
-        share_source(&db.conn, db.id, id, &name, master_id).await?;
-    }
-    Ok(())
+    Ok(master_id)
 }
 
 pub enum Match {
@@ -375,7 +371,7 @@ pub async fn lookup(
     Ok(Match::Unique(first.try_get("", "symbol")?))
 }
 
-/// 공인 시세에서 확인한 종목 정보만 기존 공통 이름을 갱신한다.
+/// 공인 시세의 표기를 별칭으로 등록하되 기존 표준명과 거래소는 덮어쓰지 않는다.
 pub async fn confirm_listing(
     conn: &DatabaseTransaction,
     symbol: &str,
@@ -384,12 +380,6 @@ pub async fn confirm_listing(
 ) -> Result<i64> {
     let key = canonical_symbol(symbol);
     let item = master(conn, name, &key, exchange).await?;
-    conn.execute_raw(sql(
-        conn,
-        "UPDATE stock_master SET name=?, exchange=COALESCE(?,exchange) WHERE id=?",
-        [name.into(), exchange.into(), item.id.into()],
-    ))
-    .await?;
     add_alias(conn, "", name, item.id).await?;
     Ok(item.id)
 }
