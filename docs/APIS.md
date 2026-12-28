@@ -6,17 +6,20 @@ Stock이 호출하는 외부 서비스와 Stock이 제공하는 API를 저장소
 
 ### 네이버 증권
 
-아래 다섯 경로는 서버가 HTTPS `GET`으로 요청합니다. API 키, 로그인 쿠키, 액세스 토큰 없이 조회합니다.
+서버는 다음 경로를 HTTPS `GET`으로 요청합니다. API 키, 로그인 쿠키, 액세스 토큰 없이 조회합니다.
 
 | 호출 URL | 전달하는 값 | Stock에서 사용하는 데이터 |
 |---|---|---|
 | `https://finance.naver.com/api/sise/etfItemList.nhn` | 없음 | 국내 상장 ETF 코드와 상품명. ETF 검색과 시가총액 비교의 ETF 제외 판정에 사용 |
 | `https://m.stock.naver.com/front-api/stock/domestic/etf/component/list?code={code}` | 국내 ETF 종목코드 | 공개 상위 10개 구성종목의 이름, 종목코드, 편입 비중과 제공되는 경우 기준일 |
 | `https://m.stock.naver.com/front-api/stock/foreign/etf/portfolio?code={code}` | 미국 ETF 티커. NASDAQ 상품에는 `.O`를 붙임 | 공개 상위 10개 구성종목의 이름, 종목코드, 편입 비중과 제공되는 경우 기준일 |
+| `https://m.stock.naver.com/front-api/search/autoComplete?query={query}&target=stock` | 모니터링 종목 검색어 또는 ETF 편입 응답에 티커가 없는 종목명 | 공개 종목 목록과 개별 시세 조회용 코드 |
+| `https://m.stock.naver.com/api/stock/{code}/basic` | 국내 종목코드 | 종목명, 코드, 거래소와 거래 상태 확인 |
+| `https://api.stock.naver.com/stock/{code}/basic` | 해외 종목코드와 필요한 거래소 접미사 | 현지 티커, 종목명, 거래소와 거래 상태 확인 |
 | `https://polling.finance.naver.com/api/realtime/domestic/stock/{codes}` | 쉼표로 연결한 국내 종목코드 | `marketValueFullRaw`에서 원화 시가총액 조회 |
 | `https://polling.finance.naver.com/api/realtime/worldstock/stock/{codes}` | 쉼표로 연결한 해외 종목코드와 필요한 거래소 접미사 | `marketValueKrwRaw`에서 원화 환산 시가총액 조회 |
 
-ETF 검색어는 서버가 내려받은 명부에서 처리합니다. 네이버에는 시총이나 편입 내역 조회에 필요한 종목코드만 전달합니다. 시총은 섹터 비교에 쓰며, 원장의 현재가 갱신은 아래 증권사 연동이 담당합니다. [ETF 명부](../server/src/research/catalog.rs) · [ETF 편입 비중](../server/src/research/funds.rs) · [시가총액](../server/src/research/market_caps.rs)
+ETF 검색어는 서버가 내려받은 명부에서 처리합니다. 편입 내역에 티커가 없는 경우에만 공개 종목명으로 검색합니다. 대소문자, 마침표, 연속 공백을 정규화한 뒤 이름이 일치하는 후보가 하나이고 개별 시세에서 같은 종목과 거래소가 확인되면 티커를 채웁니다. 시총은 섹터 비교에 쓰며, 원장의 현재가 갱신은 아래 증권사 연동이 담당합니다. [ETF 명부](../server/src/research/catalog.rs) · [ETF 편입 비중](../server/src/research/funds.rs) · [시가총액](../server/src/research/market_caps.rs)
 
 ### Nasdaq Trader와 iShares
 
@@ -157,6 +160,8 @@ KB 잔고 요청은 설정에 저장한 계좌번호를 공급자에게 전달�
 | `GET` | `/api/allocation/family-classifications` | 내 원장에 저장한 가족 전용 종목 분류 조회 |
 | `DELETE` | `/api/allocation/family-classifications/<id>` | 가족 전용 분류 항목 삭제 |
 | `POST` | `/api/sectors/<id>/watchlist` | 해당 섹터의 벤치마크 ETF 상위 구성종목을 관심종목에 추가 |
+| `GET` | `/api/stocks/search?query={query}` | 종목명·티커·코드로 네이버 증권을 검색하고 표시 정보와 등록 여부를 반환 |
+| `POST` | `/api/stocks/watchlist` | 검색 결과의 `code`로 시세를 확인하고 내 원장에 모니터링 종목으로 추가. 이미 등록된 종목은 409 반환 |
 | `POST` | `/api/strategy/settings` | 내 전략 원칙, 개정일, 한도 등 설정 변경 |
 | `GET` | `/api/strategy/templates` | 예시 전략과 가족이 공유한 전략 조회 |
 | `POST` | `/api/strategy/copy` | 지정한 전략 버전을 내 원장으로 복사 |
@@ -211,7 +216,7 @@ JSON-RPC 메서드는 `initialize`, `ping`, `tools/list`, `tools/call`, `prompts
 | Kubernetes → 내부 조회 워커 | `GET` `/health` | 워커 HTTPS 포트의 생존·준비 상태 확인. HTTP 인증 없이 `ok` 반환 |
 | Kubernetes → Stock 서버 | `GET` `/api/health` | 서버 시작·생존·준비 상태 확인. 인증 없음 |
 | CircleCI → 운영 Stock | `GET` `https://stock.ster.pe.kr/version` | 배포된 웹 빌드 버전 파일을 인증 없이 읽어 웹 빌드 필요 여부 판단 |
-| CircleCI → Docker Hub | Docker Registry 호출 (`docker login`, `buildx imagetools inspect`, `buildx build --push`) | Docker Hub 사용자명과 `DOCKERHUB_TOKEN`으로 로그인해 이미지 태그를 확인하고 게시 |
+| CircleCI → Docker Hub | Docker Registry 호출 (`docker login`, `buildx imagetools inspect`, `regctl image copy`, `buildx imagetools create`) | Docker Hub 사용자명과 `DOCKERHUB_TOKEN`으로 로그인해 태그를 확인하고 두 아키텍처의 이미지를 게시 |
 | GraphiQL을 연 브라우저 | `GET`으로 `unpkg.com`의 React, React DOM, GraphiQL JS·CSS와 `graphql.org/favicon.ico` 조회 | 인증 없이 개발 도구 리소스를 읽음. 원장 쿼리는 Stock의 `/api/graphql`로 전송 |
 
 운영 배포 스크립트는 현재 `kubectl` 컨텍스트의 Kubernetes API를 사용합니다. 애플리케이션의 원장 저장소는 로컬 SQLite 파일 또는 `ROCKET_DATABASE_PATH`에 접속 정보가 설정된 MySQL입니다. [조회 워커와 원장 설정](../k8s/README.md#api-조회-워커) · [워커 라우트](../server/src/integrations/gateway.rs) · [배포 설정](../k8s/app/deployment.yaml) · [배포 스크립트](../k8s/scripts/deploy.sh) · [CircleCI 설정](../.circleci/config.yml) · [GraphiQL 설정](../server/src/web.rs)

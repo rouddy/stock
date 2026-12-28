@@ -124,7 +124,7 @@ CircleCI에 `rouddy/stock` GitHub 저장소를 연결하고 GitHub 푸시 트리
 
 `build-web`은 [운영 웹 버전](https://stock.ster.pe.kr/version)을 조회해 `web/package.json`의 `version`과 같으면 빌드와 ZIP 생성을 건너뜁니다. 버전이 다르거나 조회에 실패하면 `npm run build`를 실행하고 결과를 `stock-web_{version}.zip`으로 묶어 **Artifacts**에 저장합니다. 빌드가 `dist/version`에 기록한 버전은 ZIP에 포함되며, 배포 후 `/version`에서 조회할 수 있습니다. 이전 ZIP에 `version` 파일이 없으면 해당 배포가 활성화된 동안 CI는 빌드를 실행합니다.
 
-Docker Hub에는 `linux/amd64`와 `linux/arm64` 이미지를 `rouddy/stock:<version>` 태그 하나로 게시합니다. 태그는 `server/Cargo.toml`의 `[package].version`을 사용하며, 이미 게시된 서버 태그는 건너뜁니다. 서버 변경을 릴리스할 때는 Cargo 패키지 버전과 잠금 파일을 함께 갱신합니다. CI에서 게시한 이미지를 배포하려면 `app/kustomization.yaml`의 `newTag`에 이 버전을 넣고 `k8s/scripts/deploy.sh`를 실행합니다.
+`build-image-amd64`와 `build-image-arm64`는 각각 네이티브 VM에서 병렬로 빌드해 OCI 이미지를 CircleCI 워크스페이스에 저장합니다. 두 빌드가 성공하면 `publish-image`가 두 이미지를 Docker Hub에 올리고 `rouddy/stock:<version>` 태그 하나로 게시합니다. 태그는 `server/Cargo.toml`의 `[package].version`을 사용하며, 이미 게시된 서버 태그는 건너뜁니다. 서버 변경을 릴리스할 때는 Cargo 패키지 버전과 잠금 파일을 함께 갱신합니다. CI에서 게시한 이미지를 배포하려면 `app/kustomization.yaml`의 `newTag`에 이 버전을 넣고 `k8s/scripts/deploy.sh`를 실행합니다.
 
 ## 데이터 보관과 백업
 

@@ -1,35 +1,101 @@
 version: 2.1
 
-jobs:
-  build-image:
-    machine:
-      image: ubuntu-2404:current
-    resource_class: medium
-    environment:
-      DOCKER_IMAGE: rouddy/stock
+commands:
+  prepare-image:
     steps:
-      - checkout
       - run:
-          name: Set up Docker Buildx for amd64 and arm64
-          command: |
-            docker run --privileged --rm tonistiigi/binfmt --install arm64
-            docker buildx create --name stock-ci --driver docker-container --bootstrap
-      - run:
-          name: Build and push the multi-platform image to Docker Hub
+          name: Read the server version and log in to Docker Hub
           command: |
             image_tag="$(python3 -c 'import tomllib; print(tomllib.load(open("server/Cargo.toml", "rb"))["package"]["version"])')"
             : "${DOCKERHUB_TOKEN:?Set DOCKERHUB_TOKEN in CircleCI project settings}"
             printf '%s' "$DOCKERHUB_TOKEN" | docker login --username rouddy --password-stdin
-            if manifest=$(docker buildx imagetools inspect "$DOCKER_IMAGE:$image_tag" 2>&1); then
-              echo "Server image $DOCKER_IMAGE:$image_tag is already published."
+            printf 'export IMAGE_REF=%q\n' "rouddy/stock:$image_tag" >> "$BASH_ENV"
+      - skip-published-image
+
+  skip-published-image:
+    steps:
+      - run:
+          name: Skip an already published server version
+          command: |
+            if manifest=$(docker buildx imagetools inspect "$IMAGE_REF" 2>&1); then
+              echo "Server image $IMAGE_REF is already published."
+              circleci-agent step halt
               exit 0
             elif [[ "$manifest" != *"not found"* && "$manifest" != *"manifest unknown"* ]]; then
-              echo "$manifest" >&2
+              printf '%s\n' "$manifest" >&2
               exit 1
             fi
-            docker buildx build --builder stock-ci --platform linux/amd64,linux/arm64 \
-              --build-arg RUST_BUILD_PLATFORM=linux/amd64 \
-              --file k8s/docker/Dockerfile --tag "$DOCKER_IMAGE:$image_tag" --push .
+
+jobs:
+  build-image:
+    parameters:
+      arch:
+        type: enum
+        enum: [amd64, arm64]
+      resource-class:
+        type: string
+    machine:
+      image: ubuntu-2404:current
+    resource_class: << parameters.resource-class >>
+    steps:
+      - checkout
+      - prepare-image
+      - run:
+          name: Build the linux/<< parameters.arch >> image
+          command: |
+            # A unique path keeps workspace layers distinct on workflow retries.
+            layout="/tmp/stock-images/<< parameters.arch >>-$CIRCLE_BUILD_NUM"
+            mkdir -p "$layout"
+            docker buildx create --name stock-ci --driver docker-container --bootstrap
+            docker buildx build --builder stock-ci --platform linux/<< parameters.arch >> \
+              --file k8s/docker/Dockerfile --tag stock-ci:latest --provenance=mode=min \
+              --output "type=oci,dest=$layout,tar=false" .
+      - persist_to_workspace:
+          root: /tmp/stock-images
+          paths:
+            - << parameters.arch >>-*
+
+  publish-image:
+    machine:
+      image: ubuntu-2404:current
+    resource_class: medium
+    steps:
+      - checkout
+      - prepare-image
+      - attach_workspace:
+          at: /tmp/stock-images
+      - run:
+          name: Upload both OCI images by digest
+          command: |
+            regctl="$(mktemp)"
+            trap 'rm -f "$regctl"' EXIT
+            curl -fsSL --retry 3 -o "$regctl" \
+              https://github.com/regclient/regclient/releases/download/v0.12.1/regctl-linux-amd64
+            printf '%s  %s\n' 8dce4cda2c628b0eda89665f7dbaf7fbbeeef0a9cd4b248a31d310ecad447fe6 "$regctl" | sha256sum -c -
+            chmod +x "$regctl"
+
+            layouts=()
+            refs=()
+            for arch in amd64 arm64; do
+              layout=$(printf '%s\n' /tmp/stock-images/"$arch"-* | sort -V | tail -n 1)
+              if [[ ! -f "$layout/index.json" ]]; then
+                echo "Missing OCI image for linux/$arch" >&2
+                exit 1
+              fi
+              layout_ref="ocidir://$layout:latest"
+              digest=$("$regctl" image digest "$layout_ref")
+              layouts+=("$layout_ref")
+              refs+=("${IMAGE_REF%:*}@$digest")
+            done
+
+            for index in "${!layouts[@]}"; do
+              "$regctl" image copy "${layouts[$index]}" "${refs[$index]}"
+            done
+            printf 'export AMD64_IMAGE=%q\nexport ARM64_IMAGE=%q\n' "${refs[@]}" >> "$BASH_ENV"
+      - skip-published-image
+      - run:
+          name: Publish the multi-platform version tag to Docker Hub
+          command: docker buildx imagetools create --tag "$IMAGE_REF" "$AMD64_IMAGE" "$ARM64_IMAGE"
 
   build-web:
     docker:
@@ -63,8 +129,21 @@ workflows:
   build-and-publish:
     jobs:
       - build-image:
+          name: build-image-amd64
+          arch: amd64
+          resource-class: medium
           filters: &build-filters
             branches:
               only: master
+      - build-image:
+          name: build-image-arm64
+          arch: arm64
+          resource-class: arm.medium
+          filters: *build-filters
+      - publish-image:
+          requires:
+            - build-image-amd64
+            - build-image-arm64
+          filters: *build-filters
       - build-web:
           filters: *build-filters

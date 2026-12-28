@@ -118,9 +118,12 @@ async fn sector_etf_top_ten_can_only_create_new_watch_stocks() {
     ]}), "combined").await;
     save(&client, &session, "/api/stocks", json!({"stocks":[
         {"name":"기존","symbol":"C11.NAS","asset_class":"equity","sector":"기타","target_weight":5},
-        {"name":"기업9","asset_class":"equity","sector":"기술"}
+        {"name":"기업9","asset_class":"equity","sector":"기술","target_weight":7}
     ]}), "combined").await;
-    let query = json!({"query":r#"{ strategy { sectors { benchmarkEtfs } }
+    save(&client, &session, "/api/holdings", json!({"holdings":[
+        {"stock_id":2,"market_value":100}
+    ]}), "combined").await;
+    let query = json!({"query":r#"{ strategy { sectors { benchmarkEtfs } } stocks { id symbol }
         sectorEtf(sectorId:1, symbol:"XTEST") {
             asOf rows { symbol etfWeight currentSectorWeight held matchStatus trackedStockId }
         } }"#});
@@ -130,30 +133,47 @@ async fn sector_etf_top_ten_can_only_create_new_watch_stocks() {
     assert_eq!(rows.len(), 10);
     assert_eq!(rows[0]["symbol"], "C12");
     assert_eq!(rows[0]["etfWeight"], 12.0);
-    assert!(rows[0]["currentSectorWeight"].is_null());
+    assert_eq!(rows[0]["matchStatus"], "etf_only");
+    assert_eq!(rows[0]["currentSectorWeight"], 0.0);
     assert_eq!(rows[1]["trackedStockId"], 1);
     assert_eq!(rows[2]["matchStatus"], "unresolved");
-    assert_eq!(rows[3]["matchStatus"], "unresolved");
+    assert_eq!(rows[3]["symbol"], "C9");
+    assert_eq!(rows[3]["matchStatus"], "etf_only");
     assert!(rows[3]["currentSectorWeight"].is_null());
 
     let url = "/api/sectors/1/watchlist";
-    for (symbol, status) in [("C1",Status::BadRequest), ("C9",Status::BadRequest), ("C10",Status::BadRequest),
-        ("C11",Status::Conflict), ("C12",Status::Ok), ("C12",Status::Conflict)] {
+    for (symbol, status) in [("C1",Status::BadRequest), ("C10",Status::BadRequest),
+        ("C11",Status::Conflict), ("C12",Status::Ok), ("C12",Status::Conflict),
+        ("C9",Status::Ok), ("C9",Status::Conflict)] {
         let req = json!({"etf":"XTEST","symbol":symbol});
         assert_eq!(post(&client,&session,url,req,"combined").await.0, status);
     }
     let (_, updated) = post(&client, &session, "/api/graphql", query, "combined").await;
-    assert_eq!(updated["data"]["sectorEtf"]["rows"][0]["held"], false);
+    let rows = &updated["data"]["sectorEtf"]["rows"];
+    assert_eq!(rows[0]["held"], false);
+    assert_eq!(rows[3]["matchStatus"], "matched");
+    assert_eq!(rows[3]["held"], false);
+    assert!(rows[3]["currentSectorWeight"].is_null());
+    let symbols = updated["data"]["stocks"].as_array().unwrap();
+    assert!(symbols.contains(&json!({"id":2,"symbol":null})));
+    assert!(symbols.contains(&json!({"id":4,"symbol":"C9"})));
     let view = dashboard(&client, &session, "combined").await;
-    assert_eq!(view["summary"]["holdingCount"], 0);
-    assert_eq!(view["stocks"].as_array().unwrap().len(), 3);
-    assert_eq!(view["stocks"][0]["name"], "기존");
-    assert_eq!(view["stocks"][0]["targetWeight"], 5.0);
-    assert_eq!(view["stocks"][0]["sector"], "기타");
-    assert_eq!(view["stocks"][1]["name"], "기업9");
-    assert_eq!(view["stocks"][2]["name"], "기업12");
-    assert_eq!(view["stocks"][2]["sector"], "기술");
-    assert!(view["stocks"][2]["targetWeight"].is_null());
+    assert_eq!(view["summary"]["holdingCount"], 1);
+    assert_eq!(view["holdings"][0]["stockId"], 2);
+    let mut stocks: Vec<_> = view["stocks"].as_array().unwrap().iter().collect();
+    stocks.sort_by_key(|stock| stock["id"].as_i64());
+    assert_eq!(stocks.len(), 4);
+    assert_eq!(stocks[0]["name"], "기존");
+    assert_eq!(stocks[0]["targetWeight"], 5.0);
+    assert_eq!(stocks[0]["sector"], "기타");
+    assert_eq!(stocks[1]["name"], "기업9");
+    assert_eq!(stocks[1]["targetWeight"], 7.0);
+    assert_eq!(stocks[2]["name"], "기업12");
+    assert_eq!(stocks[2]["sector"], "기술");
+    assert!(stocks[2]["targetWeight"].is_null());
+    assert_eq!(stocks[3]["name"], "기업9");
+    assert_eq!(stocks[3]["sector"], "기술");
+    assert!(stocks[3]["targetWeight"].is_null());
 }
 
 #[tokio::test]

@@ -170,7 +170,7 @@ curl -s -G -b cookies.txt http://127.0.0.1:8000/api/graphql \
 - `holding`은 [시총 비교](#sectormarketcaps)와 같은 필드를 사용합니다. ETF 비교에서는 이 섹터에 속한 모든 종목을 대상으로 전체 보유액 합계 대비 배정 전 비중(`holding.fullWeight`)과 배정액 합계 대비 배정 후 비중(`currentSectorWeight`)을 계산합니다. 전체 보유액이 0인 종목은 `holding.allocationPct`가 null입니다. 식별할 수 없는 ETF 구성종목은 `holding`이 null입니다.
 - `etfWeight`는 ETF 전체에서 차지하는 비중입니다. 보유 비중과 ETF 비중 모두 상위 10개 합계로 다시 나누지 않습니다. `currentDiffPp`는 배정 후 비중에서, `fullDiffPp`는 배정 전 비중에서 ETF 비중을 뺀 값입니다.
 - `matchStatus`는 `matched`(섹터 내 보유 또는 관심), `etf_only`(해당 섹터에 없음), `unresolved`(식별 불가)입니다. 등록된 다른 종목의 ID는 `trackedStockId`에 표시합니다. 섹터 평가액이 없거나 종목을 식별할 수 없으면 현재 비중과 차이가 null입니다.
-- `matchStatus`가 `etf_only`이고 `trackedStockId`가 없을 때 편집 권한이 있으면 [관심종목 추가 API](../server/README.md#52-라우트)를 사용할 수 있습니다.
+- `matchStatus`가 `etf_only`이고 `trackedStockId`가 없을 때 편집 권한이 있으면 [관심종목 추가 API](../server/README.md#52-라우트)를 사용할 수 있습니다. ETF 티커가 유효하고 원장에 이름만 같은 무티커 종목이 있으면 등록할 수 있으며, 해당 보유 비중과 차이는 티커가 확인될 때까지 null입니다.
 
 ## 4. 주요 타입
 

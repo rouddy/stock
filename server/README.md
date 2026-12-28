@@ -286,6 +286,8 @@ flowchart LR
 | `POST` | `/api/allocation/asset-classes` | `save_asset_classes` | 대분류(자산군) 추가·수정·삭제 일괄 저장 |
 | `POST` | `/api/allocation/sectors` | `save_sectors` | 섹터와 벤치마크 추가·수정·삭제 일괄 저장 |
 | `POST` | `/api/sectors/<id>/watchlist` | `watch_etf_stock` | 해당 섹터의 벤치마크 상위 종목을 관심종목으로 추가 |
+| `GET` | `/api/stocks/search?query={query}` | `search_stocks` | 종목명·코드로 검색해 현재 화면 기준 등록 여부와 함께 반환 |
+| `POST` | `/api/stocks/watchlist` | `watch_stock` | 검색 결과의 `code`를 받아 내 원장에 모니터링 종목 등록 |
 | `POST` | `/api/allocation/stocks` | `save_stocks_allocation` | 종목별 대분류·섹터 기여 비중·목표 비중 일괄 저장 |
 | `GET` | `/api/admin/stocks` | `admin_stocks` | 관리자 본인 원장의 종목 원본과 연결 상태 조회 |
 | `POST` | `/api/admin/stocks/ticker-quote` | `admin_ticker_quote` | 네이버 종목명·현재가 확인 |

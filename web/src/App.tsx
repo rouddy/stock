@@ -242,7 +242,7 @@ function PortfolioScreen({ session, view, setView, refresh }: {
               data.holdings && <>
                 <HoldingsTable key={accountFilter} holdings={data.holdings} accounts={s.accounts}
                   total={s.totalValue} initialAccount={accountFilter ?? ''} />
-                <MonitoredStocksCard stocks={data.stocks} />
+                <MonitoredStocksCard stocks={data.stocks} view={view} onSaved={load} />
               </>
             ) : s.holdingCount === 0 && s.stockCount === 0 ? (
               <div className="card empty-state">
