@@ -13,7 +13,7 @@ use reqwest::Url;
 use crate::db_merge;
 mod stock_master;
 
-pub(crate) const SQLITE_VERSION: i64 = 21;
+pub(crate) const SQLITE_VERSION: i64 = 22;
 use sea_orm::sqlx::sqlite::SqliteJournalMode;
 use sea_orm::{
     ConnectOptions, ConnectionTrait, Database, DatabaseConnection, DbBackend, DbErr, RuntimeErr,
@@ -238,6 +238,10 @@ async fn migrate_mysql(db: &DatabaseConnection, target: &DatabaseTarget) -> Resu
         }
         txn.commit().await?;
     }
+    if version < 16 {
+        db.execute_unprepared(include_str!("../migrations/mysql/016_stock_events.sql")).await?;
+        db.execute_unprepared("INSERT IGNORE INTO schema_migrations VALUES (16)").await?;
+    }
     Ok(())
 }
 
@@ -382,6 +386,10 @@ async fn migrate_sqlite(db: &DatabaseConnection, target: &DatabaseTarget) -> Res
         txn.execute_unprepared(include_str!("../migrations/021_alias_events.sql")).await?;
         backfill_alias_events(&txn).await?;
         txn.execute_unprepared("PRAGMA user_version = 21").await?;
+    }
+    if version < 22 {
+        txn.execute_unprepared(include_str!("../migrations/022_stock_events.sql")).await?;
+        txn.execute_unprepared("PRAGMA user_version = 22").await?;
     }
     txn.commit().await?;
     Ok(())

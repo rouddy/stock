@@ -18,6 +18,7 @@ use crate::{
 
 mod catalog;
 mod personal;
+mod recheck;
 
 pub(super) fn routes() -> Vec<Route> {
     let mut all = routes![
@@ -29,6 +30,7 @@ pub(super) fn routes() -> Vec<Route> {
     ];
     all.extend(catalog::routes());
     all.extend(personal::routes());
+    all.extend(recheck::routes());
     all
 }
 
@@ -352,7 +354,7 @@ async fn edit_stock<'a>(
         updated_at: Set(ops::now()),
         ..Default::default()
     };
-    match apply(current, stocks)? {
+    let (action, detail) = match apply(current, stocks)? {
         Change::Link(input) => {
             let parent = input.parent_id;
             let copy = input.copy_sectors || input.copy_target || input.copy_note;
@@ -376,10 +378,18 @@ async fn edit_stock<'a>(
                 stock_catalog::publish_alias(&txn.conn,broker,&current.name,master_id,"admin").await.map_err(auth::internal)?;
             }
             edit.update(&txn.conn).await.map_err(auth::internal)?;
+            let mut detail = format!("대표 ID {} → {}", current.parent_id.map_or("없음".into(),|id| id.to_string()), parent.map_or("없음".into(),|id| id.to_string()));
+            if copy {
+                let labels = [(input.copy_sectors,"섹터"),(input.copy_target,"목표"),(input.copy_note,"메모")].into_iter()
+                    .filter_map(|(copy,label)| copy.then_some(label)).collect::<Vec<_>>().join("·");
+                detail.push_str(&format!(" · {labels} 복사 · {}",input.reason.as_deref().unwrap_or_default().trim()));
+            }
+            (if parent.is_some() { "대표 연결" } else { "연결 해제" },detail)
         }
         Change::Display(display) => {
             stock_catalog::save(&txn, Some(id), edit, &current.name, current.symbol.as_deref(), display)
                 .await.map_err(auth::internal)?;
+            ("표시명 변경",display.unwrap_or("원본명 사용").to_string())
         }
         Change::Ticker(quote) => {
             let master_id = stock_catalog::master(&txn.conn, &quote.name, &quote.symbol, quote.exchange.as_deref())
@@ -391,8 +401,10 @@ async fn edit_stock<'a>(
             if let Some(broker) = editor.share_broker {
                 stock_catalog::publish_alias(&txn.conn,broker,&current.name,master_id,"admin").await.map_err(auth::internal)?;
             }
+            ("티커 변경",format!("{} → {}",current.symbol.as_deref().unwrap_or("없음"),quote.symbol))
         }
-    }
+    };
+    crate::stock_mappings::event(&txn, id, &current.name, action, &detail).await.map_err(auth::internal)?;
     txn.commit().await.map_err(auth::internal)
 }
 
