@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState, type FormEvent } from 'react'
 import { api, type AssetClassConfig, type ManagedStock, type TickerQuote } from '../api'
-import { StockLookup, StockPositions } from './StockResolution'
+import { StockLookup, StockPositions, LinkSettings, defaultChoices } from './StockResolution'
 import { fmtNum } from '../format'
 
 type Mode = 'ticker' | 'parent' | 'name'
@@ -28,6 +28,7 @@ export function StockTickers({ active, assetClasses, onDirtyChange, onBusyChange
   const [search, setSearch] = useState('')
   const [filter, setFilter] = useState('all')
   const [edit, setEdit] = useState<Edit | null>(null)
+  const [choices, setChoices] = useState(defaultChoices)
   const [draft, setDraft] = useState('')
   const [quote, setQuote] = useState<TickerQuote | null>(null)
   const [pending, setPending] = useState<'check' | 'save' | null>(null)
@@ -37,6 +38,7 @@ export function StockTickers({ active, assetClasses, onDirtyChange, onBusyChange
   const [loading, setLoading] = useState(true)
   const [revision, setRevision] = useState(0)
   const value = edit?.mode === 'ticker' ? draft.trim().toUpperCase() : draft.trim()
+  const copy = choices.copy_sectors || choices.copy_target || choices.copy_note
   const dirty = edit != null && value !== originalValue(edit)
 
   useEffect(() => {
@@ -93,6 +95,7 @@ export function StockTickers({ active, assetClasses, onDirtyChange, onBusyChange
 
   function open(next: Edit | null, initial?: string) {
     focusId.current = null
+    setChoices(defaultChoices)
     setEdit(next)
     setDraft(initial ?? (next ? originalValue(next) : ''))
     setQuote(null)
@@ -106,6 +109,7 @@ export function StockTickers({ active, assetClasses, onDirtyChange, onBusyChange
   }
 
   function change(next: string) {
+    setChoices(defaultChoices)
     setDraft(next)
     setQuote(null)
     setError('')
@@ -155,7 +159,7 @@ export function StockTickers({ active, assetClasses, onDirtyChange, onBusyChange
       let updated: ManagedStock
       let feedback: string
       if (mode === 'parent') {
-        const result = await api.saveStockParent(stock, selectedParent ?? null)
+        const result = await api.saveStockParent(stock, selectedParent ?? null, choices)
         updated = { ...stock, ...result }
         feedback = selectedParent
           ? `${stock.name} → ${label(selectedParent)} (${selectedParent.symbol}) 연결을 저장했습니다.`
@@ -204,7 +208,7 @@ export function StockTickers({ active, assetClasses, onDirtyChange, onBusyChange
       <strong>{edit.stock.name} · 종목 ID {edit.stock.id}{edit.stock.symbol && ` · ${edit.stock.symbol}`}</strong>
       <StockPositions stock={edit.stock} busy={busy} onSplit={account => void split(edit.stock, account)} />
       {edit.mode === 'parent' ? <>
-        <p className="card-sub">계좌별 잔고는 유지하며 대표 종목의 표시명·티커·자산군·섹터·목표 비중을 적용합니다. 연결을 해제하면 원래 분류로 돌아갑니다.</p>
+        <p className="card-sub">계좌별 잔고는 유지하며 기본으로 대표의 표시명·티커·배분을 적용합니다. 해제하면 원본은 원래 분류로 돌아갑니다.</p>
         <div className="ticker-tools">
           <label htmlFor="managed-parent">대표 종목</label>
           <select id="managed-parent" className="cell-select" autoFocus value={draft} onChange={event => change(event.target.value)} disabled={busy}>
@@ -212,6 +216,9 @@ export function StockTickers({ active, assetClasses, onDirtyChange, onBusyChange
             {parents.map(s => <option value={s.id} key={s.id}>{s.symbol} · {label(s)} · ID {s.id}</option>)}
           </select>
         </div>
+        {selectedParent && <LinkSettings source={edit.stock} target={selectedParent} busy={busy}
+          linked={linked.filter(s => s.parent_id === selectedParent.id && s.id !== edit.stock.id)}
+          choices={choices} onChange={setChoices} />}
         {!parents.length && <p className="card-sub">같은 종목이 없다면 이 원본에 티커를 등록하세요.</p>}
       </> : edit.mode === 'name' ? <>
         <p className="card-sub">표시명은 내 원장에 저장됩니다. 입력란을 비우면 가져오기에 쓰는 원본명을 표시합니다.</p>
@@ -244,7 +251,7 @@ export function StockTickers({ active, assetClasses, onDirtyChange, onBusyChange
       {edit.mode !== 'name' && value && <p className="card-sub">이 원본명의 연결 정보는 내 원장에만 저장됩니다.</p>}
       {children && children.length > 0 && <p className="card-sub">함께 변경되는 원본 {fmtNum(children.length)}건 · {children.map(s => s.name).join(', ')}</p>}
       <div className="ticker-tools">
-        <button type="submit" className="button primary" disabled={busy || !dirty || (checking && !value) || !!duplicate}>
+        <button type="submit" className="button primary" disabled={busy || !dirty || (checking && !value) || !!duplicate || (copy && !choices.reason.trim())}>
           {pending === 'check' ? '조회 중…' : pending === 'save' ? '저장 중…' : checking ? '네이버 시세 확인'
             : edit.mode === 'ticker' ? '티커 저장' : edit.mode === 'name' ? '표시명 저장'
               : edit.stock.parent_id != null && !value ? '연결 해제' : '연결 저장'}

@@ -1729,3 +1729,7 @@ tr.row-unclassified td:first-child {
 }
 .resolution-results .ticker-tools { padding: 6px 0; border-top: 1px solid var(--grid); }
 .resolution-results button { margin-left: auto; }
+.link-settings { min-width: 500px; table-layout: fixed; }
+.link-settings th:first-child { width: 72px; }
+.link-settings th:last-child { width: 108px; }
+table.link-settings th { white-space: normal; }
