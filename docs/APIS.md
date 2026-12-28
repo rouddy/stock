@@ -148,6 +148,7 @@ KB 잔고 요청은 설정에 저장한 계좌번호를 공급자에게 전달�
 | `POST` | `/api/stocks` | 관리·모니터링 종목 등록·수정 |
 | `DELETE` | `/api/stocks`, `/api/stocks/<id>` | `ids` 목록 또는 경로의 ID로 보유 잔고가 없는 종목 삭제 |
 | `GET` | `/api/me/stocks` | 내 원장의 원본·계좌별 유효 잔고·배분·메모 및 변경 확인용 `revision` 조회. 가족 합산 보기에서도 본인 원장으로 한정 |
+| `GET`, `POST` | `/api/me/stocks/recheck` | 내 미확인 보유 주식과 연결 후보·보류 사유 및 최근 정정 이력 100건. 선택한 `[{id,revision}]`을 다시 검증한 뒤 한 번에 적용. 대표가 있으면 대표 설정을 유지 |
 | `POST` | `/api/me/stocks/ticker-quote`, `/api/me/stocks/<id>/ticker`, `/api/me/stocks/<id>/parent`, `/api/me/stocks/<id>/display-name` | 네이버 시세 확인 및 개인 정정. 쓰기는 아래 관리자용 입력에 `expected_revision`을 추가. 변경된 잔고는 409 |
 | `POST` | `/api/me/stocks/<id>/split` | `account_id` 및 `expected_revision`으로 미확인 원본에서 한 계좌만 분리. 목표는 기존 종목에만 남긴다 |
 | `POST` | `/api/me/stocks/<id>/parent` | 대표를 지정하면 `expected_target_revision`도 전달. `copy_sectors`, `copy_target`, `copy_note`는 기본 거짓이며 선택 시 `reason` 필수. 연결을 해제해도 복사한 대표 설정은 유지 |

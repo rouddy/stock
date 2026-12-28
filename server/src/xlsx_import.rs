@@ -1642,6 +1642,7 @@ pub async fn apply_snapshot(
 
             let stored_stock_id = existing_match.filter(|old| effective_id(old.stock_id) == stock_id)
                 .map_or(stock_id, |old| old.stock_id);
+            let matched = known_stocks.iter().find(|s| s.id == root_id);
             if known_stocks.iter().any(|s| s.id == stored_stock_id && s.asset_class == EQUITY) {
                 let status = match decision.evidence {
                     "file_code" | "broker_code" | "manual" | "account" => "confirmed",
@@ -1652,9 +1653,9 @@ pub async fn apply_snapshot(
                 crate::stock_mappings::record(db, crate::stock_mappings::Observation {
                     account_id, stock_id: stored_stock_id, currency: &h.currency, name: h.name.trim(),
                     symbol: supplied_symbol.as_deref(), api: api_provider.is_some(), status, evidence: decision.evidence,
+                    matched_symbol: matched.and_then(|s| s.symbol.as_deref()), conflict: decision.conflict.as_deref(),
                 }, &ts).await?;
             }
-            let matched = known_stocks.iter().find(|s| s.id == root_id);
             changes.push(preview::Change {
                 action: if existing_match.is_some() { "update" } else { "insert" },
                 name: h.name.clone(), file_symbol: supplied_symbol,

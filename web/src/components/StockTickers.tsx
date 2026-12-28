@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState, type FormEvent } from 'react'
 import { api, type AssetClassConfig, type ManagedStock, type TickerQuote } from '../api'
 import { StockLookup, StockPositions, LinkSettings, defaultChoices } from './StockResolution'
+import { StockRecheck } from './StockRecheck'
 import { fmtNum } from '../format'
 
 type Mode = 'ticker' | 'parent' | 'name'
@@ -209,6 +210,14 @@ export function StockTickers({ active, systemAdmin, assetClasses, onDirtyChange,
         setRevision(current => current + 1)
       }}>목록 새로고침</button>
     </div>
+    {active && !edit && <StockRecheck key={revision} byId={byId} disabled={busy || !!listError}
+      onLink={(stock, target) => open({ stock, mode: target ? 'parent' : 'ticker' }, target?.id.toString())}
+      onBusy={saving => setPending(saving ? 'save' : null)}
+      onApplied={async count => {
+        setMessage(`재검사에서 선택한 ${count}개 원본을 반영했습니다.`)
+        setRevision(current => current + 1)
+        await onSaved()
+      }} />}
     {edit && <form key={`${edit.stock.id}-${edit.mode}`} className="ticker-editor" onSubmit={submit}>
       <strong>{edit.stock.name} · 종목 ID {edit.stock.id}{edit.stock.symbol && ` · ${edit.stock.symbol}`}</strong>
       <StockPositions stock={edit.stock} busy={busy} onSplit={account => void split(edit.stock, account)} />

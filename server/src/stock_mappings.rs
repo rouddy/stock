@@ -22,6 +22,8 @@ pub struct Observation<'a> {
     pub api: bool,
     pub status: &'a str,
     pub evidence: &'a str,
+    pub matched_symbol: Option<&'a str>,
+    pub conflict: Option<&'a str>,
 }
 
 pub async fn record(db: &Transaction, row: Observation<'_>, now: &str) -> Result<()> {
@@ -35,6 +37,42 @@ pub async fn record(db: &Transaction, row: Observation<'_>, now: &str) -> Result
         .filter(Column::RawSymbol.eq(symbol))
         .one(&db.conn)
         .await?;
+    if old
+        .as_ref()
+        .is_none_or(|r| r.status != row.status && r.status != "blocked" && r.evidence != "manual")
+    {
+        let reason = match row.evidence {
+            "broker_code" => "증권사 코드",
+            "file_code" => "파일 코드",
+            "alias" => "공유 별칭",
+            "account" => "계좌 확인",
+            "rule" => "종목 규칙",
+            "manual" => "직접 확인",
+            "name" => "종목명 일치",
+            "unlink" => "해제 유지",
+            "needs_link" => "대표 연결 필요",
+            _ => "원본 보존",
+        };
+        let detail = format!(
+            "계좌 ID {} · {} · {} · {}",
+            row.account_id,
+            row.currency,
+            row.conflict.unwrap_or(reason),
+            row.matched_symbol.or(row.symbol).unwrap_or("미확인")
+        );
+        event(
+            db,
+            row.stock_id,
+            row.name,
+            if row.conflict.is_some() {
+                "충돌 보류"
+            } else {
+                "가져오기"
+            },
+            &detail,
+        )
+        .await?;
+    }
     let mut item = ActiveModel {
         last_seen_at: Set(now.to_owned()),
         ..Default::default()
@@ -94,5 +132,18 @@ pub async fn decide(db: &Transaction, stock_id: i64, confirmed: bool) -> Result<
             ],
         ))
         .await?;
+    Ok(())
+}
+
+pub(crate) async fn event(
+    db: &Transaction,
+    id: i64,
+    name: &str,
+    action: &str,
+    detail: &str,
+) -> Result<()> {
+    db.conn.execute_raw(sql(&db.conn,
+        "INSERT INTO portfolio_stock_events(portfolio_id,stock_id,name,action,detail,changed_at) VALUES (?,?,?,?,?,?)",
+        [db.id.into(),id.into(),name.into(),action.into(),detail.into(),crate::ops::now().into()])).await?;
     Ok(())
 }

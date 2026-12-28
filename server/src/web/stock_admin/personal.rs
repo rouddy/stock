@@ -13,7 +13,7 @@ pub(super) fn routes() -> Vec<Route> {
     ]
 }
 
-fn revision(p: &Portfolio, stock: &Stock) -> Result<String, auth::HttpError> {
+pub(super) fn revision(p: &Portfolio, stock: &Stock) -> anyhow::Result<String> {
     let holdings: Vec<_> = p
         .holdings
         .iter()
@@ -24,7 +24,6 @@ fn revision(p: &Portfolio, stock: &Stock) -> Result<String, auth::HttpError> {
         holdings,
         model::named_sector_allocations(&stock.sector_weights, &p.sectors),
     ))
-    .map_err(auth::internal)
 }
 
 pub(super) fn current<'a>(
@@ -41,7 +40,7 @@ pub(super) fn current<'a>(
             "내 원장에서 종목을 찾을 수 없습니다".into(),
         ))?;
     if let Some(expected) = expected
-        && revision(p, stock)? != expected
+        && revision(p, stock).map_err(auth::internal)? != expected
     {
         return Err((
             Status::Conflict,
@@ -83,7 +82,7 @@ pub(super) async fn list(user: &auth::User, db: &DatabaseConnection) -> JsonApiR
             "symbol_key": stock.symbol.as_deref().map(research::canonical_symbol),
             "parent_id": stock.parent_id, "display_name": stock.display_name,
             "sector_allocations": model::named_sector_allocations(&stock.sector_weights, &p.sectors),
-            "target_weight": stock.target_weight, "note": stock.note, "positions": positions, "revision": revision(&p, stock)?,
+            "target_weight": stock.target_weight, "note": stock.note, "positions": positions, "revision": revision(&p, stock).map_err(auth::internal)?,
         }));
     }
     to_json_response(&rows)
@@ -219,6 +218,15 @@ async fn split(
             .await
             .map_err(auth::internal)?;
     }
+    crate::stock_mappings::event(
+        &txn,
+        id,
+        &source.name,
+        "계좌 분리",
+        &format!("계좌 ID {} → 원본 ID {new_id}", input.account_id),
+    )
+    .await
+    .map_err(auth::internal)?;
     txn.commit().await.map_err(auth::internal)?;
     to_json_response(&json!({"id":new_id}))
 }

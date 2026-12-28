@@ -635,6 +635,19 @@ export interface ManagedStock {
   asset_class: string
 }
 
+export interface StockReview {
+  rows: {
+    id: number
+    revision: string
+    source_revision: string
+    target_revision: string | null
+    symbol: string | null
+    target_id: number | null
+    reason: string
+  }[]
+  history: { stock_id: number; name: string; action: string; detail: string; changed_at: string }[]
+}
+
 export interface StockMaster {
   id: number
   name: string
@@ -813,6 +826,9 @@ export const api = {
     requestJson<{ id: number; name: string }>('POST', '/api/stocks/watchlist', { code }, view),
   upsertStocks: (stocks: StockUpsertPayload[]) =>
     requestJson<UpsertStocksResult>('POST', '/api/stocks', { stocks }),
+  recheckStocks: () => requestJson<StockReview>('GET', '/api/me/stocks/recheck'),
+  applyRecheck: (items: { id: number; revision: string }[]) =>
+    requestJson<{ applied: number[] }>('POST', '/api/me/stocks/recheck', items),
   managedStocks: () => requestJson<ManagedStock[]>('GET', '/api/me/stocks'),
   stockCatalog: (signal: AbortSignal) =>
     requestJson<StockCatalog>('GET', '/api/admin/stock-catalog', undefined, undefined, signal),
