@@ -28,6 +28,7 @@ mod research;
 mod seed;
 mod strategy_templates;
 mod stock_catalog;
+mod stock_listings;
 mod stock_mappings;
 mod summary;
 mod web;

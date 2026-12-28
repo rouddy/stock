@@ -9,11 +9,12 @@ use super::{JsonApiResult, begin_user_write, to_json_response};
 use crate::{
     auth::{HttpError, SystemAdmin, internal},
     research::canonical_symbol,
+    stock_listings,
     stock_catalog::{alias_event, sql},
 };
 
 pub(super) fn routes() -> Vec<Route> {
-    routes![catalog, update_master, delete_master, create_alias, update_alias, delete_alias]
+    routes![catalog, create_master, update_master, delete_master, create_alias, update_alias, delete_alias]
 }
 
 #[derive(Serialize, Deserialize, FromQueryResult, PartialEq)]
@@ -56,6 +57,8 @@ struct Catalog {
     masters: Vec<MasterRow>,
     aliases: Vec<AliasRow>,
     events: Vec<AliasEvent>,
+    listings: Vec<stock_listings::Listing>,
+    usage: std::collections::BTreeMap<i64,i64>,
 }
 
 #[derive(Serialize, FromQueryResult)]
@@ -102,8 +105,13 @@ async fn catalog(_admin: SystemAdmin, db: &State<DatabaseConnection>) -> JsonApi
     let events = AliasEvent::find_by_statement(sql(&txn,
         "SELECT broker,alias_name,stock_master_id,symbol,action,source,changed_at
          FROM stock_alias_events ORDER BY id DESC LIMIT 100",[])).all(&txn).await.map_err(internal)?;
+    let usage = txn.query_all_raw(sql(&txn,"SELECT stock_master_id,COUNT(*) AS n FROM portfolio_stocks
+        WHERE stock_master_id IS NOT NULL GROUP BY stock_master_id",[])).await.map_err(internal)?
+        .into_iter().map(|row| Ok((row.try_get("", "stock_master_id")?,row.try_get("", "n")?)))
+        .collect::<Result<_,DbErr>>().map_err(internal)?;
+    let listings = stock_listings::history(&txn).await.map_err(internal)?;
     txn.commit().await.map_err(internal)?;
-    to_json_response(&Catalog { masters, aliases, events })
+    to_json_response(&Catalog { masters, aliases, events, listings, usage })
 }
 
 #[derive(Deserialize)]
@@ -154,6 +162,56 @@ async fn current_master(txn: &DatabaseTransaction, id: i64, expected: &Master) -
         .ok_or_else(stale)
 }
 
+async fn check_symbol(txn:&DatabaseTransaction, symbol:&str, except:i64) -> Result<(), HttpError> {
+    if symbol.is_empty() || symbol.len()>255 || !symbol.split('.').all(|p|!p.is_empty() && p.bytes().all(|c|c.is_ascii_alphanumeric())) {
+        return Err((Status::BadRequest, "올바른 종목 티커를 입력하세요".into()));
+    }
+    let others = txn.query_all_raw(sql(txn, "SELECT symbol FROM stock_master WHERE id<>?", [except.into()]))
+        .await.map_err(internal)?;
+    for other in others {
+        let code: String = other.try_get("", "symbol").map_err(internal)?;
+        if canonical_symbol(&code) == symbol {
+            return Err((Status::Conflict, format!("{code} 티커는 다른 공통 종목에서 사용 중입니다")));
+        }
+    }
+    Ok(())
+}
+
+fn market(symbol:&str,exchange:Option<&str>) -> Result<Option<String>,HttpError> {
+    let hint=crate::stock_catalog::exchange_hint(&symbol.to_ascii_uppercase());
+    if stock_listings::different_market(hint,exchange) {
+        return Err((Status::BadRequest,"티커 접미사와 거래소가 일치하지 않습니다".into()));
+    }
+    Ok(exchange.or(hint).map(str::to_owned))
+}
+
+#[derive(Deserialize)]
+struct NewMaster {
+    value: Master,
+    #[serde(default)]
+    confirm_reuse: bool,
+}
+
+#[post("/admin/stock-masters/create",format="json",data="<input>")]
+async fn create_master(admin:SystemAdmin, db:&State<DatabaseConnection>,input:Json<NewMaster>)->Result<Status,HttpError>{
+    let txn = begin_user_write(db, &admin.0).await?.conn;
+    let name=field(&input.value.name,"표준명",true)?;
+    let symbol=field(&input.value.symbol,"티커",true)?;
+    let key=canonical_symbol(&symbol);
+    check_symbol(&txn,&key,-1).await?;
+    let exchange=field(input.value.exchange.as_deref().unwrap_or(""),"거래소",true)?;
+    let exchange=market(&symbol,Some(&exchange))?;
+    if !input.confirm_reuse && stock_listings::conflict(&txn,&symbol,exchange.as_deref(),true).await.map_err(internal)?.is_some() {
+        return Err((Status::Conflict,"과거에 쓰던 코드입니다. 다른 상장 종목으로 재사용하는지 확인하세요".into()));
+    }
+    txn.execute_raw(sql(&txn,"INSERT INTO stock_master(name,symbol,exchange) VALUES (?,?,?)",
+        [name.into(),key.as_str().into(),exchange.into()])).await.map_err(write_error)?;
+    let row = txn.query_one_raw(sql(&txn,"SELECT id FROM stock_master WHERE symbol=?",[key.into()])).await.map_err(internal)?.ok_or_else(stale)?;
+    stock_listings::start(&txn,row.try_get("","id").map_err(internal)?,"admin").await.map_err(internal)?;
+    txn.commit().await.map_err(write_error)?;
+    Ok(Status::NoContent)
+}
+
 #[post("/admin/stock-masters/<id>", format = "json", data = "<body>")]
 async fn update_master(
     admin: SystemAdmin,
@@ -169,28 +227,22 @@ async fn update_master(
     let txn = begin_user_write(db, &admin.0).await?.conn;
     current_master(&txn, id, &expected).await?;
     // 이관 시 별도 행으로 보존한 접미사는 다른 필드만 수정할 때 그대로 둔다.
-    if symbol != expected.symbol {
-        symbol = canonical_symbol(&symbol);
-        if !symbol
-            .split('.')
-            .all(|part| !part.is_empty() && part.bytes().all(|c| c.is_ascii_alphanumeric()))
-        {
-            return Err((Status::BadRequest, "올바른 종목 티커를 입력하세요".into()));
+    let exchange = if symbol != expected.symbol {
+        let key=canonical_symbol(&symbol);
+        check_symbol(&txn,&key,id).await?;
+        if txn.query_one_raw(sql(&txn,"SELECT 1 FROM stock_listings WHERE code_key=? AND valid_to IS NOT NULL
+            AND (stock_master_id IS NULL OR stock_master_id<>?) LIMIT 1",[key.as_str().into(), id.into()]))
+            .await.map_err(internal)?.is_some() {
+            return Err((Status::Conflict,"다른 종목의 과거 코드는 공통 종목 추가에서 재사용 여부를 확인하세요".into()));
         }
-        let others = txn
-            .query_all_raw(sql(&txn, "SELECT symbol FROM stock_master WHERE id<>?", [id.into()]))
-            .await
-            .map_err(internal)?;
-        for other in others {
-            let code: String = other.try_get("", "symbol").map_err(internal)?;
-            if canonical_symbol(&code) == symbol {
-                return Err((
-                    Status::Conflict,
-                    format!("{code} 티커는 다른 공통 종목에서 사용 중입니다"),
-                ));
-            }
-        }
+        let resolved=market(&symbol,exchange.as_deref())?;
+        symbol=key;
+        resolved
+    } else { exchange };
+    if name != expected.name {
+        stock_listings::preserve_names(&txn,id,&expected.name).await.map_err(internal)?;
     }
+    stock_listings::close(&txn,id).await.map_err(internal)?;
     txn.execute_raw(sql(
         &txn,
         "UPDATE stock_master SET name=?,symbol=?,exchange=? WHERE id=?",
@@ -198,6 +250,7 @@ async fn update_master(
     ))
     .await
     .map_err(write_error)?;
+    stock_listings::start(&txn,id,"admin").await.map_err(internal)?;
     txn.commit().await.map_err(write_error)?;
     Ok(Status::NoContent)
 }
@@ -228,6 +281,7 @@ async fn delete_master(
     {
         return Err((Status::Conflict, "연결된 별칭을 먼저 변경하거나 삭제하세요".into()));
     }
+    stock_listings::close(&txn,id).await.map_err(internal)?;
     txn.execute_raw(sql(&txn, "DELETE FROM stock_master WHERE id=?", [id.into()]))
         .await
         .map_err(write_error)?;
