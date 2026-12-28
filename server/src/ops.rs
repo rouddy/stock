@@ -441,30 +441,48 @@ pub async fn watch_etf_stock(
     let sector = model::load_sectors(&txn).await?.into_iter()
         .find(|s| s.id == sector_id && s.benchmark_etfs.iter().any(|code| code == etf))
         .context("벤치마크 설정이 변경되었습니다. 새로고침하세요")?;
-    // ETF 외부 조회와 쓰기 사이에 다른 요청이 먼저 등록했을 수 있다.
+    let id = add_watch_stock_in_txn(&txn, symbol, name, Some(sector.id)).await?
+        .context("이미 등록된 종목입니다. 기존 분류와 목표를 유지했습니다")?;
+    txn.commit().await?;
+    Ok(id)
+}
+
+pub async fn add_watch_stock(db: &PortfolioDb, symbol: &str, name: &str) -> Result<Option<i64>> {
+    let txn = db.begin_write().await?;
+    let id = add_watch_stock_in_txn(&txn, symbol, name, None).await?;
+    txn.commit().await?;
+    Ok(id)
+}
+
+async fn add_watch_stock_in_txn(
+    db: &PortfolioDb<DatabaseTransaction>,
+    symbol: &str,
+    name: &str,
+    sector_id: Option<i64>,
+) -> Result<Option<i64>> {
+    // 시세 조회 이후 다른 요청에서 먼저 등록했는지 쓰기 트랜잭션에서 확인한다.
     let key = crate::research::canonical_symbol(symbol);
-    if let Some(existing) = model::load_stocks(&txn).await?.into_iter().find(|s| {
+    if let Some(existing) = model::load_stocks(db).await?.into_iter().find(|s| {
         s.symbol.as_deref().is_some_and(|ticker| crate::research::canonical_symbol(ticker) == key)
     }) {
         if !existing.family_only {
-            bail!("이미 등록된 종목입니다. 기존 분류와 목표를 유지했습니다");
+            return Ok(None);
         }
         stock::ActiveModel {
-            portfolio_id: Set(txn.id),
+            portfolio_id: Set(db.id),
             id: Set(existing.id),
             family_only: Set(false),
             updated_at: Set(now()),
             ..Default::default()
-        }.update(&txn.conn).await?;
-        txn.commit().await?;
-        return Ok(existing.id);
+        }.update(&db.conn).await?;
+        return Ok(Some(existing.id));
     }
     // 같은 이름의 티커 없는 원본 행과 잔고는 사용자가 연결하기 전까지 그대로 보존한다.
     let name = non_empty("name", name)?;
-    let id = txn.next_id(LocalId::Stock).await?;
+    let id = db.next_id(LocalId::Stock).await?;
     let ts = now();
     stock::ActiveModel {
-        portfolio_id: Set(txn.id),
+        portfolio_id: Set(db.id),
         id: Set(id),
         name: Set(name),
         symbol: Set(Some(symbol.into())),
@@ -472,10 +490,11 @@ pub async fn watch_etf_stock(
         created_at: Set(ts.clone()),
         updated_at: Set(ts),
         ..Default::default()
-    }.insert(&txn.conn).await?;
-    replace_stock_sectors(&txn, id, &SectorWeights::from([(sector.id, 100.0)])).await?;
-    txn.commit().await?;
-    Ok(id)
+    }.insert(&db.conn).await?;
+    if let Some(sector_id) = sector_id {
+        replace_stock_sectors(db, id, &SectorWeights::from([(sector_id, 100.0)])).await?;
+    }
+    Ok(Some(id))
 }
 
 /// 종목을 삭제한다. 연결된 보유 잔고가 0일 때만 성공한다(보유 주식이 남아 있으면 거부).
@@ -2252,6 +2271,30 @@ mod tests {
         assert_eq!(changes[0].from_sector, None);
         assert_eq!(changes[0].to_sector.as_deref(), Some("AI"));
         assert_eq!(changes[0].reason, "초기 분류");
+    }
+
+    #[tokio::test]
+    async fn manual_watch_preserves_tickerless_stock_and_rejects_duplicate_tickers() {
+        let tmp = TempDb::new().await;
+        let source = upsert_stocks(&tmp.db, vec![StockInput {
+            name: Some("엔비디아".into()),
+            asset_class: Some(EQUITY.into()),
+            target_weight: Some(Some(3.0)),
+            ..Default::default()
+        }]).await.unwrap().ids[0];
+
+        let id = add_watch_stock(&tmp.db, "NVDA", "엔비디아").await.unwrap().unwrap();
+        assert_ne!(source, id);
+        assert!(add_watch_stock(&tmp.db, "NVDA.O", "재등록").await.unwrap().is_none());
+
+        let original = model::load_stock(&tmp.db, source).await.unwrap().unwrap();
+        assert!(original.symbol.is_none());
+        assert_eq!(original.target_weight, Some(3.0));
+        let added = model::load_stock(&tmp.db, id).await.unwrap().unwrap();
+        assert_eq!(added.symbol.as_deref(), Some("NVDA"));
+        assert!(added.target_weight.is_none());
+        assert!(added.sector_weights.is_empty());
+        assert_eq!(model::load_stocks(&tmp.db).await.unwrap().len(), 2);
     }
 
     #[tokio::test]

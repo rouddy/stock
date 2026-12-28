@@ -5,6 +5,7 @@ mod funds;
 #[cfg(test)]
 pub(crate) use funds::cache_test_fund;
 pub mod market_caps;
+pub mod stocks;
 
 use crate::{kb, model};
 use anyhow::{Context, Result, ensure};
@@ -177,11 +178,15 @@ fn parse_csv(bytes: &[u8]) -> Result<Basket> {
 
 // 거래소가 다른 동명 티커를 같은 주식으로 취급하지 않는다.
 fn local_symbol(h: &Holding) -> Option<String> {
-    let code = h.symbol.replace([' ', '-'], ".");
+    listed_symbol(&h.symbol, &h.exchange)
+}
+
+fn listed_symbol(symbol: &str, exchange: &str) -> Option<String> {
+    let code = symbol.replace([' ', '-'], ".");
     if code.len() > 12 || code.split('.').any(|s| s.is_empty() || !s.bytes().all(|c| c.is_ascii_alphanumeric())) {
         return None;
     }
-    let ex = h.exchange.to_ascii_uppercase();
+    let ex = exchange.to_ascii_uppercase();
     let suffix = if ex == "NASDAQ" || ex.starts_with("NASDAQ STOCK") || ex.contains("NYSE")
         || ex.contains("NEW YORK STOCK EXCHANGE") || ex == "CBOE" || ex == "AMEX"
     {

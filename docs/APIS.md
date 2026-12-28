@@ -13,7 +13,7 @@ Stock이 호출하는 외부 서비스와 Stock이 제공하는 API를 저장소
 | `https://finance.naver.com/api/sise/etfItemList.nhn` | 없음 | 국내 상장 ETF 코드와 상품명. ETF 검색과 시가총액 비교의 ETF 제외 판정에 사용 |
 | `https://m.stock.naver.com/front-api/stock/domestic/etf/component/list?code={code}` | 국내 ETF 종목코드 | 공개 상위 10개 구성종목의 이름, 종목코드, 편입 비중과 제공되는 경우 기준일 |
 | `https://m.stock.naver.com/front-api/stock/foreign/etf/portfolio?code={code}` | 미국 ETF 티커. NASDAQ 상품에는 `.O`를 붙임 | 공개 상위 10개 구성종목의 이름, 종목코드, 편입 비중과 제공되는 경우 기준일 |
-| `https://m.stock.naver.com/front-api/search/autoComplete?query={name}&target=stock` | ETF 편입 응답에 티커가 없는 종목의 공개 이름 | 이름이 일치하는 종목 후보와 개별 시세 조회용 코드 |
+| `https://m.stock.naver.com/front-api/search/autoComplete?query={query}&target=stock` | 모니터링 종목 검색어 또는 ETF 편입 응답에 티커가 없는 종목명 | 공개 종목 목록과 개별 시세 조회용 코드 |
 | `https://m.stock.naver.com/api/stock/{code}/basic` | 국내 종목코드 | 종목명, 코드, 거래소와 거래 상태 확인 |
 | `https://api.stock.naver.com/stock/{code}/basic` | 해외 종목코드와 필요한 거래소 접미사 | 현지 티커, 종목명, 거래소와 거래 상태 확인 |
 | `https://polling.finance.naver.com/api/realtime/domestic/stock/{codes}` | 쉼표로 연결한 국내 종목코드 | `marketValueFullRaw`에서 원화 시가총액 조회 |
@@ -160,6 +160,8 @@ KB 잔고 요청은 설정에 저장한 계좌번호를 공급자에게 전달�
 | `GET` | `/api/allocation/family-classifications` | 내 원장에 저장한 가족 전용 종목 분류 조회 |
 | `DELETE` | `/api/allocation/family-classifications/<id>` | 가족 전용 분류 항목 삭제 |
 | `POST` | `/api/sectors/<id>/watchlist` | 해당 섹터의 벤치마크 ETF 상위 구성종목을 관심종목에 추가 |
+| `GET` | `/api/stocks/search?query={query}` | 종목명·티커·코드로 네이버 증권을 검색하고 표시 정보와 등록 여부를 반환 |
+| `POST` | `/api/stocks/watchlist` | 검색 결과의 `code`로 시세를 확인하고 내 원장에 모니터링 종목으로 추가. 이미 등록된 종목은 409 반환 |
 | `POST` | `/api/strategy/settings` | 내 전략 원칙, 개정일, 한도 등 설정 변경 |
 | `GET` | `/api/strategy/templates` | 예시 전략과 가족이 공유한 전략 조회 |
 | `POST` | `/api/strategy/copy` | 지정한 전략 버전을 내 원장으로 복사 |

@@ -24,7 +24,7 @@ use crate::graphql::{self, AppSchema};
 use crate::{
     auth,
     family::{Portfolios, Scope},
-    integrations, mcp, mcp_auth_log, mcp_oauth, ops, summary,
+    integrations, mcp, mcp_auth_log, mcp_oauth, ops, research, summary,
 };
 
 mod stock_admin;
@@ -320,6 +320,47 @@ async fn api_delete_holding_one(db: Scope, id: i64) -> JsonApiResult {
 #[derive(Deserialize)]
 struct UpsertStocksRequest {
     stocks: Vec<ops::StockInput>,
+}
+
+fn stock_is_registered(portfolio: &crate::model::Portfolio, symbol: &str) -> bool {
+    portfolio.stocks.iter().any(|stock| crate::family::same_stock(stock, Some(symbol), ""))
+}
+
+#[get("/stocks/search?<query>")]
+async fn search_stocks(db: Scope, query: &str) -> JsonApiResult {
+    let query = query.trim();
+    if query.is_empty() || query.chars().count() > 100 {
+        return Err((Status::BadRequest, "종목명 또는 코드를 1~100자로 입력하세요".into()));
+    }
+    let listings = research::stocks::search(query).await
+        .map_err(|_| (Status::BadGateway, "네이버 증권에서 종목을 검색하지 못했습니다. 다시 시도하세요".into()))?;
+    let portfolio = db.portfolio().await.map_err(auth::internal)?;
+    let results: Vec<_> = listings.into_iter().map(|stock| {
+        let registered = stock_is_registered(&portfolio, &stock.symbol);
+        json!({"name":stock.name,"symbol":stock.symbol,"code":stock.code,"market":stock.market,"registered":registered})
+    }).collect();
+    to_json_response(&results)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WatchStock {
+    code: String,
+}
+
+#[post("/stocks/watchlist", data = "<data>", format = "application/json")]
+async fn watch_stock(db: Scope, data: Data<'_>) -> JsonApiResult {
+    let req: WatchStock = read_json_body(data).await?;
+    let stock = research::stocks::lookup(req.code.trim()).await
+        .map_err(|_| (Status::BadGateway, "네이버 증권에서 종목을 확인하지 못했습니다. 다시 시도하세요".into()))?
+        .ok_or_else(|| (Status::BadRequest, "현재 등록할 수 있는 종목을 선택하세요".into()))?;
+    let duplicate = || (Status::Conflict, "보유 또는 관심종목에 이미 등록되어 있습니다".into());
+    if stock_is_registered(&db.portfolio().await.map_err(auth::internal)?, &stock.symbol) {
+        return Err(duplicate());
+    }
+    let id = ops::add_watch_stock(db.inner(), &stock.symbol, &stock.name).await
+        .map_err(auth::internal)?.ok_or_else(duplicate)?;
+    to_json_response(&json!({"id":id,"name":stock.name}))
 }
 
 #[derive(Deserialize)]
@@ -783,6 +824,8 @@ pub fn build(figment: Figment, config: AppConfig, db: DatabaseConnection) -> Roc
                 api_delete_holdings,
                 api_delete_holding_one,
                 api_upsert_stocks,
+                search_stocks,
+                watch_stock,
                 watch_etf_stock,
                 api_delete_stocks,
                 api_delete_stock_one,

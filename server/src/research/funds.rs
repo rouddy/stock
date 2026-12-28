@@ -1,7 +1,6 @@
 //! iShares 전체 보유내역과 네이버 증권의 국내·미국 상장 ETF 상위 구성종목을 읽는다.
-use super::{Basket, Holding, benchmark, catalog, download, is_etf_code, local_symbol, parse_csv};
+use super::{Basket, Holding, benchmark, catalog, download, is_etf_code, local_symbol, parse_csv, stocks};
 use anyhow::{Context, Result, ensure};
-use reqwest::Url;
 use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
@@ -132,20 +131,10 @@ async fn resolve_ticker(mut holding: Holding) -> Option<Holding> {
     if name.is_empty() {
         return None;
     }
-    let mut url = Url::parse("https://m.stock.naver.com/front-api/search/autoComplete").ok()?;
-    url.query_pairs_mut().append_pair("query", &holding.name).append_pair("target", "stock");
-    let data = serde_json::from_slice(&download(url.as_str()).await.ok()?).ok()?;
+    let data = stocks::autocomplete(&holding.name).await.ok()?;
     let candidate = search_candidate(&data, &name, &holding.exchange)?;
     let code = candidate["reutersCode"].as_str()?;
-    if code.len() > 24 || code.split('.').any(|part| part.is_empty() || !part.bytes().all(|b| b.is_ascii_alphanumeric())) {
-        return None;
-    }
-    let host = if candidate["nationCode"].as_str() == Some("KOR") {
-        "https://m.stock.naver.com/api"
-    } else {
-        "https://api.stock.naver.com"
-    };
-    let quote = serde_json::from_slice(&download(&format!("{host}/stock/{code}/basic")).await.ok()?).ok()?;
+    let quote = stocks::quote(code).await.ok()??;
     (holding.symbol, holding.exchange) = quote_identity(&quote, candidate, &name)?;
     local_symbol(&holding)?;
     Some(holding)

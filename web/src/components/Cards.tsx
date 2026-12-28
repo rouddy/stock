@@ -4,6 +4,7 @@ import { fmtKrw, fmtKrwSigned, fmtNum, fmtPct, fmtPp, fmtSectorAllocations } fro
 import { MeterLegend, RankedBars, SegmentLegend, SegmentedBar, TargetMeterList, type MeterRow } from './Charts'
 import { LevelBadge, StatusBadge } from './StatusBadge'
 import { TipRows } from './Tooltip'
+import { WatchStockDialog } from './WatchStockDialog'
 
 export function Card({ title, sub, actions, children, className }: { title: string; sub?: ReactNode; actions?: ReactNode; children: ReactNode; className?: string }) {
   return (
@@ -562,18 +563,22 @@ export function SectorChangesCard({ changes }: { changes: SectorChange[] }) {
 
 /* ───────────── 모니터링 · 목표 종목 ───────────── */
 
-export function MonitoredStocksCard({ stocks }: { stocks: StockView[] }) {
+export function MonitoredStocksCard({ stocks, view, onSaved }: {
+  stocks: StockView[]
+  view: PortfolioView
+  onSaved: () => Promise<void>
+}) {
   const tracked = stocks.filter((st) => !st.held || st.targetWeight != null)
-  if (tracked.length === 0) return null
   const unheldCount = tracked.filter((st) => !st.held).length
   const targetCount = tracked.filter((st) => st.targetWeight != null).length
 
   return (
     <Card
       title="모니터링 · 목표 종목"
-      sub={`미보유 관심 종목 ${unheldCount}개 · 목표 비중 설정 ${targetCount}개 — 목표까지 = 목표 금액 − 현재 평가액 (+는 부족)`}
+      sub={tracked.length > 0 && `미보유 관심 종목 ${unheldCount}개 · 목표 비중 설정 ${targetCount}개 — 목표까지 = 목표 금액 − 현재 평가액 (+는 부족)`}
+      actions={<WatchStockDialog view={view} onSaved={onSaved} />}
     >
-      <div className="table-wrap">
+      {tracked.length === 0 ? <p className="empty">등록된 모니터링 또는 목표 종목이 없습니다.</p> : <div className="table-wrap">
         <table className="data">
           <thead>
             <tr>
@@ -625,7 +630,7 @@ export function MonitoredStocksCard({ stocks }: { stocks: StockView[] }) {
             ))}
           </tbody>
         </table>
-      </div>
+      </div>}
     </Card>
   )
 }

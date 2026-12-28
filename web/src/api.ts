@@ -223,6 +223,14 @@ export interface StockView {
   updatedAt: string
 }
 
+export interface StockSearchResult {
+  name: string
+  symbol: string
+  code: string
+  market: string
+  registered: boolean
+}
+
 export interface HoldingView {
   id: number
   stockId: number
@@ -671,9 +679,10 @@ export interface StrategyCopyResult {
   warnings: string[]
 }
 
-async function requestJson<T>(method: 'GET' | 'POST' | 'DELETE', url: string, body?: unknown, view?: PortfolioView): Promise<T> {
+async function requestJson<T>(method: 'GET' | 'POST' | 'DELETE', url: string, body?: unknown, view?: PortfolioView, signal?: AbortSignal): Promise<T> {
   const res = await portfolioFetch(url, {
     method,
+    signal,
     headers: { 'Content-Type': 'application/json', Accept: 'application/json', ...(view && { 'X-Portfolio-View': view }) },
     body: JSON.stringify(body),
   })
@@ -750,6 +759,10 @@ export const api = {
     requestJson<SaveAllocationResult>('POST', '/api/allocation/sectors', payload),
   saveStocksAllocation: (view: PortfolioView, stocks: StockAllocationPayload[]) =>
     requestJson<SaveStocksAllocationResult>('POST', '/api/allocation/stocks', { stocks }, view),
+  searchStocks: (view: PortfolioView, query: string, signal: AbortSignal) =>
+    requestJson<StockSearchResult[]>('GET', `/api/stocks/search?${new URLSearchParams({ query })}`, undefined, view, signal),
+  addWatchStock: (view: PortfolioView, code: string) =>
+    requestJson<{ id: number; name: string }>('POST', '/api/stocks/watchlist', { code }, view),
   upsertStocks: (stocks: StockUpsertPayload[]) =>
     requestJson<UpsertStocksResult>('POST', '/api/stocks', { stocks }),
   managedStocks: () => requestJson<ManagedStock[]>('GET', '/api/admin/stocks'),
