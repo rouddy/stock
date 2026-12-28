@@ -211,7 +211,7 @@ JSON-RPC 메서드는 `initialize`, `ping`, `tools/list`, `tools/call`, `prompts
 | Kubernetes → 내부 조회 워커 | `GET` `/health` | 워커 HTTPS 포트의 생존·준비 상태 확인. HTTP 인증 없이 `ok` 반환 |
 | Kubernetes → Stock 서버 | `GET` `/api/health` | 서버 시작·생존·준비 상태 확인. 인증 없음 |
 | CircleCI → 운영 Stock | `GET` `https://stock.ster.pe.kr/version` | 배포된 웹 빌드 버전 파일을 인증 없이 읽어 웹 빌드 필요 여부 판단 |
-| CircleCI → Docker Hub | Docker Registry 호출 (`docker login`, `buildx imagetools inspect`, `buildx build --push`) | Docker Hub 사용자명과 `DOCKERHUB_TOKEN`으로 로그인해 이미지 태그를 확인하고 게시 |
+| CircleCI → Docker Hub | Docker Registry 호출 (`docker login`, `buildx imagetools inspect`, `regctl image copy`, `buildx imagetools create`) | Docker Hub 사용자명과 `DOCKERHUB_TOKEN`으로 로그인해 태그를 확인하고 두 아키텍처의 이미지를 게시 |
 | GraphiQL을 연 브라우저 | `GET`으로 `unpkg.com`의 React, React DOM, GraphiQL JS·CSS와 `graphql.org/favicon.ico` 조회 | 인증 없이 개발 도구 리소스를 읽음. 원장 쿼리는 Stock의 `/api/graphql`로 전송 |
 
 운영 배포 스크립트는 현재 `kubectl` 컨텍스트의 Kubernetes API를 사용합니다. 애플리케이션의 원장 저장소는 로컬 SQLite 파일 또는 `ROCKET_DATABASE_PATH`에 접속 정보가 설정된 MySQL입니다. [조회 워커와 원장 설정](../k8s/README.md#api-조회-워커) · [워커 라우트](../server/src/integrations/gateway.rs) · [배포 설정](../k8s/app/deployment.yaml) · [배포 스크립트](../k8s/scripts/deploy.sh) · [CircleCI 설정](../.circleci/config.yml) · [GraphiQL 설정](../server/src/web.rs)
