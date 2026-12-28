@@ -195,10 +195,17 @@ async fn mysql_family_and_tokens() {
     super::tests::check_integration_settings(&client, &owner).await;
     // MySQL DDL 적용 직후 버전 기록 전에 중단된 상황을 재현한다.
     let db: &DatabaseConnection = client.rocket().state().unwrap();
-    assert_eq!(db.execute_unprepared("DELETE FROM schema_migrations WHERE version=13").await.unwrap().rows_affected(), 1);
+    assert!(db.execute_unprepared("DELETE FROM schema_migrations WHERE version>=13").await.unwrap().rows_affected() >= 2);
     check_family(client, owner).await;
     // Reconnect to verify migration replay and persistent member routing.
     let (client, owner) = super::tests::client_for(target, dir.path(), false).await;
+    let db: &DatabaseConnection = client.rocket().state().unwrap();
+    let migrated = db.query_all_raw(auth::sql(db,
+        "SELECT portfolio_id,stock_id,status FROM portfolio_stock_mappings WHERE source='legacy' AND raw_name='공통 종목'",
+        [],
+    )).await.unwrap();
+    assert_eq!(migrated.len(), 2);
+    assert!(migrated.iter().all(|row| row.try_get::<String>("", "status").unwrap() == "observed"));
     super::tests::check_token_lifecycle(&client, owner.clone()).await;
     check_management(&client).await;
     check_templates(&client).await;

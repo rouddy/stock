@@ -329,6 +329,7 @@ pub async fn link(db: &PortfolioDb<DatabaseTransaction>, id: i64, representative
             [master_id.into(), master_id.is_some().into(), db.id.into(), id.into()],
         ))
         .await?;
+    crate::stock_mappings::decide(db, id, master_id.is_some()).await?;
     Ok(master_id)
 }
 
