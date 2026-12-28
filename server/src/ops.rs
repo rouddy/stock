@@ -348,9 +348,10 @@ pub(crate) async fn upsert_stock_in_txn(db: &PortfolioDb<DatabaseTransaction>, i
         {
             bail!("티커 '{}' 종목이 이미 있습니다: {} (id={})", sym, dup.name, dup.id);
         }
-    } else if let Some(dup) = all_stocks
-        .iter()
-        .find(|o| Some(o.id) != self_id && o.symbol.is_none() && o.name.eq_ignore_ascii_case(&s.name))
+    } else if !existing.as_ref().is_some_and(|old| old.symbol.is_none() && old.name == s.name)
+        && let Some(dup) = all_stocks
+            .iter()
+            .find(|o| Some(o.id) != self_id && o.symbol.is_none() && o.name.eq_ignore_ascii_case(&s.name))
     {
         bail!("종목 '{}'이(가) 이미 있습니다 (id={})", dup.name, dup.id);
     }
