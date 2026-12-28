@@ -254,7 +254,7 @@ pub async fn seed_example(db: &PortfolioDb, force: bool) -> Result<()> {
         bail!("이미 데이터가 있습니다. 덮어쓰려면 --force 옵션을 사용하세요 (기존 종목·계좌·섹터·이력이 삭제됩니다)");
     }
 
-    txn.conn.execute_raw(txn.statement("UPDATE portfolio_stocks SET parent_id=NULL WHERE portfolio_id=? AND parent_id IS NOT NULL")).await?;
+    txn.conn.execute_raw(txn.statement("DELETE FROM portfolio_stock_sources WHERE portfolio_id=?")).await?;
     for table in ["holdings", "stocks", "accounts", "sector_changes", "sector_group_members", "sector_groups", "sectors"] {
         let query = format!("DELETE FROM portfolio_{table} WHERE portfolio_id=?");
         txn.conn.execute_raw(txn.statement(&query)).await?;

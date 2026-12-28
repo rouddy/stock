@@ -290,18 +290,18 @@ pub struct Stock {
     pub updated_at: String,
 }
 
-impl From<stock::Model> for Stock {
-    fn from(m: stock::Model) -> Self {
+impl From<(stock::Model, crate::stock_catalog::Identity)> for Stock {
+    fn from((m, identity): (stock::Model, crate::stock_catalog::Identity)) -> Self {
         let tags = |raw: &str| serde_json::from_str::<Vec<String>>(raw).unwrap_or_default();
         Self {
             family_only: m.family_only,
             exposures: tags(&m.exposures),
             strategy_tags: tags(&m.strategy_tags),
             id: m.id,
-            name: m.name,
-            symbol: m.symbol,
-            parent_id: m.parent_id,
-            display_name: m.display_name,
+            name: identity.name,
+            symbol: identity.symbol,
+            parent_id: identity.parent_id,
+            display_name: identity.display_name,
             asset_class: m.asset_class,
             sector_weights: SectorWeights::new(),
             target_weight: m.target_weight,
@@ -529,7 +529,7 @@ pub async fn load_account<C: ConnectionTrait>(db: &PortfolioDb<C>, id: i64) -> R
 }
 
 pub async fn load_stock<C: ConnectionTrait>(db: &PortfolioDb<C>, id: i64) -> Result<Option<Stock>> {
-    let Some(row) = stock::Entity::find_by_id((db.id, id)).one(&db.conn).await? else {
+    let Some(row) = crate::stock_catalog::rows(db, Some(id)).await?.pop() else {
         return Ok(None);
     };
     let mut stock: Stock = row.into();
@@ -545,10 +545,7 @@ pub async fn load_stock<C: ConnectionTrait>(db: &PortfolioDb<C>, id: i64) -> Res
 }
 
 pub async fn load_stocks<C: ConnectionTrait>(db: &PortfolioDb<C>) -> Result<Vec<Stock>> {
-    let rows = stock::Entity::find().filter(stock::Column::PortfolioId.eq(db.id))
-        .order_by_asc(stock::Column::Id)
-        .all(&db.conn)
-        .await?;
+    let rows = crate::stock_catalog::rows(db, None).await?;
     let mut allocations = HashMap::<i64, SectorWeights>::new();
     for a in stock_sector_allocation::Entity::find()
         .filter(stock_sector_allocation::Column::PortfolioId.eq(db.id))

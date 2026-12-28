@@ -639,20 +639,25 @@ pub(super) async fn pending_quotes(
         .db
         .conn
         .query_all_raw(store.db.statement(
-            "SELECT s.id,s.symbol,h.id FROM portfolio_stocks s
+            "SELECT s.id,m.symbol,src.original_symbol,h.id FROM portfolio_stocks s
+             JOIN stock_master m ON m.id=s.stock_master_id
+             LEFT JOIN portfolio_stock_sources src ON src.portfolio_id=s.portfolio_id AND src.stock_id=s.id
              LEFT JOIN (
-                 SELECT h.portfolio_id, h.id, COALESCE(raw.parent_id, h.stock_id) AS stock_id
-                 FROM portfolio_holdings h JOIN portfolio_stocks raw
-                   ON raw.portfolio_id=h.portfolio_id AND raw.id=h.stock_id
+                 SELECT h.portfolio_id, h.id, COALESCE(rep.id, h.stock_id) AS stock_id
+                 FROM portfolio_holdings h LEFT JOIN portfolio_stock_sources src
+                   ON src.portfolio_id=h.portfolio_id AND src.stock_id=h.stock_id
+                 LEFT JOIN portfolio_stocks rep
+                   ON rep.portfolio_id=h.portfolio_id AND rep.stock_master_id=src.alias_master_id
              ) h ON h.portfolio_id=s.portfolio_id AND h.stock_id=s.id
-             WHERE s.portfolio_id=? AND s.symbol IS NOT NULL AND s.asset_class<>'cash'",
+             WHERE s.portfolio_id=? AND s.asset_class<>'cash'",
         ))
         .await?;
     let mut targets = BTreeMap::new();
     for row in rows {
-        let holding_id: Option<i64> = row.try_get_by_index(2)?;
+        let holding_id: Option<i64> = row.try_get_by_index(3)?;
         if !holding_id.is_some_and(|id| priced_holding_ids.contains(&id)) {
-            targets.insert(row.try_get_by_index(0)?, row.try_get_by_index(1)?);
+            let symbol = crate::stock_catalog::local_symbol(row.try_get_by_index(1)?, row.try_get_by_index(2)?);
+            targets.insert(row.try_get_by_index(0)?, symbol);
         }
     }
     let count = targets.len();
@@ -795,8 +800,11 @@ mod tests {
         let store = Store::new(crate::db::connect(&path).await?, &path);
         let db = &store.db;
         db.conn.execute_unprepared(
-            "INSERT INTO portfolio_stocks(portfolio_id,id,name,symbol,asset_class,parent_id)
-             VALUES (0,1,'대표','005930','equity',NULL),(0,2,'원본',NULL,'equity',1);
+            "INSERT INTO stock_master(id,name,symbol) VALUES (1,'대표','005930');
+             INSERT INTO portfolio_stocks(portfolio_id,id,stock_master_id,asset_class)
+             VALUES (0,1,1,'equity'),(0,2,NULL,'equity');
+             INSERT INTO portfolio_stock_sources(portfolio_id,stock_id,original_symbol) VALUES (0,1,'005930.KS');
+             INSERT INTO portfolio_stock_sources(portfolio_id,stock_id,original_name,alias_master_id) VALUES (0,2,'원본',1);
              INSERT INTO portfolio_holdings(portfolio_id,id,stock_id,currency,quantity,price,market_value)
              VALUES (0,3,2,'KRW',2,100,200),(0,4,2,'KRW',1,90,90)"
         ).await?;
@@ -806,6 +814,7 @@ mod tests {
         assert_eq!((stocks.len(), invalid), (1, 0));
         let stock = stocks.pop().unwrap();
         assert_eq!(stock.stock_id, 1);
+        assert_eq!(stock.symbol, "005930.KS");
         let prices = [(stock, Price { value: 110.0, source: "test" })];
         assert_eq!(save_quotes(&store, &prices, &priced).await?, 1);
         let rows = model::load_holdings(db).await?;
@@ -821,10 +830,11 @@ mod tests {
         let path = dir.path().join("portfolio.db");
         let store = Store::new(crate::db::connect(&path).await?, &path);
         let db = &store.db;
-        db.conn.execute_raw(db.statement(
-            "INSERT INTO portfolio_stocks (portfolio_id,id,name,symbol,asset_class,family_only)
-             VALUES (?,1,'테스트','123456','equity',TRUE)"
-        )).await?;
+        db.conn.execute_unprepared(
+            "INSERT INTO stock_master(id,name,symbol) VALUES (1,'테스트','123456');
+             INSERT INTO portfolio_stocks (portfolio_id,id,stock_master_id,asset_class,family_only)
+             VALUES (0,1,1,'equity',TRUE)"
+        ).await?;
         let stock = QuotedStock::new(1, "123456".into()).unwrap();
         let prices = [(stock, Price { value: 100.0, source: "test" })];
         for (quantity, family_only) in [(0.0, true), (1e-9, false)] {

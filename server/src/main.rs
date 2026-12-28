@@ -27,6 +27,7 @@ mod portfolio_db;
 mod research;
 mod seed;
 mod strategy_templates;
+mod stock_catalog;
 mod summary;
 mod web;
 mod xlsx_import;

@@ -26,6 +26,7 @@ use crate::portfolio_db::{LocalId, PortfolioDb};
 use crate::entity::{account, fx_rate, holding, settings, stock};
 use crate::model::{self, Account, AccountType, EQUITY, Sector, Stock};
 use crate::ops::{check_date, normalize_currency, now, replace_stock_sectors};
+use crate::stock_catalog;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub enum BrokerFormat {
@@ -1419,6 +1420,43 @@ fn check_upload_time(
     Ok(())
 }
 
+/// 명시된 코드와 수동 연결이 우선이다. 공유 별칭을 적용해도 기존 두 종목을 합치지는 않는다.
+async fn resolve_imported_stock(
+    db: &PortfolioDb<DatabaseTransaction>,
+    broker: &str,
+    holding: &mut ParsedHolding,
+    stocks: &[Stock],
+    sectors: &[Sector],
+    balances: &[holding::Model],
+    unique_name: bool,
+) -> Result<(Option<i64>, Option<usize>)> {
+    let name = holding.name.trim();
+    let prior = if unique_name && holding.asset_class.as_deref() != Some("cash") {
+        stocks.iter().position(|s| {
+            s.symbol.is_none() && s.parent_id.is_none() && !s.family_only && s.asset_class != "cash"
+                && s.name.trim().eq_ignore_ascii_case(name)
+                && balances.iter().any(|h| h.stock_id == s.id && h.currency == holding.currency)
+        })
+    } else {
+        None
+    };
+    if holding.symbol.is_none() && unique_name && holding.asset_class.as_deref().is_none_or(|class| class == EQUITY) {
+        let local = stocks.iter().any(|s| s.name.trim().eq_ignore_ascii_case(name));
+        if !local || prior.is_some_and(|idx| stocks[idx].asset_class == EQUITY) {
+            match stock_catalog::lookup(db, broker, name, prior.map(|idx| stocks[idx].id)).await? {
+                stock_catalog::Match::Unique(symbol) if !local || Stock::by_symbol(stocks, &symbol).is_none() => {
+                    holding.symbol = Some(symbol);
+                }
+                // 공통 사전에 동명 종목이 있으면 내장 추론 규칙으로도 티커를 고르지 않는다.
+                stock_catalog::Match::Ambiguous if !local => return Ok((None, None)),
+                _ => {}
+            }
+        }
+    }
+    let prior = prior.filter(|_| holding.symbol.is_some());
+    Ok((infer_metadata(holding, stocks, sectors), prior))
+}
+
 pub async fn apply_snapshot(
     db: &PortfolioDb<DatabaseTransaction>,
     format: BrokerFormat,
@@ -1524,31 +1562,24 @@ pub async fn apply_snapshot(
                 h.asset_class = Some("cash".into());
                 h.symbol = None;
             }
-            let supplied = h.symbol.as_deref().map(str::trim).filter(|s| !matches!(*s, "" | "-" | "--")).map(str::to_ascii_uppercase);
-            h.symbol.clone_from(&supplied);
-            let existing_stock_id = infer_metadata(h, &known_stocks, &db_sectors);
-            // 이번에 코드가 들어온 경우 같은 계좌·통화에서 기존에 보유한 미확인 행 하나만 이어 쓴다.
-            let prior_source = if supplied.is_some() && name_counts[&h.name.trim().to_ascii_uppercase()] == 1 {
-                known_stocks.iter().position(|s| s.symbol.is_none() && s.parent_id.is_none() && !s.family_only
-                    && s.asset_class != "cash" && s.name.eq_ignore_ascii_case(h.name.trim())
-                    && existing_holdings.iter().any(|ex| ex.stock_id == s.id && ex.currency == h.currency))
-            } else {
-                None
-            };
+            h.symbol = h.symbol.as_deref().map(str::trim).filter(|s| !matches!(*s, "" | "-" | "--")).map(str::to_ascii_uppercase);
+            let broker_supplied_code = api_provider.is_some() && h.symbol.is_some();
+            let unique = name_counts[&h.name.trim().to_ascii_uppercase()] == 1;
+            let (existing_stock_id, prior_source) = resolve_imported_stock(
+                db, &account_data.company, h, &known_stocks, &db_sectors, &existing_holdings, unique,
+            ).await?;
 
             let stock_id = match existing_stock_id {
                 Some(sid) => sid,
-                // 동일 원본명으로 다시 받은 명시적 코드만 보완한다. 기존 수동 연결은 변경하지 않는다.
-                None if let (Some(symbol), Some(idx)) = (supplied, prior_source) => {
+                // 동일 계좌·통화의 미확인 원본에만 직접 받은 코드나 확인된 별칭을 적용한다.
+                None if let (Some(symbol), Some(idx)) = (h.symbol.as_deref(), prior_source) => {
                     let source = &mut known_stocks[idx];
-                    stock::ActiveModel {
-                        portfolio_id: Set(db.id),
-                        id: Set(source.id),
-                        symbol: Set(Some(symbol.clone())),
+                    let active = stock::ActiveModel {
                         updated_at: Set(ts.clone()),
                         ..Default::default()
-                    }.update(&db.conn).await?;
-                    source.symbol = Some(symbol);
+                    };
+                    stock_catalog::save(db, Some(source.id), active, &source.name, Some(symbol), None).await?;
+                    source.symbol = Some(symbol.to_owned());
                     source.id
                 }
                 None => {
@@ -1585,12 +1616,6 @@ pub async fn apply_snapshot(
                         .map(str::to_ascii_uppercase);
                     let active = stock::ActiveModel {
                         family_only: Set(false),
-                        portfolio_id: Set(db.id),
-                        id: Set(db.next_id(LocalId::Stock).await?),
-                        name: Set(h.name.trim().to_string()),
-                        symbol: Set(symbol),
-                        parent_id: Set(None),
-                        display_name: Set(None),
                         asset_class: Set(ac),
                         target_weight: Set(None),
                         exposures: Set("[]".into()),
@@ -1598,18 +1623,23 @@ pub async fn apply_snapshot(
                         note: Set(None),
                         created_at: Set(ts.clone()),
                         updated_at: Set(ts.clone()),
+                        ..Default::default()
                     };
-                    let mut new_stock: Stock = active.insert(&db.conn).await?.into();
+                    let sid = stock_catalog::save(db, None, active, h.name.trim(), symbol.as_deref(), None).await?;
+                    let mut new_stock = model::load_stock(db, sid).await?.context("등록한 종목을 찾을 수 없습니다")?;
                     if let Some(sector_id) = sector_id {
                         new_stock.sector_weights.insert(sector_id, 100.0);
                         replace_stock_sectors(db, new_stock.id, &new_stock.sector_weights).await?;
                     }
-                    let sid = new_stock.id;
                     known_stocks.push(new_stock);
                     created_stocks += 1;
                     sid
                 }
             };
+
+            if broker_supplied_code {
+                stock_catalog::remember_broker_name(db, &account_data.company, &h.name, stock_id).await?;
+            }
 
             // 파일은 원본명, API는 티커로 들어와도 같은 계좌·통화의 잔고 ID를 이어 쓴다.
             if model::has_balance(h.quantity, h.market_value) {
@@ -1892,6 +1922,101 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn only_confirmed_broker_codes_publish_import_aliases() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let db = crate::db::connect(&dir.path().join("alias.db")).await?;
+        db.conn.execute_unprepared("INSERT INTO portfolios(id) VALUES (1)").await?;
+        crate::portfolio_db::initialize(&db.conn, 1).await?;
+        let other = PortfolioDb::new(db.conn.clone(), 1);
+        let rows = sample_parsed("111", vec![ParsedHolding {
+            name: "증권사 원본".into(), symbol: Some("COHR.K".into()), ..sample_nvda_holding(100.0)
+        }]);
+        let txn = db.begin_write().await?;
+        apply_import(&txn, BrokerFormat::Kb, rows.clone(), &ImportOptions::default(), SnapshotSource::AtApply).await?;
+        txn.commit().await?;
+        let txn = other.begin().await?;
+        assert!(matches!(stock_catalog::lookup(&txn, "KB증권", "증권사 원본", None).await?,
+            stock_catalog::Match::Missing));
+        txn.commit().await?;
+
+        let txn = db.begin_write().await?;
+        apply_import(&txn, BrokerFormat::Generic, rows.clone(), &ImportOptions::default(),
+            SnapshotSource::BrokerApi("kb")).await?;
+        // 같은 원본명의 공통 별칭이 있어도 증권사별로 확인된 코드가 우선한다.
+        stock_catalog::confirm_listing(&txn.conn, "ABC", "증권사 원본", None).await?;
+        txn.commit().await?;
+        let mut without_code = rows;
+        without_code[0].holdings[0].symbol = None;
+        without_code[0].company = "kb증권".into();
+        let txn = other.begin_write().await?;
+        let result = apply_import(&txn, BrokerFormat::Kb, without_code,
+            &ImportOptions::default(), SnapshotSource::AtApply).await?;
+        assert!(result.unresolved_stocks.is_empty());
+        txn.commit().await?;
+        assert_eq!(model::load_stock(&other, 1).await?.unwrap().symbol.as_deref(), Some("COHR"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn confirmed_aliases_work_across_portfolios_without_sharing_personal_fields() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let owner = crate::db::connect(&dir.path().join("catalog.db")).await?;
+        for id in [1, 2] {
+            owner.conn.execute_unprepared(&format!("INSERT INTO portfolios(id) VALUES ({id})")).await?;
+            crate::portfolio_db::initialize(&owner.conn, id).await?;
+        }
+        let other = PortfolioDb::new(owner.conn.clone(), 1);
+        let fresh = PortfolioDb::new(owner.conn.clone(), 2);
+        let rows = sample_parsed("111", vec![ParsedHolding {
+            name: "코히어런트".into(), ..sample_nvda_holding(100.0)
+        }]);
+        let import = |db: PortfolioDb, rows: Vec<ParsedAccountData>| async move {
+            let txn = db.begin_write().await?;
+            let result = apply_import(&txn, BrokerFormat::Kb, rows, &ImportOptions::default(), SnapshotSource::AtApply).await?;
+            txn.commit().await?;
+            Ok::<_, anyhow::Error>(result)
+        };
+        for db in [&owner, &other] {
+            assert_eq!(import(db.clone(), rows.clone()).await?.unresolved_stocks, ["코히어런트"]);
+        }
+        let parent = crate::ops::upsert_stocks(&owner, vec![StockInput {
+            name: Some("코히런트".into()), symbol: Some(Some("COHR.K".into())),
+            asset_class: Some(EQUITY.into()), target_weight: Some(Some(7.0)), note: Some(Some("개인 메모".into())),
+            ..Default::default()
+        }]).await?.ids[0];
+        let txn = owner.begin_write().await?;
+        stock_catalog::link(&txn, 1, Some(parent)).await?;
+        txn.commit().await?;
+        let mut different = rows.clone();
+        different[0].company = "다른 증권사".into();
+        assert_eq!(import(fresh.clone(), different).await?.unresolved_stocks, ["코히어런트"]);
+        let result = import(other.clone(), rows.clone()).await?;
+        assert!(result.unresolved_stocks.is_empty());
+        assert_eq!(result.accounts[0].created_stocks, 0);
+        let position = model::load_stock(&other, 1).await?.unwrap();
+        assert_eq!((position.symbol.as_deref(), position.target_weight, position.note), (Some("COHR"), None, None));
+        assert!(position.sector_weights.is_empty());
+        assert_eq!(model::load_holdings(&other).await?[0].id, 1);
+        let txn = owner.begin_write().await?;
+        stock_catalog::link(&txn, 1, None).await?;
+        txn.commit().await?;
+        assert_eq!(import(owner.clone(), rows.clone()).await?.unresolved_stocks, ["코히어런트"]);
+
+        let txn = fresh.begin_write().await?;
+        for symbol in ["GOOG", "GOOGL"] {
+            stock_catalog::confirm_listing(&txn.conn, symbol, "알파벳", Some("NASDAQ")).await?;
+        }
+        txn.commit().await?;
+        let mut ambiguous = rows;
+        ambiguous[0].holdings[0].name = "알파벳".into();
+        assert_eq!(import(fresh.clone(), ambiguous.clone()).await?.unresolved_stocks, ["알파벳"]);
+        ambiguous[0].holdings[0].symbol = Some("GOOG".into());
+        assert!(import(fresh.clone(), ambiguous).await?.unresolved_stocks.is_empty());
+        assert_eq!(model::load_stock(&fresh, 2).await?.unwrap().symbol.as_deref(), Some("GOOG"));
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn broker_files_reuse_source_rows_and_keep_parent_links_across_ticker_changes() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let db = crate::db::connect(&dir.path().join("portfolio.db")).await?;
@@ -1917,14 +2042,10 @@ mod tests {
             name: Some("Coherent".into()), symbol: Some(Some("COHR".into())),
             asset_class: Some(EQUITY.into()), ..Default::default()
         }]).await?.ids[0];
-        stock::ActiveModel {
-            portfolio_id: Set(db.id), id: Set(parent), display_name: Set(Some("코히런트".into())),
-            ..Default::default()
-        }.update(&db.conn).await?;
-        stock::ActiveModel {
-            portfolio_id: Set(db.id), id: Set(sources[0].id), parent_id: Set(Some(parent)),
-            ..Default::default()
-        }.update(&db.conn).await?;
+        let txn = db.begin_write().await?;
+        stock_catalog::save_source(&txn.conn, db.id, parent, None, None, Some("코히런트"), None).await?;
+        stock_catalog::link(&txn, sources[0].id, Some(parent)).await?;
+        txn.commit().await?;
         let with_codes = csv.replace("300000,", "300000,cohr.K").replace("150000,", "150000,MRVL");
         let (_, coded) = parse_kb_csv(with_codes.as_bytes(), 1500.0)?;
         assert_eq!(coded[0].holdings[0].symbol.as_deref(), Some("COHR.K"));
@@ -2083,17 +2204,13 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let db = crate::db::connect(&dir.path().join("portfolio.db")).await.unwrap();
         let txn = db.begin_write().await.unwrap();
-        let id = txn.next_id(LocalId::Stock).await.unwrap();
-        stock::ActiveModel {
-            portfolio_id: Set(txn.id),
-            id: Set(id),
+        let active = stock::ActiveModel {
             family_only: Set(true),
-            name: Set("엔비디아".into()),
-            symbol: Set(Some("NVDA".into())),
             asset_class: Set(EQUITY.into()),
             target_weight: Set(Some(15.0)),
             ..Default::default()
-        }.insert(&txn.conn).await.unwrap();
+        };
+        let id = stock_catalog::save(&txn, None, active, "엔비디아", Some("NVDA"), None).await.unwrap();
         txn.commit().await.unwrap();
 
         // 첫 계좌에는 빈 잔고가 남아 있고 두 번째 계좌에 나중에 평가액만 들어온다.
