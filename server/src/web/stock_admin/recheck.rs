@@ -93,6 +93,20 @@ async fn candidates(txn: &Txn, p: &Portfolio) -> anyhow::Result<Vec<Candidate>> 
         }
         let code = codes.first();
         let parent = code.and_then(|symbol| Stock::by_symbol(&p.stocks, symbol));
+        let mut listing_issue = None;
+        if let Some(symbol) = code {
+            for currency in positions
+                .iter()
+                .map(|p| &p.currency)
+                .collect::<BTreeSet<_>>()
+            {
+                listing_issue =
+                    crate::stock_listings::automatic_conflict(&txn.conn, symbol, currency).await?;
+                if listing_issue.is_some() {
+                    break;
+                }
+            }
+        }
         let conflicting_name = p.stocks.iter().any(|s| {
             s.symbol.is_some()
                 && s.name.eq_ignore_ascii_case(&source.name)
@@ -108,6 +122,8 @@ async fn candidates(txn: &Txn, p: &Portfolio) -> anyhow::Result<Vec<Candidate>> 
             Some("일치하는 공유 별칭이 없습니다")
         } else if missing {
             Some("계좌별 후보가 다릅니다. 계좌를 분리해 확인하세요")
+        } else if listing_issue.is_some() {
+            listing_issue.as_deref()
         } else if conflicting_name
             || parent
                 .is_some_and(|s| s.family_only || s.asset_class != EQUITY || s.parent_id.is_some())

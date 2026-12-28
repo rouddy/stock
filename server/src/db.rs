@@ -165,7 +165,7 @@ async fn mysql_add_column(db: &DatabaseConnection, sql: &str) -> Result<()> {
     }
 }
 
-async fn migrate_mysql(db: &DatabaseConnection, target: &DatabaseTarget) -> Result<()> {
+async fn migrate_mysql_through_stock_master(db: &DatabaseConnection, target: &DatabaseTarget) -> Result<i32> {
     db.execute_unprepared(
         "CREATE TABLE IF NOT EXISTS schema_migrations (version INT PRIMARY KEY) ENGINE=InnoDB",
     )
@@ -222,6 +222,11 @@ async fn migrate_mysql(db: &DatabaseConnection, target: &DatabaseTarget) -> Resu
     if version < 13 {
         stock_master::mysql(db).await?;
     }
+    Ok(version.max(13))
+}
+
+async fn migrate_mysql(db: &DatabaseConnection, target: &DatabaseTarget) -> Result<()> {
+    let version = migrate_mysql_through_stock_master(db, target).await?;
     if version < 14 {
         db.execute_unprepared(include_str!("../migrations/mysql/014_stock_mappings.sql")).await?;
         let txn = db.begin().await?;
@@ -252,7 +257,11 @@ async fn migrate_mysql(db: &DatabaseConnection, target: &DatabaseTarget) -> Resu
     }
     if version < 18 {
         db.execute_unprepared(include_str!("../migrations/mysql/018_family_stock_links.sql")).await?;
-        db.execute_unprepared("INSERT IGNORE INTO schema_migrations VALUES (18)").await?;
+        let txn = db.begin().await?;
+        if txn.execute_unprepared("INSERT IGNORE INTO schema_migrations VALUES (18)").await?.rows_affected() > 0 {
+            backfill_family_stock_links(&txn).await?;
+        }
+        txn.commit().await?;
     }
     Ok(())
 }
@@ -410,9 +419,57 @@ async fn migrate_sqlite(db: &DatabaseConnection, target: &DatabaseTarget) -> Res
     }
     if version < 24 {
         txn.execute_unprepared(include_str!("../migrations/024_family_stock_links.sql")).await?;
+        backfill_family_stock_links(&txn).await?;
         txn.execute_unprepared("PRAGMA user_version = 24").await?;
     }
     txn.commit().await?;
+    Ok(())
+}
+
+// 예전 가족 전용 분류는 이름만 저장했다. 같은 가족 안에서 양쪽 모두 일대일인 경우에만
+// 기존 분류를 이어 쓰며, 여러 사람의 동명 주식과 잔고가 없는 분류는 추정하지 않는다.
+async fn backfill_family_stock_links(txn: &sea_orm::DatabaseTransaction) -> Result<()> {
+    use crate::{model::HOLDING_EPSILON, stock_catalog::sql};
+    use std::collections::HashMap;
+    let rows = txn.query_all_raw(sql(txn,
+        "SELECT a.portfolio_id, a.id AS stock_id, u.id AS member, b.id AS original
+         FROM portfolio_stocks a
+         JOIN portfolio_stock_sources x ON x.portfolio_id=a.portfolio_id AND x.stock_id=a.id
+         JOIN portfolios mine ON mine.id=a.portfolio_id JOIN users me ON me.id=mine.user_id
+         JOIN users u ON COALESCE(u.parent_id,u.id)=COALESCE(me.parent_id,me.id) AND u.id<>me.id
+         JOIN portfolios p ON p.user_id=u.id
+         JOIN portfolio_stocks b ON b.portfolio_id=p.id
+         JOIN portfolio_stock_sources y ON y.portfolio_id=p.id AND y.stock_id=b.id
+         WHERE a.family_only AND a.stock_master_id IS NULL AND a.asset_class='equity'
+           AND NOT b.family_only AND b.stock_master_id IS NULL AND b.asset_class='equity'
+           AND x.alias_master_id IS NULL AND y.alias_master_id IS NULL
+           AND LOWER(x.original_name)=LOWER(COALESCE(y.display_name,y.original_name))
+           AND EXISTS (SELECT 1 FROM portfolio_holdings h
+               WHERE h.portfolio_id=p.id AND h.stock_id=b.id
+                 AND (ABS(h.market_value)>? OR ABS(COALESCE(h.quantity,0))>?))
+           AND NOT EXISTS (SELECT 1 FROM portfolio_family_stock_links f
+               WHERE f.portfolio_id=a.portfolio_id AND f.stock_id=a.id)",
+        [HOLDING_EPSILON.into(), HOLDING_EPSILON.into()])).await?;
+    let mut pairs = Vec::new();
+    let mut classifications = HashMap::new();
+    let mut originals = HashMap::new();
+    for row in rows {
+        let portfolio: i64 = row.try_get("", "portfolio_id")?;
+        let stock: i64 = row.try_get("", "stock_id")?;
+        let Ok(member) = crate::family::member_id(row.try_get("", "member")?, row.try_get("", "original")?) else {
+            continue;
+        };
+        *classifications.entry((portfolio, stock)).or_insert(0) += 1;
+        *originals.entry((portfolio, member)).or_insert(0) += 1;
+        pairs.push((portfolio, stock, member));
+    }
+    for (portfolio, stock, member) in pairs {
+        if classifications[&(portfolio, stock)] == 1 && originals[&(portfolio, member)] == 1 {
+            txn.execute_raw(sql(txn,
+                "INSERT INTO portfolio_family_stock_links(portfolio_id,stock_id,member_stock_id) VALUES(?,?,?)",
+                [portfolio.into(), stock.into(), member.into()])).await?;
+        }
+    }
     Ok(())
 }
 
@@ -511,10 +568,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn v19_account_mappings_preserve_decisions_and_split_balances() -> Result<()> {
-        use crate::entity::stock_mapping;
-        use sea_orm::{EntityTrait, QueryOrder};
-
+    async fn s15_sqlite_v19_account_mappings_preserve_decisions_and_split_balances() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("v19.db");
         let db = v17_database(&path).await?;
@@ -522,10 +576,46 @@ mod tests {
         let txn = db.begin().await?;
         stock_master::sqlite(&txn).await?;
         txn.commit().await?;
+        check_identity_upgrade(db, DatabaseTarget::Sqlite(path)).await
+    }
+
+    #[tokio::test]
+    #[ignore = "requires STOCK_TEST_MYSQL_URL pointing at a fresh, disposable MySQL database"]
+    async fn s15_mysql_v13_identity_upgrade() -> Result<()> {
+        let target = DatabaseTarget::try_from(std::env::var("STOCK_TEST_MYSQL_URL")?)?;
+        let DatabaseTarget::Mysql(url) = &target else { anyhow::bail!("빈 MySQL 테스트 DB가 필요합니다") };
+        let db = mysql_pool(url).await?;
+        let existing = db.query_one_raw(Statement::from_string(DbBackend::MySql,
+            "SELECT 1 FROM information_schema.tables WHERE table_schema=DATABASE() LIMIT 1")).await?;
+        ensure!(existing.is_none(), "기존 테이블이 있는 DB에서는 이관 테스트를 실행할 수 없습니다");
+        assert_eq!(migrate_mysql_through_stock_master(&db, &target).await?, 13);
+        assert_eq!(mysql_version(&db).await?, 13);
+        db.execute_unprepared("INSERT INTO portfolios(id) VALUES (1)").await?;
+        crate::portfolio_db::initialize(&db, 1).await?;
+        check_identity_upgrade(db, target).await
+    }
+
+    async fn check_identity_upgrade(db: DatabaseConnection, target: DatabaseTarget) -> Result<()> {
+        use crate::entity::stock_mapping;
+        use sea_orm::{EntityTrait, QueryOrder};
+        db.execute_unprepared(
+            "INSERT INTO users(id,google_sub,email,parent_id) VALUES
+               (11,'viewer','viewer@example.com',NULL),(12,'relative','relative@example.com',11);
+             UPDATE portfolios SET user_id=11 WHERE id=0;
+             UPDATE portfolios SET user_id=12 WHERE id=1;
+             INSERT INTO portfolio_stocks(portfolio_id,id,asset_class,family_only,target_weight)
+               VALUES (0,7,'equity',TRUE,17),(0,8,'equity',TRUE,23),
+                      (1,7,'equity',FALSE,NULL),(1,8,'equity',FALSE,NULL),(1,9,'equity',FALSE,NULL);
+             INSERT INTO portfolio_stock_sources(portfolio_id,stock_id,original_name) VALUES
+               (0,7,'가족 단일'),(0,8,'가족 동명'),(1,7,'가족 단일'),(1,8,'가족 동명'),(1,9,'가족 동명');
+             INSERT INTO portfolio_holdings(portfolio_id,id,stock_id,currency,market_value) VALUES
+               (1,1,7,'KRW',100),(1,2,8,'KRW',20),(1,3,9,'KRW',50)"
+        ).await?;
         db.execute_unprepared(
             "INSERT INTO portfolio_accounts(portfolio_id,id,company,account_number,account_type)
               VALUES (0,1,'KB증권','011','general'),(0,2,'KB증권','022','general'),(1,3,'타사','033','isa');
              INSERT INTO stock_master(id,name,symbol) VALUES (10,'대표','COHR');
+             INSERT INTO stock_aliases(broker,alias_name,stock_master_id) VALUES ('KB증권','옛 표기',10);
              INSERT INTO portfolio_stocks(portfolio_id,id,stock_master_id,asset_class,target_weight,note)
               VALUES (0,1,10,'equity',12,'대표 메모'),(0,2,NULL,'equity',8,'원본 메모'),
                      (0,3,NULL,'equity',NULL,NULL),(0,4,NULL,'cash',NULL,NULL);
@@ -539,7 +629,24 @@ mod tests {
         ).await?;
         db.close().await?;
         for _ in 0..2 {
-            let db = connect(&path).await?;
+            let db = PortfolioDb::default_portfolio(target.connect().await?);
+            match target {
+                DatabaseTarget::Mysql(_) => assert_eq!(mysql_version(&db.conn).await?, 18),
+                DatabaseTarget::Sqlite(_) => assert_eq!(sqlite_version(&db.conn).await?, SQLITE_VERSION),
+            }
+            for query in [
+                "SELECT 1 FROM stock_listings WHERE source='migration' AND valid_from IS NULL AND active_master_id=10",
+                "SELECT 1 FROM stock_alias_events WHERE source='migration' AND action='share' AND stock_master_id=10",
+                "SELECT 1 FROM portfolio_family_stock_links WHERE portfolio_id=0",
+            ] {
+                let result = db.conn.query_all_raw(Statement::from_string(db.conn.get_database_backend(), query)).await?;
+                assert_eq!(result.len(), 1, "{query}");
+            }
+            let (family, count) = crate::family::snapshot(&db).await?;
+            assert_eq!(count, 2);
+            assert_eq!(family.stock(7).unwrap().target_weight, Some(17.));
+            assert!(family.stock(8).is_none());
+            assert_eq!(family.stocks.iter().filter(|s| s.name=="가족 동명" && s.id<0).count(), 2);
             let records = stock_mapping::Entity::find().order_by_asc(stock_mapping::Column::StockId)
                 .all(&db.conn).await?;
             assert_eq!(records.len(), 3);

@@ -32,7 +32,11 @@ impl Decision {
         }
     }
 
-    pub(super) fn review(row: &mut ParsedHolding, original: Option<i64>, cause: impl Into<String>) -> Self {
+    pub(super) fn review(
+        row: &mut ParsedHolding,
+        original: Option<i64>,
+        cause: impl Into<String>,
+    ) -> Self {
         row.symbol = None;
         Self {
             conflict: Some(cause.into()),
@@ -139,6 +143,19 @@ impl<'a> AccountIdentity<'a> {
             .map(Stock::effective_id)
             .collect();
         let confirmed_id = (confirmed.len() == 1).then(|| *confirmed.first().unwrap());
+        // 같은 대표에 여러 원본이 연결되어도 파일 행 순서로 잔고의 소유 원본을 바꾸지 않는다.
+        let linked_source = |target| {
+            let mut matches = stocks.iter().filter(|s| {
+                s.parent_id == Some(target)
+                    && local(s)
+                    && (same_name(s)
+                        || records
+                            .iter()
+                            .any(|r| r.stock_id == s.id && r.status == "confirmed"))
+            });
+            let first = matches.next()?;
+            matches.next().is_none().then_some(first.id)
+        };
         let manual = records
             .iter()
             .any(|r| r.status == "confirmed" && r.evidence == "manual");
@@ -158,8 +175,14 @@ impl<'a> AccountIdentity<'a> {
             let target = Stock::by_symbol(stocks, &code);
             let target_id = target.map(|s| s.id);
             let same = target_id.is_some_and(|id| confirmed.contains(&id));
-            if let Some(reason) = crate::stock_listings::conflict(&db.conn, &code, stock_catalog::exchange_hint(&code),
-                !self.api && !(manual && same)).await? {
+            if let Some(reason) = crate::stock_listings::conflict(
+                &db.conn,
+                &code,
+                stock_catalog::exchange_hint(&code),
+                !self.api && !(manual && same),
+            )
+            .await?
+            {
                 return Ok(Decision::review(h, unresolved, reason));
             }
             if !self.api {
@@ -205,11 +228,15 @@ impl<'a> AccountIdentity<'a> {
                     format!("{code}에 해당하는 원장 종목이 여러 개입니다"),
                 ));
             }
+            let linked = target_id.and_then(linked_source);
             let id = infer_metadata(h, stocks, sectors);
             return Ok(Decision {
                 prior,
                 split,
-                ..Decision::found(id, if self.api { "broker_code" } else { "file_code" })
+                ..Decision::found(
+                    linked.or(id),
+                    if self.api { "broker_code" } else { "file_code" },
+                )
             });
         }
         if !unique {
@@ -247,11 +274,8 @@ impl<'a> AccountIdentity<'a> {
                     "이 계좌의 확인 기록과 현재 별칭이 다릅니다",
                 ));
             }
-            let original = stocks
-                .iter()
-                .find(|s| s.parent_id == Some(id) && same_name(s) && local(s));
             return Ok(Decision::found(
-                Some(original.map_or(id, |s| s.id)),
+                Some(linked_source(id).unwrap_or(id)),
                 if manual { "manual" } else { "account" },
             ));
         }
@@ -275,6 +299,12 @@ impl<'a> AccountIdentity<'a> {
                 ));
             }
             stock_catalog::Match::Unique(symbol) => {
+                if let Some(reason) =
+                    crate::stock_listings::automatic_conflict(&db.conn, &symbol, &h.currency)
+                        .await?
+                {
+                    return Ok(Decision::review(h, unresolved, reason));
+                }
                 let target = Stock::by_symbol(stocks, &symbol);
                 if let (Some(id), Some(_)) = (unresolved, target) {
                     // 원본과 대표에 서로 다른 전략이 있을 수 있다.
@@ -301,6 +331,16 @@ impl<'a> AccountIdentity<'a> {
         if let Some(id) = unresolved {
             return Ok(Decision::found(Some(id), "original"));
         }
+        if matches!(
+            name.to_ascii_lowercase().as_str(),
+            "알파벳" | "구글" | "alphabet" | "google"
+        ) {
+            return Ok(Decision::review(
+                h,
+                None,
+                "주식 종류(A주·C주)가 없습니다. 티커를 확인하세요",
+            ));
+        }
         if !named.is_empty() {
             if let [only] = named.as_slice() {
                 if local(only) || unbound(only) {
@@ -321,7 +361,7 @@ impl<'a> AccountIdentity<'a> {
                 "다른 계좌 또는 다른 주식과 이름이 같습니다",
             ));
         }
-        if stocks.iter().any(|s| same_name(s)) {
+        if stocks.iter().any(same_name) {
             // 다른 계좌에서만 관측한 미확인 원본을 재사용하지 않는다.
             return Ok(Decision::found(None, "unresolved"));
         }

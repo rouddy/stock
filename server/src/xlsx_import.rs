@@ -95,6 +95,7 @@ pub struct ImportAccountSummary {
     pub total: usize,
     pub holdings: Vec<String>,
     pub changes: Vec<preview::Change>,
+    pub duplicate_groups: Vec<preview::DuplicateGroup>,
 }
 
 /// 전체 임포트 결과
@@ -1076,12 +1077,13 @@ fn infer_metadata(
     let sym_upper = holding.symbol.as_deref().unwrap_or("").trim().to_ascii_uppercase();
 
     if holding.asset_class.as_deref() == Some("cash") {
-        return db_stocks.iter().find(|s| s.symbol.is_none() && s.name.trim().eq_ignore_ascii_case(&name_trim))
+        return db_stocks.iter().find(|s| s.asset_class == "cash" && s.symbol.is_none() && s.name.trim().eq_ignore_ascii_case(&name_trim))
             .map(|s| s.id);
     }
 
     // 1. 명시된 티커가 있으면 이름이 같은 다른 티커 종목과 합치지 않는다.
-    if let Some(existing) = find_matching_stock(&name_trim, &sym_upper, db_stocks) {
+    if let Some(existing) = find_matching_stock(&name_trim, &sym_upper, db_stocks)
+        && existing.asset_class != "cash" {
         if holding.symbol.is_none() {
             holding.symbol = existing.symbol.clone();
         }
@@ -1129,8 +1131,9 @@ fn infer_metadata(
         KnownRule { pattern: "sol ai반도체", symbol: Some("0167A0.KS"), sector: Some("AI Infrastructure"), asset_class: "equity", tags: &[] },
         // AI Companies & Platforms
         KnownRule { pattern: "알파벳 c", symbol: Some("GOOG"), sector: Some("AI Companies & Platforms"), asset_class: "equity", tags: &[] },
-        KnownRule { pattern: "알파벳", symbol: Some("GOOGL"), sector: Some("AI Companies & Platforms"), asset_class: "equity", tags: &[] },
-        KnownRule { pattern: "google", symbol: Some("GOOGL"), sector: Some("AI Companies & Platforms"), asset_class: "equity", tags: &[] },
+        KnownRule { pattern: "알파벳 a", symbol: Some("GOOGL"), sector: Some("AI Companies & Platforms"), asset_class: "equity", tags: &[] },
+        KnownRule { pattern: "alphabet class a", symbol: Some("GOOGL"), sector: Some("AI Companies & Platforms"), asset_class: "equity", tags: &[] },
+        KnownRule { pattern: "alphabet class c", symbol: Some("GOOG"), sector: Some("AI Companies & Platforms"), asset_class: "equity", tags: &[] },
         KnownRule { pattern: "팔란티어", symbol: Some("PLTR"), sector: Some("AI Companies & Platforms"), asset_class: "equity", tags: &[] },
         KnownRule { pattern: "palantir", symbol: Some("PLTR"), sector: Some("AI Companies & Platforms"), asset_class: "equity", tags: &[] },
         KnownRule { pattern: "마이크로소프트", symbol: Some("MSFT"), sector: Some("AI Companies & Platforms"), asset_class: "equity", tags: &[] },
@@ -1545,8 +1548,11 @@ pub async fn apply_snapshot(
             let broker_supplied_code = api_provider.is_some() && h.symbol.is_some();
             let unique = name_counts[&(h.currency.clone(), h.name.trim().to_ascii_uppercase())] == 1;
             let mut decision = identity.resolve(db, h, &known_stocks, &db_sectors, unique, &used_sources).await?;
-            if decision.evidence == "rule" && let Some(code) = h.symbol.as_deref()
-                && let Some(reason) = crate::stock_listings::conflict(&db.conn, code, stock_catalog::exchange_hint(code), true).await? {
+            if matches!(decision.evidence, "rule" | "name")
+                && let Some(code) = h.symbol.as_deref().or_else(|| decision.stock
+                    .and_then(|id| known_stocks.iter().find(|s| s.id==id))
+                    .and_then(|s| s.symbol.as_deref()))
+                && let Some(reason) = crate::stock_listings::automatic_conflict(&db.conn, code, &h.currency).await? {
                 decision = identity::Decision::review(h, None, reason);
             }
             if decision.conflict.is_none() && let Some(code) = h.symbol.as_deref()
@@ -1611,22 +1617,28 @@ pub async fn apply_snapshot(
                         .map(str::trim)
                         .filter(|s| !s.is_empty())
                         .map(str::to_ascii_uppercase);
+                    let split_from = prior_source.filter(|_| decision.split).map(|i| &known_stocks[i]);
                     let active = stock::ActiveModel {
                         family_only: Set(false),
                         asset_class: Set(ac),
                         target_weight: Set(None),
-                        exposures: Set("[]".into()),
-                        strategy_tags: Set(serde_json::to_string(&h.strategy_tags)?),
-                        note: Set(None),
+                        exposures: Set(serde_json::to_string(split_from.map_or(&[][..], |s| &s.exposures))?),
+                        strategy_tags: Set(serde_json::to_string(split_from.map_or(&h.strategy_tags, |s| &s.strategy_tags))?),
+                        note: Set(split_from.and_then(|s| s.note.clone())),
                         created_at: Set(ts.clone()),
                         updated_at: Set(ts.clone()),
                         ..Default::default()
                     };
-                    let sid = stock_catalog::save(db, None, active, h.name.trim(), symbol.as_deref(), None).await?;
+                    let sid = stock_catalog::save(db, None, active, h.name.trim(), symbol.as_deref(),
+                        split_from.and_then(|s| s.display_name.as_deref())).await?;
                     let mut new_stock = model::load_stock(db, sid).await?.context("등록한 종목을 찾을 수 없습니다")?;
-                    if decision.split && let Some(idx) = prior_source {
-                        new_stock.sector_weights.clone_from(&known_stocks[idx].sector_weights);
+                    if let Some(original) = split_from {
+                        new_stock.sector_weights.clone_from(&original.sector_weights);
                         replace_stock_sectors(db, new_stock.id, &new_stock.sector_weights).await?;
+                        db.conn.execute_raw(stock_catalog::sql(&db.conn,
+                            "UPDATE portfolio_stock_mappings SET stock_id=?
+                             WHERE portfolio_id=? AND account_id=? AND currency=? AND stock_id=?",
+                            [sid.into(), db.id.into(), account_id.into(), h.currency.as_str().into(), original.id.into()])).await?;
                     } else if let Some(sector_id) = sector_id {
                         new_stock.sector_weights.insert(sector_id, 100.0);
                         replace_stock_sectors(db, new_stock.id, &new_stock.sector_weights).await?;
@@ -1754,7 +1766,7 @@ pub async fn apply_snapshot(
                     reason: "absent", conflict: None, duplicate: false,
                 });
                 warnings.push(format!(
-                    "{} (계좌 {}): 파일에 없는 기존 보유 내역 '{}'이(가) 삭제되었습니다 (종목 모니터링 목록에는 유지)",
+                    "{} (계좌 {}): 파일에 '{}' 잔고가 없습니다. 반영 시 잔고만 삭제하고 종목과 설정은 유지합니다.",
                     account_data.company, account_data.account_number, stock_name
                 ));
             }
@@ -1771,9 +1783,10 @@ pub async fn apply_snapshot(
         .update(&db.conn)
         .await?;
 
-        preview::duplicates(&mut changes, &mut warnings, &account_data.account_number);
+        let duplicate_groups = preview::duplicates(&mut changes, &mut warnings, &account_data.account_number);
         summaries.push(ImportAccountSummary {
             changes,
+            duplicate_groups,
             company: account_data.company.clone(),
             account_number: account_data.account_number.clone(),
             account_type: account_data.account_type.label().to_string(),

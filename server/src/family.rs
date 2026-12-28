@@ -209,7 +209,7 @@ fn owner(user: &User, label: &str) -> String {
 }
 
 // 개인 원장의 양수 ID와 구분하며 브라우저에서도 정밀도를 유지한다.
-fn member_id(member: i64, local: i64) -> Result<i64> {
+pub(crate) fn member_id(member: i64, local: i64) -> Result<i64> {
     ensure!(
         (1..(1 << 21)).contains(&member) && (1..(1i64 << 32)).contains(&local),
         "통합 ID 범위 초과"

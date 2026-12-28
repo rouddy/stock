@@ -48,25 +48,49 @@ pub struct Change {
     pub stock_id: i64,
 }
 
-pub(super) fn duplicates(changes: &mut [Change], warnings: &mut Vec<String>, account: &str) {
-    let mut counts = BTreeMap::new();
+#[derive(Debug, Clone, Serialize)]
+pub struct DuplicateGroup {
+    pub stock_id: i64,
+    pub name: String,
+    pub symbol: Option<String>,
+    pub currency: String,
+    pub rows: usize,
+    pub quantity: Option<f64>,
+    pub market_value: f64,
+}
+
+/// 삭제 예정 행은 제외한다. 한 행이라도 수량이 없으면 일부만 더한 값을 총수량으로 보이지 않는다.
+pub(super) fn duplicates(
+    changes: &mut [Change],
+    warnings: &mut Vec<String>,
+    account: &str,
+) -> Vec<DuplicateGroup> {
+    let mut groups = BTreeMap::new();
     for row in changes.iter().filter(|r| r.action != "delete") {
-        *counts
+        let group = groups
             .entry((row.stock_id, row.currency.clone()))
-            .or_insert(0) += 1;
+            .or_insert_with(|| DuplicateGroup {
+                stock_id: row.stock_id,
+                name: row.matched_name.clone().unwrap_or_else(|| row.name.clone()),
+                symbol: row.symbol.clone(),
+                currency: row.currency.clone(),
+                rows: 0,
+                quantity: Some(0.),
+                market_value: 0.,
+            });
+        group.rows += 1;
+        group.quantity = group.quantity.zip(row.quantity).map(|(sum, q)| sum + q);
+        group.market_value += row.market_value;
     }
+    groups.retain(|_, g| g.rows > 1);
     for row in changes.iter_mut().filter(|r| r.action != "delete") {
-        let count = counts[&(row.stock_id, row.currency.clone())];
-        if count > 1 {
-            row.duplicate = true;
-        }
+        row.duplicate = groups.contains_key(&(row.stock_id, row.currency.clone()));
     }
-    for ((id, currency), count) in counts.into_iter().filter(|(_, n)| *n > 1) {
-        if let Some(row) = changes
-            .iter()
-            .find(|row| row.stock_id == id && row.currency == currency)
-        {
-            warnings.push(format!("{account} · {} ({currency}) 잔고가 {count}행입니다. 모두 합산되므로 중복 여부를 확인하세요.", row.name));
-        }
+    for group in groups.values() {
+        warnings.push(format!(
+            "{account} · {} ({}) 잔고가 {}행입니다. 모두 합산되므로 중복 여부를 확인하세요.",
+            group.name, group.currency, group.rows
+        ));
     }
+    groups.into_values().collect()
 }

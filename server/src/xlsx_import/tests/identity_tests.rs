@@ -29,6 +29,62 @@ async fn upload(db: &PortfolioDb, data: Vec<ParsedAccountData>) -> Result<Import
 }
 
 #[tokio::test]
+async fn s01_reordered_file_codes_retain_each_linked_source_and_balance() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let db = crate::db::connect(&dir.path().join("sources.db")).await?;
+    crate::ops::upsert_stocks(
+        &db,
+        vec![StockInput {
+            name: Some("대표".into()),
+            symbol: Some(Some("COHR".into())),
+            asset_class: Some(EQUITY.into()),
+            ..Default::default()
+        }],
+    )
+    .await?;
+    let mut rows = [("첫 원본", 100.), ("둘째 원본", 200.)].map(|(name, value)| ParsedHolding {
+        name: name.into(),
+        ..sample_nvda_holding(value)
+    });
+    upload(&db, sample_parsed("111", rows.to_vec())).await?;
+    let txn = db.begin_write().await?;
+    for id in [2, 3] {
+        stock_catalog::link(&txn, id, Some(1)).await?;
+    }
+    txn.commit().await?;
+    rows.reverse();
+    for code in [Some("COHR.K"), None] {
+        for h in &mut rows {
+            h.symbol = code.map(str::to_owned);
+        }
+        let result = upload(&db, sample_parsed("111", rows.to_vec())).await?;
+        assert_eq!(
+            (result.accounts[0].updated, result.accounts[0].deleted),
+            (2, 0)
+        );
+        for (id, value) in [(1, 100.), (2, 200.)] {
+            let row = model::load_holding(&db, id).await?.unwrap();
+            assert_eq!((row.stock_id, row.market_value), (id + 1, value));
+        }
+    }
+    let txn = db.begin_write().await?;
+    stock_catalog::link(&txn, 3, None).await?;
+    txn.commit().await?;
+    let snap = model::load_snapshot(&db).await?;
+    assert!(
+        snap.holdings
+            .iter()
+            .any(|r| r.stock_id == 3 && r.market_value == 200.)
+    );
+    assert!(
+        snap.holdings
+            .iter()
+            .any(|r| r.stock_id == 1 && r.market_value == 100.)
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn s04_account_remembers_multiple_file_names_with_or_without_symbol() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let db = crate::db::connect(&dir.path().join("alternating.db")).await?;
@@ -96,6 +152,31 @@ async fn s05_homonyms_are_isolated_by_account_even_during_one_upload() -> Result
         assert_eq!(snapshot.stocks.len(), 2);
         assert_ne!(snapshot.holdings[0].stock_id, snapshot.holdings[1].stock_id);
     }
+    // 수기 입력과 MCP에서도 우연히 먼저 조회된 계좌의 행에 덮어쓰지 않는다.
+    for code in [None, Some("GAMMA")] {
+        let change = crate::ops::upsert_stocks(
+            &db,
+            vec![StockInput {
+                name: Some("가상동명주".into()),
+                symbol: code.map(|s| Some(s.into())),
+                note: Some(Some("잘못된 수정".into())),
+                ..Default::default()
+            }],
+        )
+        .await;
+        assert!(change.is_err());
+        let add = crate::ops::upsert_holdings(
+            &db,
+            vec![crate::ops::HoldingInput {
+                name: Some("가상동명주".into()),
+                symbol: code.map(|s| Some(s.into())),
+                market_value: Some(10.),
+                ..Default::default()
+            }],
+        )
+        .await;
+        assert!(add.is_err());
+    }
     upload(&db, vec![file("222", "가상동명주", Some("BETA"))]).await?;
     assert!(model::load_stock(&db, 1).await?.unwrap().symbol.is_none());
     assert_eq!(
@@ -131,7 +212,9 @@ async fn s05_only_requested_account_splits_from_legacy_shared_source() -> Result
          INSERT INTO portfolio_holdings(portfolio_id,id,account_id,stock_id,currency,quantity,market_value)
            VALUES (0,2,2,1,'KRW',3,300);
          UPDATE portfolios SET holding_seq=2,account_seq=2;
-         UPDATE portfolio_stocks SET target_weight=7,note='유지' WHERE id=1"
+         UPDATE portfolio_stocks SET target_weight=7,note='유지' WHERE id=1;
+         INSERT INTO portfolio_stock_mappings(portfolio_id,account_id,stock_id,currency,raw_name,source,status,evidence,last_seen_at)
+           VALUES (0,2,1,'KRW','동명','legacy','observed','legacy','2026-01-01')"
     ).await?;
     let result = upload(&db, vec![file("222", "동명", Some("ALFA"))]).await?;
     assert!(result.warnings.iter().any(|w| w.contains("분리")));
@@ -147,10 +230,71 @@ async fn s05_only_requested_account_splits_from_legacy_shared_source() -> Result
         (None, Some(7.), Some("유지"))
     );
     assert_eq!(snap.stock(2).unwrap().symbol.as_deref(), Some("ALFA"));
+    assert_eq!(snap.stock(2).unwrap().note.as_deref(), Some("유지"));
     assert!(snap.stock(2).unwrap().target_weight.is_none());
     assert_eq!(
         snap.holdings.iter().find(|h| h.id == 2).unwrap().stock_id,
         2
+    );
+    upload(&db, vec![file("222", "동명", None)]).await?;
+    let records = stock_mapping::Entity::find().all(&db.conn).await?;
+    assert!(records.iter().all(|r| r.account_id == r.stock_id));
+    Ok(())
+}
+
+#[tokio::test]
+async fn s06_bare_alphabet_is_not_a_share_class_even_without_shared_aliases() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let db = crate::db::connect(&dir.path().join("share-class.db")).await?;
+    let result = upload(
+        &db,
+        vec![
+            file("111", "알파벳", None),
+            file("222", "알파벳 A", None),
+            file("333", "알파벳 C", None),
+        ],
+    )
+    .await?;
+    assert_eq!(result.unresolved_stocks, ["알파벳"]);
+    assert!(result.accounts[0].changes[0].conflict.is_some());
+    assert_eq!(
+        result.accounts[1].changes[0].symbol.as_deref(),
+        Some("GOOGL")
+    );
+    assert_eq!(
+        result.accounts[2].changes[0].symbol.as_deref(),
+        Some("GOOG")
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn s06_automatic_alias_checks_market_currency_but_keeps_won_valuations() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let db = crate::db::connect(&dir.path().join("currency.db")).await?;
+    let txn = db.begin_write().await?;
+    stock_catalog::confirm_listing(&txn.conn, "012345", "공통표기", Some("KOSPI")).await?;
+    stock_catalog::confirm_listing(&txn.conn, "OTHR", "해외평가", Some("NASDAQ")).await?;
+    txn.conn
+        .execute_unprepared(
+            "INSERT INTO portfolio_fx_rates(portfolio_id,currency,rate) VALUES (0,'USD',1500)",
+        )
+        .await?;
+    txn.commit().await?;
+    let mut foreign = file("111", "공통표기", None);
+    foreign.holdings[0].currency = "USD".into();
+    let result = upload(&db, vec![foreign, file("222", "해외평가", None)]).await?;
+    assert_eq!(result.unresolved_stocks, ["공통표기"]);
+    assert!(
+        result.accounts[0].changes[0]
+            .conflict
+            .as_ref()
+            .unwrap()
+            .contains("통화")
+    );
+    assert_eq!(
+        result.accounts[1].changes[0].symbol.as_deref(),
+        Some("OTHR")
     );
     Ok(())
 }
@@ -218,6 +362,26 @@ fn s12_domestic_digits_are_repaired_without_modifying_foreign_numbers() {
 }
 
 #[tokio::test]
+async fn s11_missing_quantity_keeps_the_value_but_hides_the_group_quantity() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let db = crate::db::connect(&dir.path().join("partial.db")).await?;
+    let mut data = file("111", "총수량 확인", Some("XYZA"));
+    let mut partial = data.holdings[0].clone();
+    partial.quantity = None;
+    partial.price = None;
+    partial.market_value = 70.;
+    data.holdings.push(partial);
+    let summary = upload(&db, vec![data]).await?;
+    let group = &summary.accounts[0].duplicate_groups[0];
+    assert_eq!(
+        (group.quantity, group.market_value, group.rows),
+        (None, 170., 2)
+    );
+    assert_eq!(model::load_holdings(&db).await?.len(), 2);
+    Ok(())
+}
+
+#[tokio::test]
 async fn s11_preview_detects_removal_split_rows_and_intervening_changes() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let db = crate::db::connect(&dir.path().join("preview.db")).await?;
@@ -240,6 +404,12 @@ async fn s11_preview_detects_removal_split_rows_and_intervening_changes() -> Res
     let a = &preview.accounts[0];
     assert_eq!((a.inserted, a.updated, a.deleted), (1, 1, 1));
     assert_eq!(a.changes.iter().filter(|c| c.duplicate).count(), 2);
+    assert_eq!(a.duplicate_groups.len(), 1);
+    let group = &a.duplicate_groups[0];
+    assert_eq!(
+        (group.quantity, group.market_value, group.rows),
+        (Some(5.), 60000., 2)
+    );
     let removed = a.changes.iter().find(|c| c.action == "delete").unwrap();
     assert_eq!(
         (removed.previous_quantity, removed.previous_value),
