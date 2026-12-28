@@ -17,7 +17,16 @@ use std::{sync::LazyLock, time::Duration};
 // 공개 시세·상품 자료만 조회한다. 계좌 정보와 증권사 인증 헤더를 보내지 않는다.
 static CLIENT: LazyLock<reqwest::Client> = LazyLock::new(kb::http_client);
 
+#[cfg(test)]
+tokio::task_local! {
+    pub(crate) static TEST_MARKET: fn(&str) -> Result<Vec<u8>>;
+}
+
 async fn download(url: &str) -> Result<Vec<u8>> {
+    #[cfg(test)]
+    if let Ok(result) = TEST_MARKET.try_with(|stub| stub(url)) {
+        return result;
+    }
     let response = CLIENT.get(url).timeout(Duration::from_secs(8)).send().await?;
     kb::limited_body(response, 4 * 1024 * 1024).await
 }

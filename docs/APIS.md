@@ -162,14 +162,14 @@ KB 잔고 요청은 설정에 저장한 계좌번호를 공급자에게 전달�
 | `POST`, `DELETE` | `/api/admin/stock-masters/<id>` | 시스템 관리자 전용. 공통 ID로 표준명·티커·거래소 수정 또는 참조가 없는 종목 삭제 |
 | `POST` | `/api/admin/stock-aliases/create` | 시스템 관리자 전용. `broker`, `alias_name`, `stock_master_id`, `symbol`로 별칭 추가 또는 공유 재개 |
 | `POST`, `DELETE` | `/api/admin/stock-aliases` | 시스템 관리자 전용. 증권사, 별칭, 연결할 공통 종목을 수정하거나 한 연결만 삭제 |
-| `POST` | `/api/import-xlsx` | 지원하는 증권사 잔고 파일(`.xlsx`, `.xls`, `.csv`)을 multipart로 업로드하고 원장에 반영. `dry_run=true`로 계좌별 `changes`(근거·삭제·중복·충돌)와 `preview_id`를 얻고 동일 파일·환율과 확인 번호를 함께 전송해 확정. 사이에 원장·결과가 바뀌면 409로 취소. 기존 직접 호출도 지원. 티커가 없고 미연결인 보유 주식의 원본명은 `unresolved_stocks`에 반환 |
-| `POST` | `/api/import-xlsx-path` | 서버에 있는 잔고 파일을 JSON의 `file_path`로 지정해 반영. 세션과 운영자 Bearer 토큰(`ROCKET_XLSX_PATH_IMPORT_TOKEN`) 모두 필요 |
+| `POST` | `/api/import-xlsx` | 지원하는 증권사 잔고 파일(`.xlsx`, `.xls`, `.csv`)을 multipart로 업로드하고 원장에 반영. `dry_run=true`로 계좌별 `changes`(근거·삭제·중복·충돌), `duplicate_groups`(종목·통화별 중복 의심 합계)와 `preview_id`를 얻고 동일 파일·환율과 확인 번호를 함께 전송해 확정. 사이에 원장·결과가 바뀌면 409로 취소. 기존 직접 호출도 지원. 티커가 없고 미연결인 보유 주식의 원본명은 `unresolved_stocks`에 반환 |
+| `POST` | `/api/import-xlsx-path` | 서버에 있는 잔고 파일을 JSON의 `file_path`로 지정해 반영. `dry_run` 및 `preview_id` 검증 지원. 세션과 운영자 Bearer 토큰(`ROCKET_XLSX_PATH_IMPORT_TOKEN`) 모두 필요 |
 | `POST` | `/api/allocation/asset-classes` | 자산군 일괄 저장 |
 | `POST` | `/api/allocation/sectors` | 섹터 및 벤치마크 ETF 코드 목록 일괄 저장 |
 | `POST` | `/api/allocation/stocks` | 종목별 자산군, 섹터 기여 비중, 목표 비중 일괄 저장 |
 | `GET` | `/api/allocation/family-classifications` | 내 원장에 저장한 가족 전용 종목 분류 조회 |
 | `DELETE` | `/api/allocation/family-classifications/<id>` | 가족 전용 분류 항목 삭제 |
-| `POST` | `/api/sectors/<id>/watchlist` | 해당 섹터의 벤치마크 ETF 상위 구성종목을 관심종목에 추가 |
+| `POST` | `/api/sectors/<id>/watchlist` | `etf`, `symbol`로 해당 섹터의 벤치마크 구성종목을 추가. 유사한 보유 원본이 있으면 `reviewed`에 확인한 `unresolvedIds`를 전달. 기존 종목·후보 변경 시 409 |
 | `GET` | `/api/stocks/search?query={query}` | 종목명·티커·코드로 네이버 증권을 검색하고 표시 정보, 등록 여부와 유사한 미확인 보유 주식 `unresolved_ids`를 반환 |
 | `POST` | `/api/stocks/watchlist` | 검색 결과의 `code`로 시세를 확인하고 내 원장에 모니터링 종목으로 추가. 이미 등록된 종목은 409 반환. 유사 후보가 있으면 `reviewed`에 확인한 ID 배열 필요 |
 | `POST` | `/api/strategy/settings` | 내 전략 원칙, 개정일, 한도 등 설정 변경 |
@@ -193,7 +193,7 @@ GraphQL 쿼리는 `summary`, `stocks`, `holdings`, `accounts`, `strategy`, `sect
 
 ### 공통 종목과 별칭 관리
 
-서버는 Google 인증 이메일이 `ROCKET_SYSTEM_ADMIN_EMAIL`과 일치하는지 확인합니다. 가족 대표나 기본 원장 소유자에게 자동으로 부여되는 권한은 없습니다. `X-Portfolio-View`와 무관하게 모든 사용자가 공유하는 데이터에 적용됩니다. 내 원장에서 티커·대표 종목을 수동으로 연결하면 시스템 관리자가 확인한 원본명만 공유합니다.
+서버는 Google 인증 이메일이 `ROCKET_SYSTEM_ADMIN_EMAIL`과 일치하는지 확인합니다. 가족 대표나 기본 원장 소유자에게 자동으로 부여되는 권한은 없습니다. `X-Portfolio-View`와 무관하게 모든 사용자가 공유하는 데이터에 적용됩니다. 개인 원본을 공유하려면 시스템 관리자가 원본명과 공유할 범위를 확인해야 합니다.
 
 - 공통 종목의 필드는 `id`, `name`, `symbol`, `exchange`입니다. `in_use`는 하나 이상의 원장이 참조하는지 나타냅니다. ID는 변경할 수 없습니다. 비워 둔 거래소는 `null`로 저장합니다. 변경한 티커는 거래소 접미사와 대소문자를 정규화한 뒤 중복을 검사합니다.
 - `listings`는 공통 종목별 현재·과거 코드, 시장, 출처와 검증 여부를 담습니다. 시각은 앱에서 확인한 UTC 기록이며 이관 이전 시작일은 미상입니다. 표준명을 수정할 때 기존 개인 원본명을 보존합니다. `usage`는 개인 정보 없이 원장 참조 수만 집계합니다.
