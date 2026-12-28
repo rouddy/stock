@@ -122,6 +122,26 @@ pub async fn conflict(
     exchange: Option<&str>,
     file: bool,
 ) -> Result<Option<String>> {
+    check_listing(txn, symbol, exchange, file, None).await
+}
+
+/// 별칭과 사전에서 찾은 티커는 거래소와 보유 통화도 대조한다.
+/// 해외 주식의 평가액을 원화로 내보내는 파일은 통화만으로 판정하지 않는다.
+pub async fn automatic_conflict(
+    txn: &DatabaseTransaction,
+    symbol: &str,
+    currency: &str,
+) -> Result<Option<String>> {
+    check_listing(txn, symbol, exchange_hint(symbol), true, Some(currency)).await
+}
+
+async fn check_listing(
+    txn: &DatabaseTransaction,
+    symbol: &str,
+    exchange: Option<&str>,
+    file: bool,
+    currency: Option<&str>,
+) -> Result<Option<String>> {
     let key = canonical_symbol(symbol);
     let rows = Listing::find_by_statement(sql(
         txn,
@@ -130,6 +150,24 @@ pub async fn conflict(
     ))
     .all(txn)
     .await?;
+    if let Some(unit) = currency.filter(|c| *c != "KRW") {
+        let market = rows
+            .iter()
+            .find(|r| r.valid_to.is_none())
+            .and_then(|r| r.exchange.as_deref())
+            .or(exchange);
+        let expected = match market.and_then(venue) {
+            Some("KOSPI" | "KOSDAQ") => Some("KRW"),
+            Some("NASDAQ" | "NYSE" | "AMEX") => Some("USD"),
+            Some("TSE") => Some("JPY"),
+            _ => None,
+        };
+        if expected.is_some_and(|e| e != unit) {
+            return Ok(Some(format!(
+                "{symbol}의 상장 시장과 잔고 통화({unit})가 다릅니다. 티커를 확인하세요"
+            )));
+        }
+    }
     if rows.is_empty() {
         return Ok(None);
     }

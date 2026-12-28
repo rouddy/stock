@@ -14,6 +14,8 @@ use serde_json::{Value, json};
 mod stock_catalog_tests;
 #[path = "personal_stock_tests.rs"]
 mod personal_stock_tests;
+#[path = "schema_scenario_tests.rs"]
+mod schema_scenario_tests;
 
 type Session = Cookie<'static>;
 

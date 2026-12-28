@@ -1735,3 +1735,44 @@ tr.row-unclassified td:first-child {
 table.link-settings th { white-space: normal; }
 .review-links { display: flex; flex-wrap: wrap; gap: 4px 8px; }
 .review-links a { margin-inline-start: 6px; }
+
+.review-table .meta { display: block; margin-top: 3px; font-size: 12px; }
+.link-settings .cell-select { min-width: 94px; padding: 4px; }
+@media (max-width: 680px) {
+  table.data.review-table, .review-table tbody {
+    display: block;
+    min-width: 0;
+  }
+  .review-table thead {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+  }
+  .review-table tr {
+    display: block;
+    padding: 8px 0;
+    border-top: 1px solid var(--axis);
+  }
+  table.data.review-table td {
+    display: block;
+    overflow-wrap: anywhere;
+    white-space: normal;
+    padding: 4px 0 4px 82px;
+    min-height: 1.9em;
+    text-align: right;
+    position: relative;
+    border-bottom: 0;
+  }
+  .review-table td::before {
+    position: absolute;
+    inset-inline-start: 0;
+    content: attr(data-label);
+    color: var(--text-secondary);
+    font-size: 12px;
+    font-weight: 500;
+  }
+  .review-table td:first-child { font-weight: 600; }
+  .import-preview .table-wrap { max-height: 55vh; }
+}

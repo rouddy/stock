@@ -275,6 +275,17 @@ pub async fn write_stocks(db:&PortfolioDb,items:Vec<StockInput>,create_only:bool
     Ok(WriteResult { ids, warnings })
 }
 
+// 엑셀에서 계좌별로 분리한 동명 종목을 수기 입력·MCP에서 순서만으로 선택하지 않는다.
+fn one_named_stock<'a>(stocks: &'a [Stock], name: &str, unlisted: bool) -> Result<Option<&'a Stock>> {
+    let mut candidates = stocks.iter().filter(|s| s.name.eq_ignore_ascii_case(name)
+        && (!unlisted || s.symbol.is_none() && s.parent_id.is_none()));
+    let first = candidates.next();
+    if candidates.next().is_some() {
+        bail!("'{}' 이름의 종목이 여러 개입니다. 종목 ID나 기존 티커로 지정하세요", name);
+    }
+    Ok(first)
+}
+
 pub(crate) async fn upsert_stock_in_txn(db: &PortfolioDb<DatabaseTransaction>, input: StockInput, warnings: &mut Vec<String>) -> Result<i64> {
     let all_stocks = model::load_stocks(db).await?;
     let req_symbol = input
@@ -292,25 +303,11 @@ pub(crate) async fn upsert_stock_in_txn(db: &PortfolioDb<DatabaseTransaction>, i
                 .ok_or_else(|| anyhow!("id={id} 종목이 없습니다"))?,
         ),
         None => {
-            if let Some(Some(sym)) = &req_symbol {
-                Stock::by_symbol(&all_stocks, sym)
-                    .or_else(|| {
-                        req_name.and_then(|n| {
-                            all_stocks
-                                .iter()
-                                .find(|s| s.symbol.is_none() && s.parent_id.is_none() && s.name.eq_ignore_ascii_case(n))
-                        })
-                    })
-                    .cloned()
-            } else if let Some(n) = req_name {
-                // symbol을 지정하지 않은 경우 이름 일치로 기존 종목을 찾는다 (symbol 없는 행 우선)
-                let no_sym = all_stocks.iter().find(|s| s.symbol.is_none() && s.name.eq_ignore_ascii_case(n));
-                if let Some(found) = no_sym {
-                    Some(found.clone())
-                } else {
-                    let by_name: Vec<&Stock> = all_stocks.iter().filter(|s| s.name.eq_ignore_ascii_case(n)).collect();
-                    (by_name.len() == 1).then(|| by_name[0].clone())
-                }
+            let symbol = req_symbol.as_ref().and_then(Option::as_deref);
+            if let Some(found) = symbol.and_then(|sym| Stock::by_symbol(&all_stocks, sym)) {
+                Some(found.clone())
+            } else if let Some(name) = req_name {
+                one_named_stock(&all_stocks, name, symbol.is_some())?.cloned()
             } else {
                 None
             }
@@ -656,6 +653,10 @@ pub(crate) async fn update_combined_allocations_in_txn(
         let member_stock_id = item.id;
         item.id = stock_catalog::save(txn, None, active, &source.name, source.symbol.as_deref(), None).await?;
         if source.symbol.is_none() && source.asset_class == EQUITY {
+            // 기존 분류가 개인 보유·관심 종목으로 전환된 경우 그 개인 설정은 그대로 남긴다.
+            txn.conn.execute_raw(stock_catalog::sql(&txn.conn,
+                "DELETE FROM portfolio_family_stock_links WHERE portfolio_id=? AND member_stock_id=?",
+                [txn.id.into(), member_stock_id.into()])).await?;
             txn.conn.execute_raw(stock_catalog::sql(&txn.conn,
                 "INSERT INTO portfolio_family_stock_links(portfolio_id,stock_id,member_stock_id) VALUES(?,?,?)",
                 [txn.id.into(), item.id.into(), member_stock_id.into()])).await?;
@@ -825,20 +826,12 @@ async fn upsert_holding_in_txn(db: &PortfolioDb<DatabaseTransaction>, input: Hol
                 .map(|s| s.to_ascii_uppercase());
             let req_name = input.name.as_deref().map(str::trim).filter(|s| !s.is_empty());
 
-            let by_name_without_symbol = || {
-                req_name.and_then(|name| stocks.iter().find(|s| s.symbol.is_none() && s.name.eq_ignore_ascii_case(name)))
-            };
-            let matched = if let Some(sym) = &req_sym {
-                Stock::by_symbol(&stocks, sym)
-                    // 자동 등록이 이름만 같은 가족 분류를 관심 종목으로 덮어쓰지 않도록 먼저 연결한다.
-                    .or_else(|| by_name_without_symbol().filter(|s| s.family_only))
-                    .map(|s| s.id)
-            } else if let Some(n) = req_name {
-                by_name_without_symbol()
-                    .or_else(|| {
-                        let by_name: Vec<&Stock> = stocks.iter().filter(|s| s.name.eq_ignore_ascii_case(n)).collect();
-                        (by_name.len() == 1).then(|| by_name[0])
-                    })
+            let matched = if let Some(stock) = req_sym.as_deref().and_then(|sym| Stock::by_symbol(&stocks, sym)) {
+                Some(stock.id)
+            } else if let Some(name) = req_name {
+                one_named_stock(&stocks, name, req_sym.is_some())?
+                    // 명시된 새 티커를 저장할 때에는 아래 종목 갱신 경로를 거친다.
+                    .filter(|s| req_sym.is_none() || s.family_only)
                     .map(|s| s.id)
             } else {
                 None

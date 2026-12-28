@@ -57,7 +57,7 @@ export function StockRecheck({ byId, disabled, onLink, onBusy, onApplied }: {
       {review.rows.length > 0 && <>
         <p className="card-sub">공유 별칭이 일치한 원본만 선택할 수 있습니다. 기존 대표가 있으면 대표의 섹터·목표·메모를 유지합니다. 원본 설정을 쓰려면 개별 비교를 선택하세요.</p>
         <div className="table-wrap">
-          <table className="data">
+          <table className="data review-table">
             <thead><tr><th>선택</th><th>원본 · 계좌</th><th>티커 · 결과</th><th>대표 설정</th><th>개별 확인</th></tr></thead>
             <tbody>{review.rows.map(row => {
               const source = byId.get(row.id)
@@ -65,14 +65,14 @@ export function StockRecheck({ byId, disabled, onLink, onBusy, onApplied }: {
               const stale = !source || source.revision !== row.source_revision ||
                 (row.target_id != null && target?.revision !== row.target_revision)
               return <tr key={row.id}>
-                <td><input type="checkbox" disabled={disabled || !row.symbol || stale} checked={chosen.includes(row.id)}
+                <td data-label="선택"><input type="checkbox" disabled={disabled || !row.symbol || stale} checked={chosen.includes(row.id)}
                   aria-label={`${source?.name ?? row.id} 적용`} onChange={e => setChosen(e.target.checked ? [...chosen, row.id] : chosen.filter(id => id !== row.id))} /></td>
-                <td className="name-cell"><span className="name">{source?.name} · ID {row.id}</span>
+                <td data-label="원본 · 계좌" className="name-cell"><span className="name">{source?.name} · ID {row.id}</span>
                   {source?.positions.map((p, i) => <small key={i}>{p.company} {p.account_number} · {p.currency} {p.quantity != null && fmtNum(p.quantity, 8)}</small>)}</td>
-                <td>{row.symbol && <strong>{row.symbol} </strong>}{stale ? '목록 새로고침 필요' : row.reason}</td>
-                <td>{target ? <>{target.display_name ?? target.name} · {fmtSectorAllocations(target.sector_allocations)}
+                <td data-label="티커 · 결과">{row.symbol && <strong>{row.symbol} </strong>}{stale ? '목록 새로고침 필요' : row.reason}</td>
+                <td data-label="대표 설정">{target ? <>{target.display_name ?? target.name} · {fmtSectorAllocations(target.sector_allocations)}
                   <div className="meta">목표 {target.target_weight == null ? '미지정' : `${fmtNum(target.target_weight)}%`} · {target.note ?? '메모 없음'}</div></> : '—'}</td>
-                <td><button type="button" className="button sm" disabled={disabled || stale} onClick={() => source && onLink(source, target)}>
+                <td data-label="개별 확인"><button type="button" className="button sm" disabled={disabled || stale} onClick={() => source && onLink(source, target)}>
                   {target ? '개별 비교' : '티커 확인'}</button></td>
               </tr>
             })}</tbody>

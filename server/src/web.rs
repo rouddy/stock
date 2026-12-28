@@ -192,6 +192,7 @@ async fn import_xlsx_upload(
 #[derive(Deserialize)]
 struct ImportJsonRequest {
     file_path: String,
+    preview_id: Option<String>,
     account_number: Option<String>,
     company: Option<String>,
     #[serde(default)]
@@ -205,7 +206,7 @@ struct ImportJsonRequest {
 async fn import_xlsx_json(_server: ServerFileAccess, db: Scope, data: Data<'_>) -> JsonApiResult {
     let req: ImportJsonRequest = read_json_body(data).await?;
     let opts = crate::xlsx_import::ImportOptions {
-        preview_id: None,
+        preview_id: req.preview_id.as_deref(),
         account_number: req.account_number.as_deref(),
         company: req.company.as_deref(),
         dry_run: req.dry_run,
@@ -215,7 +216,11 @@ async fn import_xlsx_json(_server: ServerFileAccess, db: Scope, data: Data<'_>) 
     };
     let res = crate::xlsx_import::import_file(db.inner(), std::path::Path::new(&req.file_path), &opts)
         .await
-        .map_err(|e| (Status::BadRequest, format!("임포트 실패: {e:#}")))?;
+        .map_err(|e| if e.is::<crate::xlsx_import::StalePreview>() {
+            (Status::Conflict, e.to_string())
+        } else {
+            (Status::BadRequest, format!("임포트 실패: {e:#}"))
+        })?;
 
     to_json_response(&res)
 }

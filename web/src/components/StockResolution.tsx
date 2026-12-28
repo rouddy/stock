@@ -95,16 +95,17 @@ export function LinkSettings({ source, target, linked, choices, busy, onChange }
   const copying = fields.some(([key]) => choices[key])
   return <>
     <div className="table-wrap">
-      <table className="data link-settings">
+      <table className="data review-table link-settings">
         <thead><tr><th>항목</th><th>원본 · {source.name}</th><th>대표 · {target.display_name ?? target.name}</th><th>적용</th></tr></thead>
         <tbody>
           {fields.map(([key, title, read]) => (
             <tr key={key}>
-              <td>{title}</td><td>{read(source)}</td><td>{read(target)}</td>
-              <td>{read(source) === read(target) ? '동일' : (
-                <label><input type="checkbox" checked={choices[key]} disabled={busy || source.parent_id === target.id}
-                  aria-label={`${title} 원본 값 복사`} onChange={e => onChange({ ...choices, [key]: e.target.checked })} />
-                  {choices[key] ? '원본 복사' : '대표 유지'}</label>
+              <td data-label="항목">{title}</td><td data-label="원본">{read(source)}</td><td data-label="대표">{read(target)}</td>
+              <td data-label="적용">{read(source) === read(target) ? '동일' : (
+                <select className="cell-select" value={choices[key] ? 'copy' : 'keep'} disabled={busy || source.parent_id === target.id}
+                  aria-label={`${title} 적용`} onChange={e => onChange({ ...choices, [key]: e.target.value === 'copy' })}>
+                  <option value="keep">대표 유지</option><option value="copy">원본 복사</option>
+                </select>
               )}</td>
             </tr>
           ))}

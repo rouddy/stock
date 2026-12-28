@@ -26,6 +26,15 @@ type Account = {
   updated: number
   deleted: number
   changes: Change[]
+  duplicate_groups: Array<{
+    stock_id: number
+    name: string
+    symbol: string | null
+    currency: string
+    rows: number
+    quantity: number | null
+    market_value: number
+  }>
 }
 type ImportResult = {
   preview_id?: string
@@ -54,7 +63,7 @@ const summary = (a: Account) =>
 function Balance({ row, before }: { row: Change; before?: boolean }) {
   const qty = before ? row.previous_quantity : row.quantity
   const amount = before ? row.previous_value : row.action === 'delete' ? null : row.market_value
-  return <td className="num">
+  return <td className="num" data-label={before ? '이전' : '적용 후'}>
     {amount === null ? '—' : fmtMoney(amount, row.currency)}
     {qty !== null && <div className="meta">수량 {fmtNum(qty, 8)}</div>}
   </td>
@@ -73,16 +82,20 @@ function Preview({ data, busy, onApply, onCancel }: {
       {data.accounts.map(a => (
         <div key={summary(a)}>
           <strong>{summary(a)}</strong>
+          {a.duplicate_groups.map(group => <div className="card-sub" key={group.stock_id + group.currency}>
+            {group.name} {group.symbol} · {fmtNum(group.rows)}행 합계 · {fmtMoney(group.market_value, group.currency)}
+            {group.quantity == null ? ' · 총수량 미확인' : <> · 수량 {fmtNum(group.quantity, 8)}</>}
+          </div>)}
           <div className="table-wrap">
-            <table className="data">
+            <table className="data review-table" aria-label={summary(a)}>
               <thead><tr><th>변경</th><th>원본</th><th>연결 종목</th><th className="num">이전</th><th className="num">적용 후</th><th>판단 근거</th></tr></thead>
               <tbody>{a.changes.map((c, i) => (
                 <tr key={i}>
-                  <td>{actions[c.action]}{c.duplicate && <div>중복 확인</div>}</td>
-                  <td>{c.name}<div className="meta">{c.file_symbol}</div></td>
-                  <td>{c.matched_name ?? '—'}<div className="meta">{c.symbol}</div></td>
+                  <td data-label="변경">{actions[c.action]}{c.duplicate && <div>중복 확인</div>}</td>
+                  <td data-label="원본">{c.name}<div className="meta">{c.file_symbol}</div></td>
+                  <td data-label="연결 종목">{c.matched_name ?? '—'}<div className="meta">{c.symbol}</div></td>
                   <Balance row={c} before /><Balance row={c} />
-                  <td>{reasons[c.reason] ?? c.reason}{c.conflict && <div className="meta">{c.conflict}</div>}</td>
+                  <td data-label="판단 근거">{reasons[c.reason] ?? c.reason}{c.conflict && <div className="meta">{c.conflict}</div>}</td>
                 </tr>
               ))}</tbody>
             </table>

@@ -442,6 +442,41 @@ pub(super) async fn check_family_names(client: &Client) {
             .iter()
             .all(|r| r["targetWeight"].is_null())
     );
+    // 이전 가족 분류를 내 개인 종목으로 전환한 뒤에도 구성원 종목을 다시 분류할 수 있다.
+    let saved = dashboard(client, &admin, "combined").await;
+    let promoted = saved["stocks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["valueKrw"] == 200.)
+        .unwrap()["id"]
+        .as_i64()
+        .unwrap();
+    assert!(promoted > 0);
+    save(
+        client,
+        &admin,
+        "/api/stocks",
+        json!({"stocks":[{"id":promoted,"note":"개인 설정"}]}),
+        "personal",
+    )
+    .await;
+    save(
+        client,
+        &admin,
+        "/api/allocation/stocks",
+        json!({"stocks":[{"id":member_id,"asset_class":"equity","target_weight":9}]}),
+        "combined",
+    )
+    .await;
+    let updated = dashboard(client, &admin, "combined").await;
+    let stocks = updated["stocks"].as_array().unwrap();
+    assert_eq!(
+        stocks.iter().find(|s| s["valueKrw"] == 200.).unwrap()["targetWeight"],
+        9.
+    );
+    assert_eq!(row(stocks, promoted)["targetWeight"], 17.);
+    assert_eq!(row(stocks, promoted)["note"], "개인 설정");
 }
 
 #[tokio::test]
