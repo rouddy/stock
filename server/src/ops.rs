@@ -2394,7 +2394,7 @@ mod tests {
             .unwrap()
             .try_get_by_index(0)
             .unwrap();
-        assert_eq!(ver, 19);
+        assert_eq!(ver, crate::db::SQLITE_VERSION);
 
         let accounts = model::load_accounts(&db).await.unwrap();
         assert_eq!(accounts.len(), 2);

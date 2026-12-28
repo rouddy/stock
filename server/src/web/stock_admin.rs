@@ -318,6 +318,7 @@ async fn edit_stock<'a>(
             };
             stock_catalog::save(&txn, Some(id), edit, &current.name, Some(&quote.symbol),
                 current.display_name.as_deref()).await.map_err(auth::internal)?;
+            crate::stock_mappings::decide(&txn, id, true).await.map_err(auth::internal)?;
             // 기존 원본은 같은 대표 행을 계속 참조한다. 공통 별칭의 과거 확인 결과와
             // 새 티커가 다르면 다른 사용자의 가져오기에서 자동 선택을 보류한다.
             if publish {

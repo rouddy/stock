@@ -11,4 +11,5 @@ pub mod sector_group;
 pub mod sector_group_member;
 pub mod settings;
 pub mod stock;
+pub mod stock_mapping;
 pub mod stock_sector_allocation;

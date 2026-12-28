@@ -1563,6 +1563,7 @@ pub async fn apply_snapshot(
                 h.symbol = None;
             }
             h.symbol = h.symbol.as_deref().map(str::trim).filter(|s| !matches!(*s, "" | "-" | "--")).map(str::to_ascii_uppercase);
+            let supplied_symbol = h.symbol.clone();
             let broker_supplied_code = api_provider.is_some() && h.symbol.is_some();
             let unique = name_counts[&h.name.trim().to_ascii_uppercase()] == 1;
             let (existing_stock_id, prior_source) = resolve_imported_stock(
@@ -1637,6 +1638,21 @@ pub async fn apply_snapshot(
                 }
             };
 
+            if let Some(stock) = known_stocks.iter().find(|s| s.id == stock_id && s.asset_class == EQUITY) {
+                let (status, evidence) = if broker_supplied_code {
+                    ("confirmed", "broker_code")
+                } else if supplied_symbol.is_some() {
+                    ("confirmed", "file_code")
+                } else if stock.parent_id.is_some() {
+                    ("confirmed", "manual")
+                } else {
+                    ("observed", "name")
+                };
+                crate::stock_mappings::record(db, crate::stock_mappings::Observation {
+                    account_id, stock_id, currency: &h.currency, name: h.name.trim(),
+                    symbol: supplied_symbol.as_deref(), api: api_provider.is_some(), status, evidence,
+                }, &ts).await?;
+            }
             if broker_supplied_code {
                 stock_catalog::remember_broker_name(db, &account_data.company, &h.name, stock_id).await?;
             }

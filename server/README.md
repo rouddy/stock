@@ -367,6 +367,8 @@ erDiagram
     stock_master ||--o{ stock_aliases : stock_master_id
     stock_master |o--o{ stocks : stock_master_id
     stocks ||--o| stock_sources : stock_id
+    accounts ||--o{ stock_mappings : account_id
+    stocks ||--o{ stock_mappings : stock_id
     stocks |o--o{ stock_sources : "alias_master_id → stock_master_id (동일 원장)"
     stocks ||--o{ stock_sector_allocations : "stock_id (ON DELETE CASCADE)"
     sectors ||--o{ stock_sector_allocations : "sector_id"
@@ -442,6 +444,21 @@ erDiagram
         TEXT broker PK "빈 문자열은 공통 별칭"
         TEXT alias_name PK "증권사 원본명"
         INTEGER stock_master_id PK,FK
+    }
+    stock_mappings {
+        INTEGER id PK
+        INTEGER portfolio_id FK
+        INTEGER account_id FK
+        INTEGER stock_id FK
+        TEXT currency
+        TEXT raw_name
+        TEXT raw_symbol
+        TEXT market
+        TEXT source
+        TEXT status
+        TEXT evidence
+        TEXT confirmed_at
+        TEXT last_seen_at
     }
     stock_sources {
         INTEGER portfolio_id PK,FK
@@ -627,6 +644,12 @@ erDiagram
 | `note` | TEXT | ✓ | | 분류 이유·투자 논리·모니터링 메모 |
 | `created_at`, `updated_at` | TEXT | | `datetime('now')` | 앱이 쓰기마다 `updated_at`을 갱신 |
 
+#### portfolio_stock_mappings — 계좌별 식별 기록
+
+한 계좌에서 본 종목의 여러 표기를 저장합니다. 같은 원장의 계좌 및 종목을 복합 외래 키로 참조합니다. 원장·계좌·통화·원본명·원본 코드·종목 ID가 같으면 마지막 관측 시각을 갱신합니다. 원본 코드가 없는 경우 빈 문자열을 저장합니다. 관측의 출처(source), 근거(evidence), 시장(market), 확인 시각(confirmed_at)과 마지막 관측 시각(last_seen_at)을 구분합니다. 상태는 관측(observed), 확인(confirmed), 자동 연결 해제(blocked), 충돌(conflict)입니다.
+
+잔고가 사라진 뒤에도 식별 기록을 유지합니다. 계좌나 원장 종목을 삭제할 때는 함께 정리합니다. 이전 데이터는 계좌와 종목을 함께 확인할 수 있는 주식 잔고만 이관하고 수동 연결과 해제를 보존합니다. 계좌가 없는 잔고, 현금, 다른 원장의 설정에는 영향을 주지 않습니다.
+
 #### portfolio_stock_sources — 원장별 원본과 표시명
 
 기본 키 `(portfolio_id, stock_id)`는 같은 원장의 종목을 참조합니다. 티커가 없는 종목, 표준명과 다른 원본명(`original_name`), 기존 거래소 접미사 등 다른 티커 표기(`original_symbol`), 개인 표시명(`display_name`)을 보존할 때 사용합니다. 같은 티커인 동안에만 기존 표기를 복원합니다. 수동으로 연결을 해제하면 해당 원본의 `auto_match`가 꺼집니다.
@@ -760,6 +783,7 @@ MySQL은 `schema_migrations`, SQLite는 `PRAGMA user_version`에 스키마 버�
 | 17 | [017_family_strategies.sql](migrations/017_family_strategies.sql) | 사용자가 직접 공유한 전략 (MySQL [버전 11](migrations/mysql/011_family_strategies.sql)) |
 | 18 | [018_stock_parents.sql](migrations/018_stock_parents.sql) | 원본과 대표 종목의 관계, 표시명, 잔고 동기화 출처 (MySQL [버전 12](migrations/mysql/012_stock_parents.sql)) |
 | 19 | [019_stock_master.sql](migrations/019_stock_master.sql) | 공통 종목·별칭과 원장별 설정 분리, [기존 종목 이관](src/db/stock_master.rs) (MySQL [버전 13](migrations/mysql/013_stock_master.sql)) |
+| 20 | [020_stock_mappings.sql](migrations/020_stock_mappings.sql) | 계좌별 원본 식별 기록과 기존 잔고 이관 (MySQL [버전 14](migrations/mysql/014_stock_mappings.sql)) |
 
 **공통 종목 이관**
 
