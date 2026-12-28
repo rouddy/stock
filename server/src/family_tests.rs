@@ -12,6 +12,8 @@ use serde_json::{Value, json};
 
 #[path = "stock_catalog_tests.rs"]
 mod stock_catalog_tests;
+#[path = "personal_stock_tests.rs"]
+mod personal_stock_tests;
 
 type Session = Cookie<'static>;
 

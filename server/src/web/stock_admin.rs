@@ -1,4 +1,4 @@
-//! 가족 관리자의 원장 관리와 시스템 관리자의 공통 종목 관리를 구분한다.
+//! 내 원장 정정과 시스템 관리자의 공통 종목 관리를 구분한다.
 use rocket::{Route, State, get, http::Status, post, routes, serde::json::Json};
 use sea_orm::{
     ActiveModelTrait, ConnectionTrait, DatabaseConnection, DatabaseTransaction, DbBackend, Set,
@@ -17,6 +17,7 @@ use crate::{
 };
 
 mod catalog;
+mod personal;
 
 pub(super) fn routes() -> Vec<Route> {
     let mut all = routes![
@@ -27,6 +28,7 @@ pub(super) fn routes() -> Vec<Route> {
         admin_save_display_name
     ];
     all.extend(catalog::routes());
+    all.extend(personal::routes());
     all
 }
 
@@ -40,21 +42,7 @@ fn require_stock_admin(user: &auth::User) -> Result<(), auth::HttpError> {
 #[get("/admin/stocks")]
 async fn admin_stocks(user: auth::User, db: &State<DatabaseConnection>) -> JsonApiResult {
     require_stock_admin(&user)?;
-    let portfolio = PortfolioDb::new(db.inner().clone(), user.portfolio_id);
-    let mut stocks = model::load_stocks(&portfolio).await.map_err(auth::internal)?;
-    stocks.retain(|s| !s.family_only);
-    stocks.sort_by(|a,b| (&a.name, a.id).cmp(&(&b.name, b.id)));
-    let rows: Vec<_> = stocks
-        .into_iter()
-        .map(|stock| {
-            json!({
-                "id": stock.id, "name": stock.name, "symbol": stock.symbol, "asset_class": stock.asset_class,
-                "symbol_key": stock.symbol.as_deref().map(research::canonical_symbol),
-                "parent_id": stock.parent_id, "display_name": stock.display_name,
-            })
-        })
-        .collect();
-    to_json_response(&rows)
+    personal::list(&user, db).await
 }
 
 #[derive(Deserialize)]
@@ -92,6 +80,7 @@ async fn admin_ticker_quote(user: auth::User, input: Json<TickerLookup>) -> Json
 struct TickerUpdate {
     symbol: String,
     expected_symbol: Option<String>,
+    expected_revision: Option<String>,
 }
 
 #[post("/admin/stocks/<id>/ticker", format = "json", data = "<input>")]
@@ -116,8 +105,17 @@ pub(super) async fn save_admin_ticker(
     expected_symbol: &Option<String>,
     quote: &market_caps::TickerQuote,
 ) -> Result<(), auth::HttpError> {
+    require_stock_admin(user)?;
+    save_checked_ticker(db, Editor::admin(user, cfg), id, expected_symbol, quote).await
+}
+
+async fn save_checked_ticker(
+    db: &DatabaseConnection, editor: Editor<'_>, id: i64,
+    expected_symbol: &Option<String>, quote: &market_caps::TickerQuote,
+) -> Result<(), auth::HttpError> {
     let symbol = quote.symbol.as_str();
-    edit_stock(db, cfg, user, id, |current, stocks| {
+    edit_stock(db, editor, id, |current, stocks| {
+        if current.asset_class != model::EQUITY { return Err((Status::BadRequest, "주식의 티커만 정정할 수 있습니다".into())); }
         if &current.symbol != expected_symbol || current.parent_id.is_some() {
             return Err((
                 Status::Conflict,
@@ -146,6 +144,7 @@ struct ParentUpdate {
     parent_id: Option<i64>,
     expected_parent_id: Option<i64>,
     expected_parent_symbol: Option<String>,
+    expected_revision: Option<String>,
 }
 
 #[post("/admin/stocks/<id>/parent", format = "json", data = "<input>")]
@@ -156,11 +155,16 @@ async fn admin_save_parent(
     id: i64,
     input: Json<ParentUpdate>,
 ) -> JsonApiResult {
-    edit_stock(db.inner(), cfg, &user, id, |current, stocks| {
-        if current.symbol.is_some() {
+    require_stock_admin(&user)?;
+    save_parent(db, Editor::admin(&user,cfg), id, &input).await
+}
+
+async fn save_parent(db: &DatabaseConnection, editor: Editor<'_>, id: i64, input: &ParentUpdate) -> JsonApiResult {
+    edit_stock(db, editor, id, |current, stocks| {
+        if current.symbol.is_some() || current.asset_class != model::EQUITY {
             return Err((
                 Status::BadRequest,
-                "티커가 없는 종목만 대표 종목에 연결할 수 있습니다".into(),
+                "티커가 없는 주식만 대표 종목에 연결할 수 있습니다".into(),
             ));
         }
         if current.parent_id != input.expected_parent_id {
@@ -175,6 +179,7 @@ async fn admin_save_parent(
                 .find(|s| {
                     s.id == parent_id
                         && !s.family_only
+                        && s.asset_class == model::EQUITY
                         && s.id != id
                         && s.parent_id.is_none()
                         && s.symbol.as_deref().is_some_and(|x| !x.trim().is_empty())
@@ -201,6 +206,7 @@ struct DisplayNameUpdate {
     display_name: String,
     expected_display_name: Option<String>,
     expected_symbol: String,
+    expected_revision: Option<String>,
 }
 
 #[post("/admin/stocks/<id>/display-name", format = "json", data = "<input>")]
@@ -211,9 +217,14 @@ async fn admin_save_display_name(
     id: i64,
     input: Json<DisplayNameUpdate>,
 ) -> JsonApiResult {
+    require_stock_admin(&user)?;
+    save_display_name(db, Editor::admin(&user,cfg), id, &input).await
+}
+
+async fn save_display_name(db: &DatabaseConnection, editor: Editor<'_>, id: i64, input: &DisplayNameUpdate) -> JsonApiResult {
     let name = input.display_name.trim();
     let display = (!name.is_empty()).then(|| name.to_owned());
-    edit_stock(db.inner(), cfg, &user, id, |current, _| {
+    edit_stock(db, editor, id, |current, _| {
         if current.symbol.is_none() {
             return Err((
                 Status::BadRequest,
@@ -246,7 +257,7 @@ enum Change<'a> {
     Display(Option<&'a str>),
 }
 
-async fn begin_admin_write(
+async fn begin_user_write(
     db: &DatabaseConnection,
     user: &auth::User,
 ) -> Result<PortfolioDb<DatabaseTransaction>, auth::HttpError> {
@@ -256,9 +267,9 @@ async fn begin_admin_write(
         .map_err(auth::internal)?;
     // 조회 중에 관리 권한을 잃었을 수 있으므로 쓰기 직전에 현재 권한을 잠그고 확인한다.
     let admin_sql = if db.get_database_backend() == DbBackend::MySql {
-        "SELECT email,parent_id FROM users WHERE id=? FOR UPDATE"
+        "SELECT u.email,u.parent_id,p.id AS portfolio_id FROM users u JOIN portfolios p ON p.user_id=u.id WHERE u.id=? FOR UPDATE"
     } else {
-        "SELECT email,parent_id FROM users WHERE id=?"
+        "SELECT u.email,u.parent_id,p.id AS portfolio_id FROM users u JOIN portfolios p ON p.user_id=u.id WHERE u.id=?"
     };
     let row = txn
         .conn
@@ -266,7 +277,8 @@ async fn begin_admin_write(
         .await
         .map_err(auth::internal)?
         .ok_or((Status::Forbidden, "사용자를 확인할 수 없습니다".into()))?;
-    if row.try_get::<String>("", "email").map_err(auth::internal)? != user.email
+    if row.try_get::<i64>("", "portfolio_id").map_err(auth::internal)? != user.portfolio_id
+        || row.try_get::<String>("", "email").map_err(auth::internal)? != user.email
         || row.try_get::<Option<i64>>("", "parent_id").map_err(auth::internal)? != user.parent_id
     {
         return Err((Status::Forbidden, "사용자 권한이 바뀌었습니다. 새로고침하세요".into()));
@@ -274,30 +286,50 @@ async fn begin_admin_write(
     Ok(txn)
 }
 
+#[derive(Clone, Copy)]
+struct Editor<'a> {
+    user: &'a auth::User,
+    cfg: &'a AppConfig,
+    revision: Option<&'a str>,
+}
+
+impl<'a> Editor<'a> {
+    fn admin(user: &'a auth::User, cfg: &'a AppConfig) -> Self {
+        Self { user, cfg, revision: None }
+    }
+
+    fn personal(user: &'a auth::User, cfg: &'a AppConfig, revision: Option<&'a str>) -> Result<Self, auth::HttpError> {
+        if revision.is_none() {
+            return Err((Status::BadRequest, "종목 목록을 먼저 확인하세요".into()));
+        }
+        Ok(Self { user, cfg, revision })
+    }
+
+    fn publishes(self) -> bool {
+        self.revision.is_none() && self.user.is_system_admin(self.cfg)
+    }
+}
+
 async fn edit_stock<'a>(
     db: &DatabaseConnection,
-    cfg: &AppConfig,
-    user: &auth::User,
+    editor: Editor<'_>,
     id: i64,
     apply: impl FnOnce(&Stock, &[Stock]) -> Result<Change<'a>, auth::HttpError>,
 ) -> Result<(), auth::HttpError> {
-    require_stock_admin(user)?;
-    let txn = begin_admin_write(db, user).await?;
-    let stocks = model::load_stocks(&txn).await.map_err(auth::internal)?;
-    let current = stocks
-        .iter()
-        .find(|stock| stock.id == id && !stock.family_only)
-        .ok_or((Status::NotFound, "내 원장에서 종목을 찾을 수 없습니다".into()))?;
+    let txn = begin_user_write(db, editor.user).await?;
+    let ledger = model::load_raw_portfolio(&txn).await.map_err(auth::internal)?;
+    let current = personal::current(&ledger, id, editor.revision)?;
+    let stocks = &ledger.stocks;
     let edit = stock::ActiveModel {
         portfolio_id: Set(txn.id),
         id: Set(id),
         updated_at: Set(ops::now()),
         ..Default::default()
     };
-    match apply(current, &stocks)? {
+    match apply(current, stocks)? {
         Change::Link(parent) => {
             let master = stock_catalog::link(&txn, id, parent).await.map_err(auth::internal)?;
-            if let Some(master_id) = master && user.is_system_admin(cfg) {
+            if let Some(master_id) = master && editor.publishes() {
                 stock_catalog::share_source(&txn.conn, txn.id, id, &current.name, master_id)
                     .await.map_err(auth::internal)?;
             }
@@ -308,7 +340,7 @@ async fn edit_stock<'a>(
                 .await.map_err(auth::internal)?;
         }
         Change::Ticker(quote) => {
-            let publish = user.is_system_admin(cfg);
+            let publish = editor.publishes();
             let master_id = if publish {
                 stock_catalog::confirm_listing(&txn.conn, &quote.symbol, &quote.name, quote.exchange.as_deref())
                     .await.map_err(auth::internal)?

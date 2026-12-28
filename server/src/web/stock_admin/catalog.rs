@@ -5,7 +5,7 @@ use sea_orm::{
 };
 use serde::{Deserialize, Serialize};
 
-use super::{JsonApiResult, begin_admin_write, to_json_response};
+use super::{JsonApiResult, begin_user_write, to_json_response};
 use crate::{
     auth::{HttpError, SystemAdmin, internal},
     research::canonical_symbol,
@@ -143,7 +143,7 @@ async fn update_master(
     let exchange = field(value.exchange.as_deref().unwrap_or_default(), "거래소", false)?;
     let exchange = (!exchange.is_empty()).then_some(exchange);
     let mut symbol = field(&value.symbol, "티커", true)?;
-    let txn = begin_admin_write(db, &admin.0).await?.conn;
+    let txn = begin_user_write(db, &admin.0).await?.conn;
     current_master(&txn, id, &expected).await?;
     // 이관 시 별도 행으로 보존한 접미사는 다른 필드만 수정할 때 그대로 둔다.
     if symbol != expected.symbol {
@@ -186,7 +186,7 @@ async fn delete_master(
     id: i64,
     body: Json<Delete<Master>>,
 ) -> Result<Status, HttpError> {
-    let txn = begin_admin_write(db, &admin.0).await?.conn;
+    let txn = begin_user_write(db, &admin.0).await?.conn;
     if current_master(&txn, id, &body.expected).await?.in_use {
         return Err((
             Status::Conflict,
@@ -242,7 +242,7 @@ async fn update_alias(
     let Update { expected, value } = body.into_inner();
     let broker = field(&value.broker, "증권사", false)?;
     let name = field(&value.alias_name, "별칭", true)?;
-    let txn = begin_admin_write(db, &admin.0).await?.conn;
+    let txn = begin_user_write(db, &admin.0).await?.conn;
     check_alias(&txn, &expected).await?;
     let target = txn
         .query_one_raw(sql(
@@ -281,7 +281,7 @@ async fn delete_alias(
     db: &State<DatabaseConnection>,
     body: Json<Delete<Alias>>,
 ) -> Result<Status, HttpError> {
-    let txn = begin_admin_write(db, &admin.0).await?.conn;
+    let txn = begin_user_write(db, &admin.0).await?.conn;
     let alias = body.into_inner().expected;
     check_alias(&txn, &alias).await?;
     txn.execute_raw(sql(
