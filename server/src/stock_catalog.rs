@@ -104,7 +104,7 @@ pub(super) fn exchange_hint(symbol: &str) -> Option<&'static str> {
 }
 
 /// 새 원장에서 같은 종목을 등록해도 기존 표준명과 다른 원장의 설정을 덮어쓰지 않는다.
-pub(super) async fn master(
+pub(super) async fn raw_master(
     conn: &DatabaseTransaction,
     name: &str,
     symbol: &str,
@@ -176,7 +176,6 @@ pub(super) async fn save_source(
 async fn listing_for_save(
     db: &PortfolioDb<DatabaseTransaction>,
     id: Option<i64>,
-    name: &str,
     symbol: &str,
 ) -> Result<Master> {
     let key = canonical_symbol(symbol);
@@ -194,7 +193,7 @@ async fn listing_for_save(
             return Ok(existing);
         }
     }
-    master(&db.conn, name, &key, exchange_hint(symbol)).await
+    crate::stock_listings::register(&db.conn, &key, &key, exchange_hint(symbol), "private").await
 }
 
 /// 신규·기존 종목의 개인 설정과 마스터 참조를 같은 쓰기 트랜잭션에서 저장한다.
@@ -211,7 +210,7 @@ pub async fn save(
         None => db.next_id(LocalId::Stock).await?,
     };
     let listed = match symbol {
-        Some(symbol) => Some(listing_for_save(db, id, name, symbol).await?),
+        Some(symbol) => Some(listing_for_save(db, id, symbol).await?),
         None => None,
     };
     row.id = Set(stock_id);
@@ -238,7 +237,8 @@ pub async fn save(
     Ok(stock_id)
 }
 
-async fn add_alias(conn: &DatabaseTransaction, broker: &str, name: &str, master_id: i64) -> Result<()> {
+// v19 이관은 이력 테이블을 만들기 전에도 실행된다.
+async fn insert_alias(conn: &DatabaseTransaction, broker: &str, name: &str, master_id: i64) -> Result<()> {
     let insert = match conn.get_database_backend() {
         DbBackend::MySql => {
             "INSERT INTO stock_aliases(broker,alias_name,stock_master_id) VALUES (?,?,?)
@@ -255,6 +255,33 @@ async fn add_alias(conn: &DatabaseTransaction, broker: &str, name: &str, master_
     Ok(())
 }
 
+pub(crate) async fn alias_event(conn: &DatabaseTransaction, broker: &str, name: &str, master_id: i64, action: &str, source: &str) -> Result<()> {
+    conn.execute_raw(sql(conn, "INSERT INTO stock_alias_events(broker,alias_name,stock_master_id,symbol,action,source,changed_at)
+        SELECT ?,?,id,symbol,?,?,? FROM stock_master WHERE id=?",
+        [broker.into(), name.into(), action.into(), source.into(), crate::ops::now().into(),master_id.into()])).await?;
+    Ok(())
+}
+
+/// 중지한 연결은 관리자가 직접 복구하기 전까지 외부 API로 재생성하지 않는다.
+pub(crate) async fn publish_alias(conn: &DatabaseTransaction, broker: &str, name: &str, master_id: i64, source: &str) -> Result<()> {
+    let (broker, name) = (broker.trim(), name.trim());
+    let args = || [broker.into(),name.into(),master_id.into()];
+    if source != "admin" {
+        let last = conn.query_one_raw(sql(conn, "SELECT action FROM stock_alias_events
+            WHERE broker=? AND alias_name=? AND stock_master_id=? ORDER BY id DESC LIMIT 1", args())).await?;
+        if let Some(last) = last && last.try_get::<String>("","action")? == "stop" {
+            return Ok(());
+        }
+    }
+    if conn.query_one_raw(sql(conn,
+        "SELECT 1 FROM stock_aliases WHERE broker=? AND alias_name=? AND stock_master_id=?", args())).await?.is_none() {
+        insert_alias(conn,broker,name,master_id).await?;
+        alias_event(conn,broker,name,master_id,"share",source).await?;
+    }
+    Ok(())
+}
+
+/// 기존 스키마의 연결만 이관한다. 신규 공유는 범위를 명시한 publish_alias를 사용한다.
 pub(super) async fn share_source(
     conn: &DatabaseTransaction,
     portfolio: i64,
@@ -268,10 +295,10 @@ pub(super) async fn share_source(
         .query_all_raw(sql(conn, query, [portfolio.into(), id.into()]))
         .await?;
     if brokers.is_empty() {
-        add_alias(conn, "", name, master_id).await?;
+        insert_alias(conn, "", name, master_id).await?;
     }
     for broker in brokers {
-        add_alias(conn, &broker.try_get::<String>("", "company")?, name, master_id).await?;
+        insert_alias(conn, &broker.try_get::<String>("", "company")?, name, master_id).await?;
     }
     Ok(())
 }
@@ -293,7 +320,7 @@ pub async fn remember_broker_name(
         .query_one_raw(sql(&db.conn, query, [db.id.into(), id.into()]))
         .await?
     {
-        add_alias(&db.conn, broker, name, row.try_get_by_index(0)?).await?;
+        publish_alias(&db.conn, broker, name, row.try_get_by_index(0)?, "broker").await?;
     }
     Ok(())
 }
@@ -329,6 +356,7 @@ pub async fn link(db: &PortfolioDb<DatabaseTransaction>, id: i64, representative
             [master_id.into(), master_id.is_some().into(), db.id.into(), id.into()],
         ))
         .await?;
+    crate::stock_mappings::decide(db, id, master_id.is_some()).await?;
     Ok(master_id)
 }
 
@@ -379,7 +407,7 @@ pub async fn confirm_listing(
     exchange: Option<&str>,
 ) -> Result<i64> {
     let key = canonical_symbol(symbol);
-    let item = master(conn, name, &key, exchange).await?;
-    add_alias(conn, "", name, item.id).await?;
+    let item = crate::stock_listings::register(conn, name, &key, exchange, "naver").await?;
+    publish_alias(conn, "", name, item.id, "naver").await?;
     Ok(item.id)
 }

@@ -16,6 +16,12 @@ use crate::entity::{
     stock_sector_allocation,
 };
 
+pub(crate) fn fingerprint(input: &impl Serialize) -> Result<String> {
+    use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+    let digest = ring::digest::digest(&ring::digest::SHA256, &serde_json::to_vec(input)?);
+    Ok(URL_SAFE_NO_PAD.encode(digest.as_ref()))
+}
+
 pub const EQUITY: &str = "equity";
 pub const SECTOR_WEIGHT_EPSILON: f64 = 1e-8;
 pub const HOLDING_EPSILON: f64 = 1e-9;
@@ -273,7 +279,7 @@ pub fn unclassified_sector_weight(weights: &SectorWeights) -> f64 {
 }
 
 /// 저장 시 원본 단위, 포트폴리오 조회 시 대표 종목 단위로 사용한다.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize)]
 pub struct Stock {
     pub family_only: bool,
     pub id: i64,
@@ -333,7 +339,7 @@ impl Stock {
 }
 
 /// 내부 계산용 보유 잔고 원장 (계좌별 1행; 응답에는 summary::HoldingView를 쓴다)
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize)]
 pub struct Holding {
     /// 통합 조회에서 사용하는 원장별 환율
     pub member_fx: Option<f64>,
@@ -421,7 +427,7 @@ impl TryFrom<sector_change::Model> for SectorChange {
 }
 
 /// 계산에 필요한 전체 데이터 (규모가 작아 매번 통째로 읽는다)
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize)]
 pub struct Portfolio {
     pub settings: Settings,
     pub fx_rates: Vec<FxRate>,

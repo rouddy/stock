@@ -209,21 +209,23 @@ pub(super) async fn check_catalog(client: &Client, owner: &Session) {
     // 관심종목 추가는 확인된 시세 정보를 받아도 이미 편집한 공통 종목을 덮어쓰지 않는다.
     let member_id = session_info(client, &member).await["user"]["id"].as_i64().unwrap();
     let portfolio = PortfolioDb::new(db.clone(), member_id);
+    assert!(crate::ops::add_watch_stock(&portfolio, "CATZ", "다른 시장", Some("NASDAQ"), &[])
+        .await.unwrap_err().is::<crate::stock_listings::ListingConflict>());
     assert!(
-        crate::ops::add_watch_stock(&portfolio, "CATZ", "시세 제공자 명칭", Some("NASDAQ"))
+        crate::ops::add_watch_stock(&portfolio, "CATZ", "시세 제공자 명칭", Some("NYSE"), &[])
             .await
             .unwrap()
             .is_some()
     );
     assert_eq!(master(&catalog(client, &sys).await, "CATZ"), saved);
     assert!(
-        crate::ops::add_watch_stock(&portfolio, "CATW", "신규 종목", Some("KOSPI"))
+        crate::ops::add_watch_stock(&portfolio, "CATW", "신규 종목", Some("KOSPI"), &[])
             .await
             .unwrap()
             .is_some()
     );
     assert_eq!(master(&catalog(client, &sys).await, "CATW")["exchange"], "KOSPI");
-    for (who, name, target) in [(&personal, "새 표준명", 7.0), (&other, "개인 원본명", 12.0)] {
+    for (who, name, target) in [(&personal, "종목 A", 7.0), (&other, "개인 원본명", 12.0)] {
         let data = dashboard(client, who, "personal").await;
         let row = data["stocks"]
             .as_array()
@@ -256,4 +258,163 @@ pub(super) async fn check_catalog(client: &Client, owner: &Session) {
         post(client, &sys, "/api/family/leave", json!({}), "personal").await.0,
         Status::NoContent
     );
+}
+
+#[tokio::test]
+async fn s08_only_system_admin_can_create_and_restore_suspended_aliases() {
+    let (client, _dir, owner) = test_client(false).await;
+    check_alias_control(&client, &owner).await;
+}
+
+pub(super) async fn check_alias_control(client: &Client, owner: &Session) {
+    let sys = login(client, "stock-admin", "stock-admin@example.com").await;
+    let user = login(client, "scoped-stock", "scoped@example.com").await;
+    save(
+        client,
+        &user,
+        "/api/stocks",
+        json!({"stocks":[
+            {"name":"검증 종목","symbol":"SCOPE","asset_class":"equity"},
+            {"name":"개인 별칭","asset_class":"equity"}
+        ]}),
+        "personal",
+    )
+    .await;
+    let a = master(&catalog(client, &sys).await, "SCOPE");
+    let new =
+        json!({"broker":"", "alias_name":"별칭 추가","stock_master_id":a["id"],"symbol":"SCOPE"});
+    let path = "/api/admin/stock-aliases/create";
+    assert_eq!(
+        post(client, owner, path, new.clone(), "personal").await.0,
+        Status::Forbidden
+    );
+    let link = json!({"parent_id":1,"expected_parent_symbol":"SCOPE","share_broker":""});
+    assert_eq!(
+        post(
+            client,
+            &user,
+            "/api/admin/stocks/2/parent",
+            link,
+            "personal"
+        )
+        .await
+        .0,
+        Status::Forbidden
+    );
+    assert_eq!(
+        post(client, &sys, path, new.clone(), "personal").await.0,
+        Status::NoContent
+    );
+    assert_eq!(
+        post(client, &sys, path, new.clone(), "personal").await.0,
+        Status::Conflict
+    );
+    let db: &DatabaseConnection = client.rocket().state().unwrap();
+    let txn = PortfolioDb::default_portfolio(db.clone())
+        .begin()
+        .await
+        .unwrap();
+    assert!(
+        matches!(crate::stock_catalog::lookup(&txn, "KB증권", "별칭 추가", None).await.unwrap(),
+        crate::stock_catalog::Match::Unique(symbol) if symbol == "SCOPE")
+    );
+    txn.commit().await.unwrap();
+    let mut revised = new.clone();
+    revised["broker"] = json!("KB증권");
+    assert_eq!(
+        update(client, &sys, ALIASES, &new, &revised).await,
+        Status::NoContent
+    );
+    assert_eq!(
+        delete(client, &sys, ALIASES, &revised).await,
+        Status::NoContent
+    );
+    let txn = PortfolioDb::default_portfolio(db.clone())
+        .begin()
+        .await
+        .unwrap();
+    crate::stock_catalog::confirm_listing(&txn.conn, "SCOPE", "별칭 추가", None)
+        .await
+        .unwrap();
+    crate::stock_catalog::publish_alias(
+        &txn.conn,
+        "KB증권",
+        "별칭 추가",
+        a["id"].as_i64().unwrap(),
+        "broker",
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        crate::stock_catalog::lookup(&txn, "KB증권", "별칭 추가", None)
+            .await
+            .unwrap(),
+        crate::stock_catalog::Match::Missing
+    ));
+    txn.commit().await.unwrap();
+    let list = catalog(client, &sys).await;
+    assert_eq!(list["events"][0]["action"], "stop");
+    assert_eq!(
+        post(client, &sys, path, revised, "personal").await.0,
+        Status::NoContent
+    );
+    let list = catalog(client, &sys).await;
+    assert_eq!(list["events"][0]["action"], "share");
+    assert_eq!(list["events"][0]["source"], "admin");
+}
+
+#[tokio::test]
+async fn s09_names_and_listing_history_survive_ticker_changes_and_reuse() {
+    let (client,_dir,owner)=test_client(false).await;
+    check_listings(&client,&owner).await;
+}
+
+pub(super) async fn check_listings(client:&Client,owner:&Session) {
+    let sys=login(client,"stock-admin","stock-admin@example.com").await;
+    let user=login(client,"listing-owner","listing-owner@example.com").await;
+    let db:&DatabaseConnection=client.rocket().state().unwrap();
+    let ledger=PortfolioDb::new(db.clone(),session_info(client,&user).await["user"]["id"].as_i64().unwrap());
+    let create="/api/admin/stock-masters/create";
+    let first=json!({"name":"기존 표준","symbol":"OLDQ","exchange":"NASDAQ"});
+    assert_eq!(post(client,owner,create,json!({"value":first}),"personal").await.0,Status::Forbidden);
+    assert_eq!(post(client,&sys,create,json!({"value":first}),"personal").await.0,Status::NoContent);
+    let listed=master(&catalog(client,&sys).await,"OLDQ");
+    save(client,&user,"/api/stocks",json!({"stocks":[{"name":"기존 표준","symbol":"OLDQ","asset_class":"equity","note":"내 설정","target_weight":6}]}),"personal").await;
+    let path=format!("/api/admin/stock-masters/{}",listed["id"]);
+    let current=json!({"name":"새 표준","symbol":"NEWQ","exchange":"NASDAQ"});
+    assert_eq!(update(client,&sys,&path,&listed,&current).await,Status::NoContent);
+    let upload=async |account:&str,name:&str,code:&str| {
+        let csv=format!("구분,계좌번호,종목명,구분,잔고수량,평가금액,티커\n주식,{account},{name},KRW,2,30000,{code}\n");
+        crate::xlsx_import::import_bytes(&ledger,csv.into_bytes(),Some("test-2026-12-28.csv"),chrono::Utc::now(),&Default::default()).await.unwrap()
+    };
+    assert_eq!(upload("100-1","기존 표준","").await.accounts[0].created_stocks,0);
+    let own=crate::model::load_snapshot(&ledger).await.unwrap();
+    assert_eq!(own.holdings[0].stock_id,1);
+    assert_eq!(own.stocks[0].symbol.as_deref(),Some("NEWQ"));
+    assert_eq!(own.stocks[0].note.as_deref(),Some("내 설정"));
+    assert_eq!(own.stocks[0].name,"기존 표준");
+    let old=upload("200-2","퇴역 코드","OLDQ.O").await;
+    assert!(old.accounts[0].changes[0].conflict.as_deref().unwrap().contains("과거"));
+    assert_eq!(old.unresolved_stocks,["퇴역 코드"]);
+    let other=upload("300-3","거래소 다름","NEWQ.K").await;
+    assert!(other.accounts[0].changes[0].conflict.as_deref().unwrap().contains("거래소"));
+    let reuse=json!({"name":"코드 재사용","symbol":"OLDQ","exchange":"NASDAQ"});
+    assert_eq!(post(client,&sys,create,json!({"value":reuse}),"personal").await.0,Status::Conflict);
+    assert_eq!(post(client,&sys,create,json!({"value":reuse,"confirm_reuse":true}),"personal").await.0,Status::NoContent);
+    let repeated=upload("400-4","재사용 표기","OLDQ").await;
+    assert!(repeated.accounts[0].changes[0].conflict.as_deref().unwrap().contains("재사용"));
+    let data=catalog(client,&sys).await;
+    assert_ne!(master(&data,"OLDQ")["id"],listed["id"]);
+    let history=data["listings"].as_array().unwrap();
+    assert!(history.iter().any(|l| l["stock_master_id"]==listed["id"] && l["symbol"]=="OLDQ" && l["valid_to"].is_string()));
+    assert!(history.iter().any(|l| l["stock_master_id"]==listed["id"] && l["symbol"]=="NEWQ" && l["valid_to"].is_null() && l["verified"]==true));
+    upload("500-5","파일만의 비표준명","PRIVX").await;
+    let data=catalog(client,&sys).await;
+    assert_eq!(master(&data,"PRIVX")["name"],"PRIVX");
+    assert!(!data.to_string().contains("파일만의 비표준명"));
+    let txn=ledger.begin().await.unwrap();
+    crate::stock_catalog::confirm_listing(&txn.conn,"PRIVX","확인된 이름",Some("NASDAQ")).await.unwrap();
+    txn.commit().await.unwrap();
+    assert_eq!(master(&catalog(client,&sys).await,"PRIVX")["name"],"확인된 이름");
+    assert!(crate::model::load_stocks(&ledger).await.unwrap().iter().any(|s|s.name=="파일만의 비표준명" && s.symbol.as_deref()==Some("PRIVX")));
 }

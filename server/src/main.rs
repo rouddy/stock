@@ -28,6 +28,9 @@ mod research;
 mod seed;
 mod strategy_templates;
 mod stock_catalog;
+mod stock_listings;
+mod stock_mappings;
+mod stock_review;
 mod summary;
 mod web;
 mod xlsx_import;
@@ -204,6 +207,7 @@ async fn run(cli: Cli) -> Result<()> {
             for file in files_to_import {
                 println!("==> 엑셀 가져오는 중: {}", file.display());
                 let opts = xlsx_import::ImportOptions {
+                    preview_id: None,
                     account_number: cli.account.as_deref(),
                     company: cli.company.as_deref(),
                     dry_run: false,

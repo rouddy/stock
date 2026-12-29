@@ -28,6 +28,7 @@
 - 원장은 요청마다 읽습니다. 서버는 외부 공개 명부와 시총·ETF 자료만 일시 보관합니다. [출처와 보관 기간](../server/README.md#섹터-비교-자료)
 - Google 로그인 세션 쿠키가 필요합니다. 관리자와 구성원 모두 기본값은 `personal`입니다. `X-Portfolio-View: combined`로 본인을 포함한 가족의 계좌와 잔고를 조회합니다. 그 밖의 값은 `400`을 반환합니다.
 - `strategy`, `sectorChanges`, 분류·목표·메모·경고에는 항상 로그인한 사용자의 설정을 적용합니다. 다른 구성원의 관심 종목과 분류는 가져오지 않습니다. 주식의 미배정 기여율은 분모에 남습니다. 내 자산군에 대응하는 코드가 없는 종목은 `:unassigned`로 표시합니다.
+- 가족의 같은 정규 티커는 합산합니다. 티커가 없는 주식은 구성원 및 원본 ID로 구분하고, 현금 등은 자산군과 이름을 대조합니다.
 - 가족 잔고의 `fxRate`는 해당 원장에서 가져오므로 로그인한 사용자의 `fxRates`와 다를 수 있습니다. 타인의 계좌·잔고와 내 분류가 아직 없는 가족 종목은 음수 ID를 사용합니다. 해당 가족 종목을 분류할 때는 [자산배분 API](../server/README.md#52-라우트)에 같은 조회 헤더를 보냅니다.
 
 ## 2. 요청 방법
@@ -169,6 +170,7 @@ curl -s -G -b cookies.txt http://127.0.0.1:8000/api/graphql \
 
 - `holding`은 [시총 비교](#sectormarketcaps)와 같은 필드를 사용합니다. ETF 비교에서는 이 섹터에 속한 모든 종목을 대상으로 전체 보유액 합계 대비 배정 전 비중(`holding.fullWeight`)과 배정액 합계 대비 배정 후 비중(`currentSectorWeight`)을 계산합니다. 전체 보유액이 0인 종목은 `holding.allocationPct`가 null입니다. 식별할 수 없는 ETF 구성종목은 `holding`이 null입니다.
 - `etfWeight`는 ETF 전체에서 차지하는 비중입니다. 보유 비중과 ETF 비중 모두 상위 10개 합계로 다시 나누지 않습니다. `currentDiffPp`는 배정 후 비중에서, `fullDiffPp`는 배정 전 비중에서 ETF 비중을 뺀 값입니다.
+- `providerName`은 ETF가 제공한 원문입니다. `name`은 매칭된 원장의 표기를 우선합니다. `unresolvedIds`는 신규 등록 전 확인할 내 원장의 미확인 보유 주식입니다. 비슷한 이름으로 보유 비중을 합산하지 않습니다.
 - `matchStatus`는 `matched`(섹터 내 보유 또는 관심), `etf_only`(해당 섹터에 없음), `unresolved`(식별 불가)입니다. 등록된 다른 종목의 ID는 `trackedStockId`에 표시합니다. 섹터 평가액이 없거나 종목을 식별할 수 없으면 현재 비중과 차이가 null입니다.
 - `matchStatus`가 `etf_only`이고 `trackedStockId`가 없을 때 편집 권한이 있으면 [관심종목 추가 API](../server/README.md#52-라우트)를 사용할 수 있습니다. ETF 티커가 유효하고 원장에 이름만 같은 무티커 종목이 있으면 등록할 수 있으며, 해당 보유 비중과 차이는 티커가 확인될 때까지 null입니다.
 
@@ -368,7 +370,7 @@ query CompareSector($sectorId: Int!, $symbol: String!) {
   sectorEtf(sectorId: $sectorId, symbol: $symbol) {
     symbol name source sourceUrl asOf
     rows {
-      name symbol etfWeight currentSectorWeight currentDiffPp fullDiffPp matchStatus held trackedStockId
+      name providerName unresolvedIds symbol etfWeight currentSectorWeight currentDiffPp fullDiffPp matchStatus held trackedStockId
       holding { fullValueKrw allocatedValueKrw allocationPct fullWeight }
     }
   }
@@ -606,6 +608,14 @@ type AssetClassView {
 
 type EtfRow {
   name: String!
+  """
+  ETF가 제공한 원문. 원장의 한글 표시명과 별도로 보존한다.
+  """
+  providerName: String
+  """
+  신규 추가 전에 검토할 내 원장의 무티커 보유 종목 ID. 이름만으로 비중을 합산하지 않는다.
+  """
+  unresolvedIds: [Int!]!
   symbol: String
   exchange: String
   etfWeight: Float

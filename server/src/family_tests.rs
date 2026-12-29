@@ -12,6 +12,10 @@ use serde_json::{Value, json};
 
 #[path = "stock_catalog_tests.rs"]
 mod stock_catalog_tests;
+#[path = "personal_stock_tests.rs"]
+mod personal_stock_tests;
+#[path = "schema_scenario_tests.rs"]
+mod schema_scenario_tests;
 
 type Session = Cookie<'static>;
 
@@ -145,10 +149,12 @@ async fn sector_etf_top_ten_can_only_create_new_watch_stocks() {
     assert!(rows[3]["currentSectorWeight"].is_null());
 
     let url = "/api/sectors/1/watchlist";
+    assert_eq!(post(&client,&session,url,json!({"etf":"XTEST","symbol":"C9"}),"combined").await.0,Status::Conflict);
     for (symbol, status) in [("C1",Status::BadRequest), ("C10",Status::BadRequest),
         ("C11",Status::Conflict), ("C12",Status::Ok), ("C12",Status::Conflict),
         ("C9",Status::Ok), ("C9",Status::Conflict)] {
-        let req = json!({"etf":"XTEST","symbol":symbol});
+        let reviewed = if symbol == "C9" { vec![2] } else { vec![] };
+        let req = json!({"etf":"XTEST","symbol":symbol,"reviewed":reviewed});
         assert_eq!(post(&client,&session,url,req,"combined").await.0, status);
     }
     let (_, updated) = post(&client, &session, "/api/graphql", query, "combined").await;
@@ -195,16 +201,29 @@ async fn mysql_family_and_tokens() {
     super::tests::check_integration_settings(&client, &owner).await;
     // MySQL DDL 적용 직후 버전 기록 전에 중단된 상황을 재현한다.
     let db: &DatabaseConnection = client.rocket().state().unwrap();
-    assert_eq!(db.execute_unprepared("DELETE FROM schema_migrations WHERE version=13").await.unwrap().rows_affected(), 1);
+    assert!(db.execute_unprepared("DELETE FROM schema_migrations WHERE version>=13").await.unwrap().rows_affected() >= 2);
     check_family(client, owner).await;
     // Reconnect to verify migration replay and persistent member routing.
     let (client, owner) = super::tests::client_for(target, dir.path(), false).await;
+    let db: &DatabaseConnection = client.rocket().state().unwrap();
+    let migrated = db.query_all_raw(auth::sql(db,
+        "SELECT portfolio_id,stock_id,status FROM portfolio_stock_mappings WHERE source='legacy' AND raw_name='공통 종목'",
+        [],
+    )).await.unwrap();
+    assert_eq!(migrated.len(), 2);
+    assert!(migrated.iter().all(|row| row.try_get::<String>("", "status").unwrap() == "observed"));
     super::tests::check_token_lifecycle(&client, owner.clone()).await;
     check_management(&client).await;
     check_templates(&client).await;
     check_zero_balance_classification(&client).await;
     stock_catalog_tests::check_catalog(&client, &owner).await;
+    stock_catalog_tests::check_alias_control(&client, &owner).await;
+    stock_catalog_tests::check_listings(&client, &owner).await;
     check_stock_parents(&client).await;
+    let copy_user = login(&client, "choice", "choice@example.com").await;
+    personal_stock_tests::check_link_choices(&client, &copy_user).await;
+    personal_stock_tests::check_recheck(&client).await;
+    personal_stock_tests::check_family_names(&client).await;
     super::mcp_oauth_tests::check_oauth(&client, owner).await;
 }
 
@@ -500,7 +519,9 @@ async fn check_stock_parents(client: &Client) {
     assert_eq!(post(client, &admin, "/api/admin/stocks/1/display-name", name.clone(), "personal").await.0, Status::BadRequest);
     assert_eq!(post(client, &admin, source_url, json!({"parent_id":2,"expected_parent_symbol":"OLD"}), "personal").await.0, Status::Conflict);
     save(client, &admin, source_url, link.clone(), "personal").await;
-    save(client, &admin, "/api/admin/stocks/3/parent", link.clone(), "combined").await;
+    let mut share = link.clone();
+    share["share_broker"] = json!("삼성증권");
+    save(client, &admin, "/api/admin/stocks/3/parent", share, "combined").await;
     save(client, &admin, name_url, name.clone(), "personal").await;
     // 목록 조회 후에 다른 세션이 수정한 값을 덮어쓰거나 일반 종목 API로 관계를 깨지 않는다.
     assert_eq!(post(client, &admin, source_url, link, "personal").await.0, Status::Conflict);
@@ -575,7 +596,7 @@ async fn check_stock_parents(client: &Client) {
     assert_eq!(view["stocks"][0]["targetWeight"], 4.0);
     let txn = own.begin().await.unwrap();
     assert!(matches!(crate::stock_catalog::lookup(&txn, "삼성증권", "코히런트 주식", None).await.unwrap(),
-        crate::stock_catalog::Match::Ambiguous));
+        crate::stock_catalog::Match::Unique(code) if code == "COHR"));
     txn.commit().await.unwrap();
 }
 

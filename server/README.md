@@ -243,6 +243,9 @@ flowchart LR
 | [src/db.rs](src/db.rs) | SQLite·MySQL 연결과 버전별 마이그레이션. [종목 이관](src/db/stock_master.rs) 포함 |
 | [src/entity/](src/entity/) | 원장 테이블의 SeaORM 엔티티 (`DeriveEntityModel`) |
 | [src/stock_catalog.rs](src/stock_catalog.rs) | 공통 종목과 별칭 저장·조회, 원장별 원본과 대표 종목 연결 |
+| [src/stock_mappings.rs](src/stock_mappings.rs) · [src/stock_listings.rs](src/stock_listings.rs) | 계좌별 관측과 개인 정정 이력, 상장 시장·코드의 변경 및 원본 보존 |
+| [src/xlsx_import/identity.rs](src/xlsx_import/identity.rs) · [preview.rs](src/xlsx_import/preview.rs) | 계좌별 식별, 변경안과 중복 확인, 미리보기 검증 |
+| [src/web/stock_admin/](src/web/stock_admin/) · [src/stock_review.rs](src/stock_review.rs) | 개인 정정·재검사, 공통 관리, 미확인 관심종목 후보 |
 | [src/model.rs](src/model.rs) | 도메인 타입(`Settings`, `Sector` 등, GraphQL 타입 겸용)과 엔티티 변환, 테이블별 로딩, `load_portfolio` |
 | [src/summary.rs](src/summary.rs) | `compute(&Portfolio) -> Summary` — 비중·목표 금액·상태·경고 계산. **DB 접근이 없는 순수 함수** |
 | [src/ops.rs](src/ops.rs) | 쓰기 작업 전부(입력 구조체, 검증, 트랜잭션), `Strategy` 조회 |
@@ -291,12 +294,17 @@ flowchart LR
 | `GET` | `/api/stocks/search?query={query}` | `search_stocks` | 종목명·코드로 검색해 현재 화면 기준 등록 여부와 함께 반환 |
 | `POST` | `/api/stocks/watchlist` | `watch_stock` | 검색 결과의 `code`를 받아 내 원장에 모니터링 종목 등록 |
 | `POST` | `/api/allocation/stocks` | `save_stocks_allocation` | 종목별 대분류·섹터 기여 비중·목표 비중 일괄 저장 |
+| `GET` | `/api/me/stocks` | `personal::stocks` | 내 원장 원본·계좌별 잔고·전략과 버전 조회 |
+| `POST` | `/api/me/stocks/ticker-quote`, `/api/me/stocks/<id>/ticker` | `ticker_quote`, `save_ticker` | 검색된 코드의 시세 확인과 티커 저장 |
+| `POST` | `/api/me/stocks/<id>/parent`, `/display-name`, `/split` | `parent`, `display_name`, `split` | 대표 연결·해제와 선택한 설정 복사, 개인 표시명, 계좌 분리 |
+| `GET/POST` | `/api/me/stocks/recheck` | `review`, `apply` | 보유 주식 재검사·이력 조회 및 선택 적용 |
 | `GET` | `/api/admin/stocks` | `admin_stocks` | 관리자 본인 원장의 종목 원본과 연결 상태 조회 |
 | `POST` | `/api/admin/stocks/ticker-quote` | `admin_ticker_quote` | 네이버 종목명·현재가 확인 |
 | `POST` | `/api/admin/stocks/<id>/ticker` | `admin_save_ticker` | 시세 재확인 후 티커 등록·변경 |
 | `POST` | `/api/admin/stocks/<id>/parent` | `admin_save_parent` | 티커 없는 원본의 대표 종목 지정·변경·해제 |
 | `POST` | `/api/admin/stocks/<id>/display-name` | `admin_save_display_name` | 티커가 있는 종목의 표시명 지정·해제 |
 | `GET` | `/api/admin/stock-catalog` | `catalog` | 시스템 관리자가 공통 종목·별칭과 참조 상태 조회 |
+| `POST` | `/api/admin/stock-masters/create`, `/api/admin/stock-aliases/create` | `create_master`, `create_alias` | 시스템 관리자의 공통 종목·별칭 추가 및 공유 재개 |
 | `POST/DELETE` | `/api/admin/stock-masters/<id>` | `update_master`, `delete_master` | 공통 종목 수정·삭제 |
 | `POST/DELETE` | `/api/admin/stock-aliases` | `update_alias`, `delete_alias` | 증권사·별칭·공통 종목 ID로 특정한 연결 수정·삭제 |
 | `GET/POST/DELETE` | `/api/integrations/kb` | KB 연결 설정 | 상태 조회 / 토큰 발급 확인 후 키 쌍 저장 / 연결 해제 |
@@ -311,18 +319,20 @@ KB증권은 XLSX와 CSV(CP949 또는 UTF-8), 미래에셋증권은 XLS, 메리�
 
 **종목 식별과 재가져오기**
 
+- `dry_run=true`이면 실제 반영과 같은 트랜잭션을 실행하고 롤백합니다. `accounts[].changes`에서 교체 전후 잔고, 원본과 매칭 결과, 중복·충돌을 검토합니다. 동일한 파일과 인자에 `preview_id`를 넣어 반영할 때, 파싱 결과·환율·원장·계좌 매핑 또는 반영 결과가 바뀌면 취소합니다. 웹 업로드와 경로 API에서 미리보기 불일치는 409입니다. 기존 호출과의 호환성을 위해 확인 번호 없는 직접 반영도 지원합니다.
 - 파일과 증권사 API는 우선 티커로 찾습니다. 거래소 접미사만 다르면 정규화한 코드가 한 종목과 일치할 때 사용합니다. KB·삼성 파일의 선택적 종목코드·티커 열도 읽습니다.
-- 티커가 없으면 내 원장의 원본명과 직접 연결한 대표 종목을 우선합니다. 새 주식이거나 같은 계좌·통화에 미확인 주식이 하나 있으면 같은 증권사에서 확인한 별칭, 증권사 구분 없는 공통 별칭 순으로 찾습니다. 같은 우선순위에서 여러 티커가 일치하면 내장 사전으로도 추정하지 않습니다. 끝까지 식별하지 못한 종목과 현금은 원장 안에만 보관합니다.
+- 티커가 없는 주식은 같은 계좌·통화의 확인 기록과 수동 결정을 우선하고, 같은 증권사의 별칭과 공통 별칭 순으로 확인합니다. 같은 우선순위에 여러 후보가 있거나 확인 내역과 파일 코드가 충돌하면 원본으로 보관합니다. 동명 주식의 종류가 불명확하거나 거래소·과거 코드·서로 맞지 않는 외화 잔고가 발견돼도 보류합니다. 증권사별 별칭만 일치해도 다른 원장의 분류를 복사하지 않습니다.
 - 재가져오기에서 코드나 확인된 별칭을 찾으면 같은 계좌·통화의 동명 원본 한 건에 티커를 보완할 수 있습니다. 원본과 티커 보유 행이 이미 따로 있으면 공유 별칭만으로 두 행을 합치지 않습니다. 수동으로 연결을 해제한 원본은 티커 없는 파일을 다시 가져와도 자동으로 연결되지 않습니다.
 - API에서 티커가 빠져도 종목명과 수량·평가에 필요한 값이 있으면 가져옵니다. 이름과 코드가 모두 없거나 평가할 수 없으면 해당 조회 결과로 잔고를 교체하지 않습니다. 티커 없는 잔고의 매도 반영은 같은 API가 동기화했던 행과 이번에 조회한 시장으로 제한합니다.
-- 가족 관리자는 **설정 → 종목 관리**에서 같은 원장의 티커 보유 종목에 원본을 연결합니다. 가족 전용 분류와 다른 원장은 관리 대상에서 제외합니다. 내 원장의 티커를 등록하거나 변경할 때는 네이버 시세를 확인합니다.
+- 모든 로그인 사용자가 **설정 → 종목 관리**에서 자신의 증권사 원본을 정정할 수 있습니다. 가족 전용 분류와 다른 원장은 제외됩니다. 개인 정정은 `expected_revision`으로 종목·잔고를 검사합니다. 대표 연결은 `expected_target_revision`도 대조하고 선택한 섹터·목표·메모만 복사합니다. 사유를 기록하고 원본은 유지합니다. 티커 저장은 네이버 시세를 재확인합니다.
+- 같은 계좌의 분할 잔고는 합산에 모두 반영합니다. 미확인 동명 주식은 계좌별로 구분합니다. 이전 원장의 여러 계좌가 같은 미확인 주식을 참조한 경우 새 행을 만들 때 원본의 섹터·메모·태그를 복사하고 목표는 남겨 둡니다. 수기 입력 시 이름만으로 한 행을 특정할 수 없으면 ID나 기존 티커가 필요합니다.
 - 시스템 관리자는 **공통 종목**과 **별칭**을 직접 편집합니다. 로그인 계정의 Google 인증 이메일을 서버의 `ROCKET_SYSTEM_ADMIN_EMAIL`과 대소문자를 구분하지 않고 비교합니다. 가족 가입 여부, 관리자 이전, 기본 원장 소유권은 시스템 권한에 영향을 주지 않습니다. 개인·가족 보기와 무관하게 공유 데이터에 적용됩니다. 요청별 입력은 [API 목록](../docs/APIS.md)에 있습니다.
 
 `POST /api/import-xlsx`의 계좌 동기화 시각은 파일명에 있는 `YYYY-MM-DD` 날짜의 한국 시간 자정과 엑셀 문서의 생성 시각 순으로 확인합니다. CSV는 파일명의 날짜를 확인합니다. 기준 시각을 확인할 수 없으면 서버가 업로드를 받은 시각을 사용합니다. 파일에 포함된 계좌 중 하나라도 마지막 동기화 시각이 업로드 기준 시각보다 최신이면 파일 전체를 거절합니다. `POST /api/import-xlsx-path`와 CLI의 `import` 명령은 서버가 잔고를 반영한 시각을 기록합니다.
 
 `POST /api/allocation/sectors`의 `upsert[]`에 `benchmark_etfs`를 지정하면 그 섹터의 비교 탭을 입력 순서대로 교체합니다. 예를 들어 `{"upsert":[{"id":1,"name":"반도체","benchmark_etfs":["SOXX","091160"]}]}`입니다. 코드의 앞뒤 공백 제거와 대문자 변환 후 형식과 중복을 검사합니다. 국내 코드는 첫 글자가 숫자인 영숫자 6자, 미국 코드는 영문자 1~5자입니다. 목록을 생략하면 기존 값이 유지되며 `[]`는 전체 해제입니다. 웹은 검색 결과에서 선택하며 외부 명부의 상품 존재 여부는 조회 시 확인합니다.
 
-`POST /api/sectors/1/watchlist`에 `{"etf":"SOXX","symbol":"AVGO"}`처럼 비교 결과의 코드를 전달합니다. 서버는 섹터에 등록한 ETF의 상위 10개 안에서 식별 가능한 종목인지 확인합니다. 예시는 해당 시점에 해당 종목이 상위 10개일 때만 유효합니다. 보유 또는 관심 종목과 중복되면 거부합니다. 신규 등록 시 해당 섹터 기여율이 100%인 `equity` 종목의 `id`를 반환합니다. 개인 화면에서 가족 전용 분류가 있는 티커를 관심 종목에 추가하면 기존 분류와 목표를 유지합니다. 잔고나 목표 비중은 생성하지 않습니다.
+`POST /api/sectors/1/watchlist`에 `{"etf":"SOXX","symbol":"AVGO"}`처럼 비교 결과의 코드를 전달합니다. 서버는 섹터에 등록한 ETF의 상위 10개 안에서 식별 가능한 종목인지 확인합니다. 예시는 해당 시점에 해당 종목이 상위 10개일 때만 유효합니다. 보유 또는 관심 종목과 중복되면 거부합니다. 유사한 미확인 보유 주식이 있으면 검색이나 ETF 비교에서 받은 ID 목록을 `reviewed`로 보내야 합니다. 저장 전 다시 대조하며 변경된 경우 409를 반환합니다. 신규 등록 시 해당 섹터 기여율이 100%인 `equity` 종목의 `id`를 반환합니다. 개인 화면에서 가족 전용 분류가 있는 티커를 관심 종목에 추가하면 기존 분류와 목표를 유지합니다. 잔고나 목표 비중은 생성하지 않습니다.
 
 `POST /api/allocation/stocks`는 `stocks[]`의 각 항목에 `id`와 `asset_class`를 받습니다. `sector_allocations`를 보내면 해당 종목의 섹터 비중 전체를 교체합니다. 빈 배열이나 `null`은 모두 비우며, 생략하면 기존 배정을 유지합니다. 기존 배정이 바뀔 때는 `sector_change_reason`이 필요합니다. `POST /api/stocks`는 같은 비중 필드로 신규 종목도 등록할 수 있습니다. 두 경로의 `sector` 호환 입력은 단일 섹터를 100%로 배정합니다. 예시는 [MCP 종목 저장 명세](../docs/mcp.md#upsert_stocks)를 참고하세요.
 
@@ -365,8 +375,14 @@ erDiagram
     users ||--o{ family_invitations : invites
     asset_classes ||--o{ stocks : "asset_class → code"
     stock_master ||--o{ stock_aliases : stock_master_id
+    stock_master |o--o{ stock_listings : "stock_master_id (삭제 시 NULL)"
+    stock_master |o..o{ stock_alias_events : "이력 ID 보존"
+    portfolios ||--o{ stock_events : portfolio_id
+    stocks ||--o| family_stock_links : stock_id
     stock_master |o--o{ stocks : stock_master_id
     stocks ||--o| stock_sources : stock_id
+    accounts ||--o{ stock_mappings : account_id
+    stocks ||--o{ stock_mappings : stock_id
     stocks |o--o{ stock_sources : "alias_master_id → stock_master_id (동일 원장)"
     stocks ||--o{ stock_sector_allocations : "stock_id (ON DELETE CASCADE)"
     sectors ||--o{ stock_sector_allocations : "sector_id"
@@ -442,6 +458,58 @@ erDiagram
         TEXT broker PK "빈 문자열은 공통 별칭"
         TEXT alias_name PK "증권사 원본명"
         INTEGER stock_master_id PK,FK
+    }
+    stock_listings {
+        INTEGER id PK
+        INTEGER stock_master_id FK
+        INTEGER active_master_id UK
+        TEXT name
+        TEXT symbol
+        TEXT code_key
+        TEXT exchange
+        TEXT source
+        BOOLEAN verified
+        TEXT valid_from
+        TEXT valid_to
+    }
+    stock_alias_events {
+        INTEGER id PK
+        TEXT broker
+        TEXT alias_name
+        INTEGER stock_master_id
+        TEXT symbol
+        TEXT action
+        TEXT source
+        TEXT changed_at
+    }
+    stock_events {
+        INTEGER id PK
+        INTEGER portfolio_id FK
+        INTEGER stock_id
+        TEXT name
+        TEXT action
+        TEXT detail
+        TEXT changed_at
+    }
+    family_stock_links {
+        INTEGER portfolio_id PK,FK
+        INTEGER stock_id PK,FK
+        INTEGER member_stock_id "원장 안에서 유일한 음수 ID"
+    }
+    stock_mappings {
+        INTEGER id PK
+        INTEGER portfolio_id FK
+        INTEGER account_id FK
+        INTEGER stock_id FK
+        TEXT currency
+        TEXT raw_name
+        TEXT raw_symbol
+        TEXT market
+        TEXT source
+        TEXT status
+        TEXT evidence
+        TEXT confirmed_at
+        TEXT last_seen_at
     }
     stock_sources {
         INTEGER portfolio_id PK,FK
@@ -611,7 +679,13 @@ erDiagram
 
 `stock_master`에는 공통 ID, 표준명(`name`), 티커(`symbol`), 거래소(`exchange`)를 저장합니다. 같은 티커를 등록할 때 기존 공통 ID와 표준명·거래소를 유지합니다. 시스템 관리자가 티커를 수정하면 같은 ID를 참조하는 모든 원장과 별칭이 새 티커를 따릅니다. 원장별 원본명, 표시명, 배분과 잔고는 보존합니다. 하나라도 원장이나 별칭에서 참조하는 종목은 삭제를 거절합니다.
 
-`stock_aliases`의 기본 키는 `(broker, alias_name, stock_master_id)`입니다. 이관 시 기존 주식의 티커와 대표 연결을 등록합니다. 이후에는 시스템 관리자가 확인한 원본명과 티커, 관심종목 등록 시 확인한 공인 종목명, 증권사 API가 직접 제공한 원본명과 티커를 다른 원장의 가져오기에도 사용합니다. 같은 정보가 시세나 증권사 API에서 다시 확인되면 삭제한 별칭이 재등록될 수 있습니다. 일반 가족 관리자의 수동 연결, 업로드한 파일이나 내장 규칙만으로 새 공통 별칭을 만들지 않습니다. 증권사를 특정할 수 없거나 공인 종목명이면 `broker`가 빈 문자열입니다. 사용자·계좌·잔고·배분 정보는 이 두 테이블에 저장하지 않습니다.
+`stock_aliases`의 기본 키는 `(broker, alias_name, stock_master_id)`입니다. 빈 `broker`는 모든 증권사에 적용합니다. 시스템 관리자가 명시적으로 공유한 원본명, 관심종목 추가 시 확인한 공인 명칭, 증권사 API가 코드와 함께 제공한 이름을 사용합니다. 개인 정정은 기본 비공개이며 파일 원문이나 내장 규칙만으로 별칭을 추가하지 않습니다.
+
+#### stock_listings와 stock_alias_events
+
+`stock_listings`는 정규화한 `code_key`, 표준명, 티커, 거래소, 출처와 검증 상태를 보관합니다. 활성 상장은 `active_master_id`로 한 행만 유지합니다. `valid_from`과 `valid_to`는 앱에서 변경을 기록한 시각이며 이관한 과거 행의 시작 시각은 미상입니다. 파일이나 수기 입력으로 처음 관측한 티커는 코드만 공통명으로 두고 개인 원문을 보존합니다. 시세·증권사 또는 관리자가 확인한 표준명으로 바뀌어도 기존 원장 표기를 유지합니다. 공통 ID를 삭제하면 과거 행의 참조는 NULL이 됩니다.
+
+`stock_alias_events`는 증권사·이름·공통 ID별로 `share`와 `stop`을 기록합니다. 삭제·수정한 이전 연결은 관리자가 다시 공유하기 전까지 자동 등록되지 않습니다. 최신 100건과 범위별 영향 건수를 시스템 관리자에게만 제공합니다. 공유 이력에는 개인 계좌·수량·배분을 저장하지 않습니다.
 
 #### portfolio_stocks — 원장별 종목 설정
 
@@ -626,6 +700,18 @@ erDiagram
 | `strategy_tags` | TEXT | | `'[]'` | 전략 태그, JSON 문자열 배열 |
 | `note` | TEXT | ✓ | | 분류 이유·투자 논리·모니터링 메모 |
 | `created_at`, `updated_at` | TEXT | | `datetime('now')` | 앱이 쓰기마다 `updated_at`을 갱신 |
+
+#### portfolio_stock_mappings — 계좌별 식별 기록
+
+한 계좌에서 본 종목의 여러 표기를 저장합니다. 같은 원장의 계좌 및 종목을 복합 외래 키로 참조합니다. 원장·계좌·통화·원본명·원본 코드·종목 ID가 같으면 마지막 관측 시각을 갱신합니다. 원본 코드가 없는 경우 빈 문자열을 저장합니다. 관측의 출처(source), 근거(evidence), 시장(market), 확인 시각(confirmed_at)과 마지막 관측 시각(last_seen_at)을 구분합니다. 상태는 관측(observed), 확인(confirmed), 자동 연결 해제(blocked), 충돌(conflict)입니다.
+
+잔고가 사라진 뒤에도 식별 기록을 유지합니다. 계좌나 원장 종목을 삭제할 때는 함께 정리합니다. 이전 데이터는 계좌와 종목을 함께 확인할 수 있는 주식 잔고만 이관하고 수동 연결과 해제를 보존합니다. 계좌가 없는 잔고, 현금, 다른 원장의 설정에는 영향을 주지 않습니다.
+
+#### portfolio_stock_events와 portfolio_family_stock_links
+
+`portfolio_stock_events`는 원장 안에서 가져오기·충돌·분리·정정 사유와 시각을 남깁니다. 종목이 삭제돼도 이전 기록이 남고 원장을 삭제하면 같이 정리됩니다. `/api/me/stocks/recheck`는 본인 기록 중 최근 100건을 반환합니다.
+
+`portfolio_family_stock_links`는 티커 없는 다른 구성원의 주식을 분류할 때 조회자의 가족 전용 종목과 구성원·원본을 나타내는 음수 ID를 연결합니다. 가족 조회 시 현재 구성원의 실제 보유분만 적용합니다. 이관 시 일대일로 확인되는 기존 가족 전용 분류만 연결하고 동명 후보가 여러 개면 설정을 보존한 채 수동 재분류를 기다립니다. 티커가 있는 주식은 정규 코드로 합산하며 현금 등은 자산군과 이름을 대조합니다.
 
 #### portfolio_stock_sources — 원장별 원본과 표시명
 
@@ -696,7 +782,7 @@ erDiagram
 | 종목의 계좌가 존재 | DB 외래키 + 앱 사전 검사 |
 | 계좌 종류는 5개 코드 중 하나 | DB `CHECK` + 앱(코드 또는 한글 이름을 코드로 변환) |
 | 계좌 중복 금지 | DB `UNIQUE (portfolio_id, company, account_number)` + 앱(증권회사 대소문자·계좌번호 하이픈/공백 무시) |
-| 같은 종목(티커, 없으면 이름)의 행끼리 계좌 중복 없음, 분류 일치 | 앱 — 강제하지 않고 `warnings`로만 알림 |
+| 같은 계좌·통화에서 동일 종목의 잔고가 여러 행인 경우 | 분할 잔고를 보존하고 미리보기에서 중복 가능성 표시 |
 | 그룹·섹터 삭제 시 그룹 구성 행 정리 | DB `ON DELETE CASCADE` (앱도 먼저 지움) |
 | 섹터 기여 비중은 `equity` 종목만, 합계 100% 이하 | 앱 |
 | 비중 0~100, 수량·가격 ≥ 0, 날짜 형식, 통화 코드 형식 | 앱 |
@@ -760,6 +846,11 @@ MySQL은 `schema_migrations`, SQLite는 `PRAGMA user_version`에 스키마 버�
 | 17 | [017_family_strategies.sql](migrations/017_family_strategies.sql) | 사용자가 직접 공유한 전략 (MySQL [버전 11](migrations/mysql/011_family_strategies.sql)) |
 | 18 | [018_stock_parents.sql](migrations/018_stock_parents.sql) | 원본과 대표 종목의 관계, 표시명, 잔고 동기화 출처 (MySQL [버전 12](migrations/mysql/012_stock_parents.sql)) |
 | 19 | [019_stock_master.sql](migrations/019_stock_master.sql) | 공통 종목·별칭과 원장별 설정 분리, [기존 종목 이관](src/db/stock_master.rs) (MySQL [버전 13](migrations/mysql/013_stock_master.sql)) |
+| 20 | [020_stock_mappings.sql](migrations/020_stock_mappings.sql) | 계좌별 원본 식별 기록과 기존 잔고 이관 (MySQL [버전 14](migrations/mysql/014_stock_mappings.sql)) |
+| 21 | [021_alias_events.sql](migrations/021_alias_events.sql) | 별칭 공유·중지 이력 (MySQL [버전 15](migrations/mysql/015_alias_events.sql)) |
+| 22 | [022_stock_events.sql](migrations/022_stock_events.sql) | 개인 정정 이력 (MySQL [버전 16](migrations/mysql/016_stock_events.sql)) |
+| 23 | [023_stock_listings.sql](migrations/023_stock_listings.sql) | 현재·과거 상장 정보와 출처 (MySQL [버전 17](migrations/mysql/017_stock_listings.sql)) |
+| 24 | [024_family_stock_links.sql](migrations/024_family_stock_links.sql) | 구성원별 미확인 주식 분류와 일대일인 기존 분류 이관 (MySQL [버전 18](migrations/mysql/018_family_stock_links.sql)) |
 
 **공통 종목 이관**
 

@@ -122,7 +122,7 @@ fn initialize(params: &Value, transport: Transport) -> Value {
         .unwrap_or(SUPPORTED_PROTOCOL_VERSIONS[0]);
     let mut instructions = INSTRUCTIONS.to_owned();
     if matches!(transport, Transport::Stdio { .. }) {
-        instructions.push_str("\n- 등록된 계좌의 잔고는 import_holdings_xlsx로 동기화할 수 있습니다. 먼저 dry_run: true로 확인하세요.");
+        instructions.push_str("\n- 등록된 계좌의 잔고는 import_holdings_xlsx로 동기화할 수 있습니다. 먼저 dry_run: true로 확인하고 반영할 때 반환된 preview_id를 함께 보내세요.");
     }
     if transport.family_read() {
         instructions.push_str("\n- 본인을 포함한 가족 전체 수량은 list_family_positions, 내 전략 기준 가족 현황은 get_family_portfolio_summary를 사용하세요. 가족 도구는 읽기 전용입니다.");
@@ -202,6 +202,7 @@ struct SectorGroupsArgs {
 #[derive(Deserialize)]
 struct ImportXlsxArgs {
     file_path: String,
+    preview_id: Option<String>,
     account_number: Option<String>,
     company: Option<String>,
     #[serde(default)]
@@ -358,6 +359,7 @@ async fn delete_stocks(db: &PortfolioDb, args: Value) -> Result<Value> {
 async fn import_holdings_xlsx(db: &PortfolioDb, args: Value) -> Result<Value> {
     let a: ImportXlsxArgs = parse(args)?;
     let opts = crate::xlsx_import::ImportOptions {
+        preview_id: a.preview_id.as_deref(),
         account_number: a.account_number.as_deref(),
         company: a.company.as_deref(),
         dry_run: a.dry_run,
@@ -591,7 +593,8 @@ fn tool_definitions(transport: Transport) -> Vec<Value> {
                     "file_path": { "type": "string", "description": "가져올 잔고 파일(.xlsx, .xls, .csv)의 경로" },
                     "account_number": { "type": "string", "description": "선택사항. 파일 내에 계좌번호가 없을 때 지정할 등록 계좌번호 (list_accounts 참고)" },
                     "company": { "type": "string", "description": "선택사항. 증권사 이름" },
-                    "dry_run": { "type": "boolean", "description": "true이면 DB를 변경하지 않고 신규/갱신/삭제 예정 요약만 반환 (기본 false)" },
+                    "dry_run": { "type": "boolean", "description": "true이면 DB를 변경하지 않고 변경 내역과 preview_id 반환 (기본 false)" },
+                    "preview_id": { "type":"string","description":"사용자가 확인한 미리보기 번호. 파일 내용이나 원장이 바뀌었으면 반영하지 않는다." },
                     "valuation_date": { "type": "string", "description": "선택사항. 평가 기준일 YYYY-MM-DD (생략하면 오늘 날짜로 갱신)" }
                 }
             },
@@ -768,6 +771,29 @@ mod tests {
     async fn rpc(db: &PortfolioDb, req: Value) -> Value {
         let raw = handle_raw(db, None, &req.to_string(), Transport::Stdio { family_read: false }).await.expect("응답 필요");
         serde_json::from_str(&raw).unwrap()
+    }
+
+    #[tokio::test]
+    async fn s11_stdio_import_revalidates_the_reviewed_file() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let db = crate::db::connect(&dir.path().join("import.db")).await?;
+        let path = dir.path().join("kb.csv");
+        ops::upsert_accounts(&db, vec![ops::AccountInput {
+            account_number: Some("100-01".into()), company:Some("KB증권".into()),
+            account_type:Some("general".into()),..Default::default()
+        }]).await?;
+        let file = |price| format!("구분,계좌번호,종목명,구분,잔고수량,평가금액,티커\n주식,100-01,원본명,KRW,1,{price},123456\n");
+        std::fs::write(&path, file(1000))?;
+        let preview = import_holdings_xlsx(&db, json!({"file_path":path,"dry_run":true})).await?;
+        assert!(preview["preview_id"].is_string());
+        let confirm = json!({"file_path":path,"preview_id":preview["preview_id"]});
+        std::fs::write(&path, file(2000))?;
+        assert!(import_holdings_xlsx(&db,confirm.clone()).await.unwrap_err().is::<crate::xlsx_import::StalePreview>());
+        assert!(model::load_holdings(&db).await?.is_empty());
+        std::fs::write(&path, file(1000))?;
+        import_holdings_xlsx(&db,confirm).await?;
+        assert_eq!(model::load_holdings(&db).await?[0].market_value,1000.);
+        Ok(())
     }
 
     #[tokio::test]

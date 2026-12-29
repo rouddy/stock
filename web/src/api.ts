@@ -91,6 +91,8 @@ export interface SectorEtf {
     matchStatus: 'matched' | 'etf_only' | 'unresolved'
     held: boolean | null
     trackedStockId: number | null
+    providerName: string | null
+    unresolvedIds: number[]
   }[]
 }
 
@@ -229,6 +231,7 @@ export interface StockSearchResult {
   code: string
   market: string
   registered: boolean
+  unresolved_ids: number[]
 }
 
 export interface HoldingView {
@@ -604,7 +607,28 @@ export interface StockUpsertPayload {
   sector_change_reason?: string
 }
 
+export interface LinkChoices {
+  copy_sectors: boolean
+  copy_target: boolean
+  copy_note: boolean
+  reason: string
+}
+
+export interface ManagedPosition {
+  account_id: number | null
+  account_number: string | null
+  company: string | null
+  currency: string
+  quantity: number | null
+  market_value: number
+}
+
 export interface ManagedStock {
+  revision: string
+  positions: ManagedPosition[]
+  target_weight: number | null
+  note: string | null
+  sector_allocations: SectorAllocation[]
   id: number
   name: string
   symbol: string | null
@@ -612,6 +636,19 @@ export interface ManagedStock {
   parent_id: number | null
   display_name: string | null
   asset_class: string
+}
+
+export interface StockReview {
+  rows: {
+    id: number
+    revision: string
+    source_revision: string
+    target_revision: string | null
+    symbol: string | null
+    target_id: number | null
+    reason: string
+  }[]
+  history: { stock_id: number; name: string; action: string; detail: string; changed_at: string }[]
 }
 
 export interface StockMaster {
@@ -628,11 +665,21 @@ export interface StockAlias {
   stock_master_id: number
   symbol: string
   ambiguous: boolean
+  affected: number
+  source: string
 }
 
 export interface StockCatalog {
+  usage: Record<number, number>
+  listings: {
+    stock_master_id: number | null; name: string; symbol: string; exchange: string | null
+    source: string; verified: boolean; valid_from: string | null; valid_to: string | null
+  }[]
   masters: StockMaster[]
   aliases: StockAlias[]
+  events: (Pick<StockAlias, 'broker' | 'alias_name' | 'stock_master_id' | 'symbol' | 'source'> & {
+    action: 'share' | 'stop'; changed_at: string
+  })[]
 }
 
 export interface TickerQuote {
@@ -754,15 +801,15 @@ export const api = {
         sectorEtf(sectorId: $sectorId, symbol: $symbol) {
           symbol name source sourceUrl asOf
           rows {
-            name symbol etfWeight currentSectorWeight currentDiffPp fullDiffPp matchStatus held trackedStockId
+            name symbol etfWeight currentSectorWeight currentDiffPp fullDiffPp matchStatus held trackedStockId providerName unresolvedIds
             holding { fullValueKrw allocatedValueKrw allocationPct fullWeight }
           }
         }
       }`, { sectorId, symbol }, signal)
     return data.sectorEtf
   },
-  watchEtfStock: (view: PortfolioView, sectorId: number, etf: string, symbol: string) =>
-    requestJson<{ id: number }>('POST', `/api/sectors/${sectorId}/watchlist`, { etf, symbol }, view),
+  watchEtfStock: (view: PortfolioView, sectorId: number, etf: string, symbol: string, reviewed: number[]) =>
+    requestJson<{ id: number }>('POST', `/api/sectors/${sectorId}/watchlist`, { etf, symbol, reviewed }, view),
   createAccount: (account: AccountCreatePayload) =>
     requestJson<unknown>('POST', '/api/accounts', { accounts: [{ ...account, create_only: true }] }),
   deleteAccount: (id: number) => requestJson<DeleteResult>('DELETE', '/api/accounts', { ids: [id] }),
@@ -783,31 +830,42 @@ export const api = {
     requestJson<SaveStocksAllocationResult>('POST', '/api/allocation/stocks', { stocks }, view),
   searchStocks: (view: PortfolioView, query: string, signal: AbortSignal) =>
     requestJson<StockSearchResult[]>('GET', `/api/stocks/search?${new URLSearchParams({ query })}`, undefined, view, signal),
-  addWatchStock: (view: PortfolioView, code: string) =>
-    requestJson<{ id: number; name: string }>('POST', '/api/stocks/watchlist', { code }, view),
-  upsertStocks: (stocks: StockUpsertPayload[]) =>
-    requestJson<UpsertStocksResult>('POST', '/api/stocks', { stocks }),
-  managedStocks: () => requestJson<ManagedStock[]>('GET', '/api/admin/stocks'),
+  addWatchStock: (view: PortfolioView, code: string, reviewed: number[]) =>
+    requestJson<{ id: number; name: string }>('POST', '/api/stocks/watchlist', { code, reviewed }, view),
+  createStocks: (stocks: StockUpsertPayload[]) =>
+    requestJson<UpsertStocksResult>('POST', '/api/stocks', { stocks, create_only: true }),
+  recheckStocks: () => requestJson<StockReview>('GET', '/api/me/stocks/recheck'),
+  applyRecheck: (items: { id: number; revision: string }[]) =>
+    requestJson<{ applied: number[] }>('POST', '/api/me/stocks/recheck', items),
+  managedStocks: () => requestJson<ManagedStock[]>('GET', '/api/me/stocks'),
   stockCatalog: (signal: AbortSignal) =>
     requestJson<StockCatalog>('GET', '/api/admin/stock-catalog', undefined, undefined, signal),
+  createMaster: (value: StockMaster, confirm_reuse: boolean) =>
+    requestJson<void>('POST', '/api/admin/stock-masters/create', { value, confirm_reuse }),
   updateMaster: (expected: StockMaster, value: StockMaster) =>
     requestJson<void>('POST', `/api/admin/stock-masters/${expected.id}`, { expected, value }),
   deleteMaster: (expected: StockMaster) =>
     requestJson<void>('DELETE', `/api/admin/stock-masters/${expected.id}`, { expected }),
+  createAlias: (value: StockAlias) => requestJson<void>('POST', '/api/admin/stock-aliases/create', value),
   updateAlias: (expected: StockAlias, value: StockAlias) =>
     requestJson<void>('POST', '/api/admin/stock-aliases', { expected, value }),
   deleteAlias: (expected: StockAlias) =>
     requestJson<void>('DELETE', '/api/admin/stock-aliases', { expected }),
-  checkTicker: (symbol: string) => requestJson<TickerQuote>('POST', '/api/admin/stocks/ticker-quote', { symbol }),
-  saveTicker: (id: number, symbol: string, expected_symbol: string | null) =>
-    requestJson<TickerQuote>('POST', `/api/admin/stocks/${id}/ticker`, { symbol, expected_symbol }),
-  saveStockParent: (stock: ManagedStock, parent: ManagedStock | null) =>
-    requestJson<{ parent_id: number | null }>('POST', `/api/admin/stocks/${stock.id}/parent`, {
+  checkTicker: (symbol: string) => requestJson<TickerQuote>('POST', '/api/me/stocks/ticker-quote', { symbol }),
+  saveTicker: (stock: ManagedStock, symbol: string, share_broker: string | null) =>
+    requestJson<TickerQuote>('POST', `/api/me/stocks/${stock.id}/ticker`, {
+      symbol, share_broker, expected_symbol: stock.symbol, expected_revision: stock.revision,
+    }),
+  splitStock: (stock: ManagedStock, account_id: number) =>
+    requestJson<{ id: number }>('POST', `/api/me/stocks/${stock.id}/split`, { account_id, expected_revision: stock.revision }),
+  saveStockParent: (stock: ManagedStock, parent: ManagedStock | null, choices: LinkChoices, share_broker: string | null) =>
+    requestJson<{ parent_id: number | null }>('POST', `/api/me/stocks/${stock.id}/parent`, {
+      ...choices, share_broker, expected_revision: stock.revision, expected_target_revision: parent?.revision,
       parent_id: parent?.id ?? null, expected_parent_id: stock.parent_id, expected_parent_symbol: parent?.symbol ?? null,
     }),
   saveStockDisplayName: (stock: ManagedStock, display_name: string) =>
-    requestJson<{ display_name: string | null }>('POST', `/api/admin/stocks/${stock.id}/display-name`, {
-      display_name, expected_display_name: stock.display_name, expected_symbol: stock.symbol,
+    requestJson<{ display_name: string | null }>('POST', `/api/me/stocks/${stock.id}/display-name`, {
+      display_name, expected_revision: stock.revision, expected_display_name: stock.display_name, expected_symbol: stock.symbol,
     }),
   deleteStocks: (view: PortfolioView, ids: number[]) =>
     requestJson<DeleteResult>('DELETE', '/api/stocks', { ids }, view),

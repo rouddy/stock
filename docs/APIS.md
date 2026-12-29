@@ -145,26 +145,33 @@ KB 잔고 요청은 설정에 저장한 계좌번호를 공급자에게 전달�
 | `POST` | `/api/market-data` | 시세·환율·평가 기준일 입력 및 잔고 재평가 |
 | `POST` | `/api/holdings` | 계좌별 잔고 등록·수정 |
 | `DELETE` | `/api/holdings`, `/api/holdings/<id>` | `ids` 목록 또는 경로의 ID로 잔고 삭제 |
-| `POST` | `/api/stocks` | 관리·모니터링 종목 등록·수정 |
+| `POST` | `/api/stocks` | 관리·모니터링 종목 등록·수정. 자산배분 신규 추가는 최상위 `create_only=true`로 기존 종목 덮어쓰기를 방지 |
 | `DELETE` | `/api/stocks`, `/api/stocks/<id>` | `ids` 목록 또는 경로의 ID로 보유 잔고가 없는 종목 삭제 |
+| `GET` | `/api/me/stocks` | 내 원장의 원본·계좌별 유효 잔고·배분·메모 및 변경 확인용 `revision` 조회. 가족 합산 보기에서도 본인 원장으로 한정 |
+| `GET`, `POST` | `/api/me/stocks/recheck` | 내 미확인 보유 주식과 연결 후보·보류 사유 및 최근 정정 이력 100건. 선택한 `[{id,revision}]`을 다시 검증한 뒤 한 번에 적용. 대표가 있으면 대표 설정을 유지 |
+| `POST` | `/api/me/stocks/ticker-quote`, `/api/me/stocks/<id>/ticker`, `/api/me/stocks/<id>/parent`, `/api/me/stocks/<id>/display-name` | 네이버 시세 확인 및 개인 정정. 쓰기는 아래 관리자용 입력에 `expected_revision`을 추가. 변경된 잔고는 409 |
+| `POST` | `/api/me/stocks/<id>/split` | `account_id` 및 `expected_revision`으로 미확인 원본에서 한 계좌만 분리. 목표는 기존 종목에만 남긴다 |
+| `POST` | `/api/me/stocks/<id>/parent` | 대표를 지정하면 `expected_target_revision`도 전달. `copy_sectors`, `copy_target`, `copy_note`는 기본 거짓이며 선택 시 `reason` 필수. 연결을 해제해도 복사한 대표 설정은 유지 |
 | `GET` | `/api/admin/stocks` | 관리자 본인 원장의 보유·관심 종목과 연결된 원본 조회. `id`와 `parent_id`는 원장 안의 ID이며 `name`, `symbol`, 정규화한 `symbol_key`, `display_name`, `asset_class`도 반환 |
 | `POST` | `/api/admin/stocks/ticker-quote` | 관리자가 `{ "symbol": "COHR" }`로 네이버 시세 확인 |
 | `POST` | `/api/admin/stocks/<id>/ticker` | 가족 관리자가 `symbol`과 현재 `expected_symbol`을 전달해 네이버 시세 재확인 후 내 종목의 티커 변경 |
 | `POST` | `/api/admin/stocks/<id>/parent` | 티커 없는 원본에 `{"parent_id":2,"expected_parent_id":null,"expected_parent_symbol":"COHR"}`로 대표 종목 지정. 해제 시 `parent_id`와 `expected_parent_symbol`을 `null`로 보내고 기존 대표 ID를 `expected_parent_id`로 전달 |
 | `POST` | `/api/admin/stocks/<id>/display-name` | 티커 보유 종목에 `{"display_name":"코히런트","expected_display_name":null,"expected_symbol":"COHR"}`로 표시명 저장. 공백을 제거한 뒤 빈 문자열이면 원본명 사용 |
 | `GET` | `/api/admin/stock-catalog` | 시스템 관리자 전용. 공통 종목 `masters`와 별칭 `aliases` 전체 조회 |
+| `POST` | `/api/admin/stock-masters/create` | 시스템 관리자가 검증한 표준명·코드·거래소를 `value`로 전달. 과거 코드의 새로운 상장은 `confirm_reuse=true`로 명시. 엑셀 코드만으로 재사용 종목을 자동 연결하지 않음 |
 | `POST`, `DELETE` | `/api/admin/stock-masters/<id>` | 시스템 관리자 전용. 공통 ID로 표준명·티커·거래소 수정 또는 참조가 없는 종목 삭제 |
+| `POST` | `/api/admin/stock-aliases/create` | 시스템 관리자 전용. `broker`, `alias_name`, `stock_master_id`, `symbol`로 별칭 추가 또는 공유 재개 |
 | `POST`, `DELETE` | `/api/admin/stock-aliases` | 시스템 관리자 전용. 증권사, 별칭, 연결할 공통 종목을 수정하거나 한 연결만 삭제 |
-| `POST` | `/api/import-xlsx` | 지원하는 증권사 잔고 파일(`.xlsx`, `.xls`, `.csv`)을 multipart로 업로드하고 원장에 반영. `dry_run`으로 미리보기 가능. 티커가 없고 미연결인 보유 주식의 원본명은 `unresolved_stocks`에 반환 |
-| `POST` | `/api/import-xlsx-path` | 서버에 있는 잔고 파일을 JSON의 `file_path`로 지정해 반영. 세션과 운영자 Bearer 토큰(`ROCKET_XLSX_PATH_IMPORT_TOKEN`) 모두 필요 |
+| `POST` | `/api/import-xlsx` | 지원하는 증권사 잔고 파일(`.xlsx`, `.xls`, `.csv`)을 multipart로 업로드하고 원장에 반영. `dry_run=true`로 계좌별 `changes`(근거·삭제·중복·충돌), `duplicate_groups`(종목·통화별 중복 의심 합계)와 `preview_id`를 얻고 동일 파일·환율과 확인 번호를 함께 전송해 확정. 사이에 원장·결과가 바뀌면 409로 취소. 기존 직접 호출도 지원. 티커가 없고 미연결인 보유 주식의 원본명은 `unresolved_stocks`에 반환 |
+| `POST` | `/api/import-xlsx-path` | 서버에 있는 잔고 파일을 JSON의 `file_path`로 지정해 반영. `dry_run` 및 `preview_id` 검증 지원. 세션과 운영자 Bearer 토큰(`ROCKET_XLSX_PATH_IMPORT_TOKEN`) 모두 필요 |
 | `POST` | `/api/allocation/asset-classes` | 자산군 일괄 저장 |
 | `POST` | `/api/allocation/sectors` | 섹터 및 벤치마크 ETF 코드 목록 일괄 저장 |
 | `POST` | `/api/allocation/stocks` | 종목별 자산군, 섹터 기여 비중, 목표 비중 일괄 저장 |
 | `GET` | `/api/allocation/family-classifications` | 내 원장에 저장한 가족 전용 종목 분류 조회 |
 | `DELETE` | `/api/allocation/family-classifications/<id>` | 가족 전용 분류 항목 삭제 |
-| `POST` | `/api/sectors/<id>/watchlist` | 해당 섹터의 벤치마크 ETF 상위 구성종목을 관심종목에 추가 |
-| `GET` | `/api/stocks/search?query={query}` | 종목명·티커·코드로 네이버 증권을 검색하고 표시 정보와 등록 여부를 반환 |
-| `POST` | `/api/stocks/watchlist` | 검색 결과의 `code`로 시세를 확인하고 내 원장에 모니터링 종목으로 추가. 이미 등록된 종목은 409 반환 |
+| `POST` | `/api/sectors/<id>/watchlist` | `etf`, `symbol`로 해당 섹터의 벤치마크 구성종목을 추가. 유사한 보유 원본이 있으면 `reviewed`에 확인한 `unresolvedIds`를 전달. 기존 종목·후보 변경 시 409 |
+| `GET` | `/api/stocks/search?query={query}` | 종목명·티커·코드로 네이버 증권을 검색하고 표시 정보, 등록 여부와 유사한 미확인 보유 주식 `unresolved_ids`를 반환 |
+| `POST` | `/api/stocks/watchlist` | 검색 결과의 `code`로 시세를 확인하고 내 원장에 모니터링 종목으로 추가. 이미 등록된 종목은 409 반환. 유사 후보가 있으면 `reviewed`에 확인한 ID 배열 필요 |
 | `POST` | `/api/strategy/settings` | 내 전략 원칙, 개정일, 한도 등 설정 변경 |
 | `GET` | `/api/strategy/templates` | 예시 전략과 가족이 공유한 전략 조회 |
 | `POST` | `/api/strategy/copy` | 지정한 전략 버전을 내 원장으로 복사 |
@@ -186,10 +193,12 @@ GraphQL 쿼리는 `summary`, `stocks`, `holdings`, `accounts`, `strategy`, `sect
 
 ### 공통 종목과 별칭 관리
 
-서버는 Google 인증 이메일이 `ROCKET_SYSTEM_ADMIN_EMAIL`과 일치하는지 확인합니다. 가족 대표나 기본 원장 소유자에게 자동으로 부여되는 권한은 없습니다. `X-Portfolio-View`와 무관하게 모든 사용자가 공유하는 데이터에 적용됩니다. 내 원장에서 티커·대표 종목을 수동으로 연결하면 시스템 관리자가 확인한 원본명만 공유합니다.
+서버는 Google 인증 이메일이 `ROCKET_SYSTEM_ADMIN_EMAIL`과 일치하는지 확인합니다. 가족 대표나 기본 원장 소유자에게 자동으로 부여되는 권한은 없습니다. `X-Portfolio-View`와 무관하게 모든 사용자가 공유하는 데이터에 적용됩니다. 개인 원본을 공유하려면 시스템 관리자가 원본명과 공유할 범위를 확인해야 합니다.
 
 - 공통 종목의 필드는 `id`, `name`, `symbol`, `exchange`입니다. `in_use`는 하나 이상의 원장이 참조하는지 나타냅니다. ID는 변경할 수 없습니다. 비워 둔 거래소는 `null`로 저장합니다. 변경한 티커는 거래소 접미사와 대소문자를 정규화한 뒤 중복을 검사합니다.
+- `listings`는 공통 종목별 현재·과거 코드, 시장, 출처와 검증 여부를 담습니다. 시각은 앱에서 확인한 UTC 기록이며 이관 이전 시작일은 미상입니다. 표준명을 수정할 때 기존 개인 원본명을 보존합니다. `usage`는 개인 정보 없이 원장 참조 수만 집계합니다.
 - 별칭의 복합 키는 `broker`, `alias_name`, `stock_master_id`입니다. `broker`가 빈 문자열이면 공통 별칭입니다. `symbol`은 연결된 종목을 확인하는 값이고, `ambiguous`는 동일한 증권사와 별칭에 여러 종목이 연결된 상태를 뜻합니다.
+- 내 원장의 대표 연결과 티커 저장은 기본적으로 비공개입니다. 시스템 관리자만 `share_broker`에 해당 원본의 증권사명 또는 공통을 뜻하는 빈 문자열을 명시할 수 있습니다. 개인 원본의 연결 해제와 공통 별칭 삭제는 별개입니다. 삭제·수정한 이전 키는 관리자가 다시 공유하기 전까지 자동으로 등록되지 않습니다. 공통 목록의 `events`는 최근 100건이며 `affected`는 동일 표기와 범위의 미확정 관측 건수입니다.
 - 수정은 조회한 행을 `expected`, 변경할 행을 `value`에 담아 JSON으로 전달합니다. 삭제는 `expected`만 전달합니다. 저장 성공 시 `204`, 로그인하지 않으면 `401`, 권한이 없으면 `403`을 반환합니다. 입력 오류는 `400`, 원본 변경·키 중복·참조 중인 종목 삭제는 `409`입니다. [공통 종목 관리 구현](../server/src/web/stock_admin/catalog.rs)
 
 ### MCP와 MCP OAuth

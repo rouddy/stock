@@ -240,6 +240,10 @@ pub struct StockInput {
 }
 
 pub async fn upsert_stocks(db: &PortfolioDb, items: Vec<StockInput>) -> Result<WriteResult> {
+    write_stocks(db,items,false).await
+}
+
+pub async fn write_stocks(db:&PortfolioDb,items:Vec<StockInput>,create_only:bool)->Result<WriteResult> {
     if items.is_empty() {
         bail!("stocks 배열이 비어 있습니다");
     }
@@ -253,6 +257,15 @@ pub async fn upsert_stocks(db: &PortfolioDb, items: Vec<StockInput>) -> Result<W
             .or_else(|| item.symbol.as_ref().and_then(|s| s.clone()))
             .or_else(|| item.id.map(|id| format!("id={id}")))
             .unwrap_or_default();
+        if create_only {
+            let existing = model::load_stocks(&txn).await?;
+            let symbol = item.symbol.as_ref().and_then(|s|s.as_deref()).map(str::trim).filter(|s|!s.is_empty());
+            let name = item.name.as_deref().unwrap_or_default().trim();
+            if item.id.is_some() || symbol.is_some_and(|code| Stock::by_symbol(&existing, code).is_some()) ||
+                existing.iter().any(|s| s.name.eq_ignore_ascii_case(name) && (symbol.is_none() || s.symbol.is_none())) {
+                bail!("이미 원장에 있는 종목입니다. 종목 관리에서 원본을 확인하세요");
+            }
+        }
         let id = upsert_stock_in_txn(&txn, item, &mut warnings)
             .await
             .with_context(|| format!("stocks[{idx}] ({label}) 처리 실패"))?;
@@ -260,6 +273,17 @@ pub async fn upsert_stocks(db: &PortfolioDb, items: Vec<StockInput>) -> Result<W
     }
     txn.commit().await?;
     Ok(WriteResult { ids, warnings })
+}
+
+// 엑셀에서 계좌별로 분리한 동명 종목을 수기 입력·MCP에서 순서만으로 선택하지 않는다.
+fn one_named_stock<'a>(stocks: &'a [Stock], name: &str, unlisted: bool) -> Result<Option<&'a Stock>> {
+    let mut candidates = stocks.iter().filter(|s| s.name.eq_ignore_ascii_case(name)
+        && (!unlisted || s.symbol.is_none() && s.parent_id.is_none()));
+    let first = candidates.next();
+    if candidates.next().is_some() {
+        bail!("'{}' 이름의 종목이 여러 개입니다. 종목 ID나 기존 티커로 지정하세요", name);
+    }
+    Ok(first)
 }
 
 pub(crate) async fn upsert_stock_in_txn(db: &PortfolioDb<DatabaseTransaction>, input: StockInput, warnings: &mut Vec<String>) -> Result<i64> {
@@ -279,25 +303,11 @@ pub(crate) async fn upsert_stock_in_txn(db: &PortfolioDb<DatabaseTransaction>, i
                 .ok_or_else(|| anyhow!("id={id} 종목이 없습니다"))?,
         ),
         None => {
-            if let Some(Some(sym)) = &req_symbol {
-                Stock::by_symbol(&all_stocks, sym)
-                    .or_else(|| {
-                        req_name.and_then(|n| {
-                            all_stocks
-                                .iter()
-                                .find(|s| s.symbol.is_none() && s.parent_id.is_none() && s.name.eq_ignore_ascii_case(n))
-                        })
-                    })
-                    .cloned()
-            } else if let Some(n) = req_name {
-                // symbol을 지정하지 않은 경우 이름 일치로 기존 종목을 찾는다 (symbol 없는 행 우선)
-                let no_sym = all_stocks.iter().find(|s| s.symbol.is_none() && s.name.eq_ignore_ascii_case(n));
-                if let Some(found) = no_sym {
-                    Some(found.clone())
-                } else {
-                    let by_name: Vec<&Stock> = all_stocks.iter().filter(|s| s.name.eq_ignore_ascii_case(n)).collect();
-                    (by_name.len() == 1).then(|| by_name[0].clone())
-                }
+            let symbol = req_symbol.as_ref().and_then(Option::as_deref);
+            if let Some(found) = symbol.and_then(|sym| Stock::by_symbol(&all_stocks, sym)) {
+                Some(found.clone())
+            } else if let Some(name) = req_name {
+                one_named_stock(&all_stocks, name, symbol.is_some())?.cloned()
             } else {
                 None
             }
@@ -348,9 +358,10 @@ pub(crate) async fn upsert_stock_in_txn(db: &PortfolioDb<DatabaseTransaction>, i
         {
             bail!("티커 '{}' 종목이 이미 있습니다: {} (id={})", sym, dup.name, dup.id);
         }
-    } else if let Some(dup) = all_stocks
-        .iter()
-        .find(|o| Some(o.id) != self_id && o.symbol.is_none() && o.name.eq_ignore_ascii_case(&s.name))
+    } else if !existing.as_ref().is_some_and(|old| old.symbol.is_none() && old.name == s.name)
+        && let Some(dup) = all_stocks
+            .iter()
+            .find(|o| Some(o.id) != self_id && o.symbol.is_none() && o.name.eq_ignore_ascii_case(&s.name))
     {
         bail!("종목 '{}'이(가) 이미 있습니다 (id={})", dup.name, dup.id);
     }
@@ -432,8 +443,10 @@ pub async fn watch_etf_stock(
     etf: &str,
     symbol: &str,
     name: &str,
+    reviewed: &[i64],
 ) -> Result<i64> {
     let txn = db.begin_write().await?;
+    crate::stock_review::ensure_reviewed(&txn,name,reviewed).await?;
     let sector = model::load_sectors(&txn).await?.into_iter()
         .find(|s| s.id == sector_id && s.benchmark_etfs.iter().any(|code| code == etf))
         .context("벤치마크 설정이 변경되었습니다. 새로고침하세요")?;
@@ -443,8 +456,9 @@ pub async fn watch_etf_stock(
     Ok(id)
 }
 
-pub async fn add_watch_stock(db: &PortfolioDb, symbol: &str, name: &str, market: Option<&str>) -> Result<Option<i64>> {
+pub async fn add_watch_stock(db: &PortfolioDb, symbol: &str, name: &str, market: Option<&str>, reviewed: &[i64]) -> Result<Option<i64>> {
     let txn = db.begin_write().await?;
+    crate::stock_review::ensure_reviewed(&txn,name,reviewed).await?;
     // 신규 종목은 확인된 거래소까지 함께 생성한다. 기존 종목의 관리자 수정값은 유지한다.
     stock_catalog::confirm_listing(&txn.conn, symbol, name, market).await?;
     let id = add_watch_stock_in_txn(&txn, symbol, name, None).await?;
@@ -636,7 +650,17 @@ pub(crate) async fn update_combined_allocations_in_txn(
             asset_class: Set(code),
             ..Default::default()
         };
+        let member_stock_id = item.id;
         item.id = stock_catalog::save(txn, None, active, &source.name, source.symbol.as_deref(), None).await?;
+        if source.symbol.is_none() && source.asset_class == EQUITY {
+            // 기존 분류가 개인 보유·관심 종목으로 전환된 경우 그 개인 설정은 그대로 남긴다.
+            txn.conn.execute_raw(stock_catalog::sql(&txn.conn,
+                "DELETE FROM portfolio_family_stock_links WHERE portfolio_id=? AND member_stock_id=?",
+                [txn.id.into(), member_stock_id.into()])).await?;
+            txn.conn.execute_raw(stock_catalog::sql(&txn.conn,
+                "INSERT INTO portfolio_family_stock_links(portfolio_id,stock_id,member_stock_id) VALUES(?,?,?)",
+                [txn.id.into(), item.id.into(), member_stock_id.into()])).await?;
+        }
     }
     allocations_in_txn(txn, items).await
 }
@@ -802,20 +826,12 @@ async fn upsert_holding_in_txn(db: &PortfolioDb<DatabaseTransaction>, input: Hol
                 .map(|s| s.to_ascii_uppercase());
             let req_name = input.name.as_deref().map(str::trim).filter(|s| !s.is_empty());
 
-            let by_name_without_symbol = || {
-                req_name.and_then(|name| stocks.iter().find(|s| s.symbol.is_none() && s.name.eq_ignore_ascii_case(name)))
-            };
-            let matched = if let Some(sym) = &req_sym {
-                Stock::by_symbol(&stocks, sym)
-                    // 자동 등록이 이름만 같은 가족 분류를 관심 종목으로 덮어쓰지 않도록 먼저 연결한다.
-                    .or_else(|| by_name_without_symbol().filter(|s| s.family_only))
-                    .map(|s| s.id)
-            } else if let Some(n) = req_name {
-                by_name_without_symbol()
-                    .or_else(|| {
-                        let by_name: Vec<&Stock> = stocks.iter().filter(|s| s.name.eq_ignore_ascii_case(n)).collect();
-                        (by_name.len() == 1).then(|| by_name[0])
-                    })
+            let matched = if let Some(stock) = req_sym.as_deref().and_then(|sym| Stock::by_symbol(&stocks, sym)) {
+                Some(stock.id)
+            } else if let Some(name) = req_name {
+                one_named_stock(&stocks, name, req_sym.is_some())?
+                    // 명시된 새 티커를 저장할 때에는 아래 종목 갱신 경로를 거친다.
+                    .filter(|s| req_sym.is_none() || s.family_only)
                     .map(|s| s.id)
             } else {
                 None
@@ -2255,9 +2271,9 @@ mod tests {
             ..Default::default()
         }]).await.unwrap().ids[0];
 
-        let id = add_watch_stock(&tmp.db, "NVDA", "엔비디아", None).await.unwrap().unwrap();
+        let id = add_watch_stock(&tmp.db, "NVDA", "엔비디아", None, &[]).await.unwrap().unwrap();
         assert_ne!(source, id);
-        assert!(add_watch_stock(&tmp.db, "NVDA.O", "재등록", None).await.unwrap().is_none());
+        assert!(add_watch_stock(&tmp.db, "NVDA.O", "재등록", None, &[]).await.unwrap().is_none());
 
         let original = model::load_stock(&tmp.db, source).await.unwrap().unwrap();
         assert!(original.symbol.is_none());
@@ -2394,7 +2410,7 @@ mod tests {
             .unwrap()
             .try_get_by_index(0)
             .unwrap();
-        assert_eq!(ver, 19);
+        assert_eq!(ver, crate::db::SQLITE_VERSION);
 
         let accounts = model::load_accounts(&db).await.unwrap();
         assert_eq!(accounts.len(), 2);

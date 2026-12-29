@@ -18,7 +18,7 @@ use calamine::{Data, Reader, Sheets, WorkbookProperties, Xls, Xlsx, open_workboo
 use chrono::{DateTime, FixedOffset, NaiveDate, SecondsFormat, Utc};
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, ConnectionTrait, DatabaseTransaction, EntityTrait,
-    QueryFilter, Set,
+    QueryFilter, QueryOrder, Set,
 };
 use serde::Serialize;
 
@@ -27,6 +27,10 @@ use crate::entity::{account, fx_rate, holding, settings, stock};
 use crate::model::{self, Account, AccountType, EQUITY, Sector, Stock};
 use crate::ops::{check_date, normalize_currency, now, replace_stock_sectors};
 use crate::stock_catalog;
+
+mod identity;
+mod preview;
+pub use preview::StalePreview;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub enum BrokerFormat {
@@ -52,7 +56,7 @@ impl BrokerFormat {
 }
 
 /// 파싱된 종목 1행
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize)]
 pub struct ParsedHolding {
     pub name: String,
     pub symbol: Option<String>,
@@ -70,7 +74,7 @@ pub struct ParsedHolding {
 }
 
 /// 파싱된 계좌별 종목 묶음
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize)]
 pub struct ParsedAccountData {
     pub company: String,
     pub account_number: String,
@@ -90,11 +94,15 @@ pub struct ImportAccountSummary {
     pub created_stocks: usize,
     pub total: usize,
     pub holdings: Vec<String>,
+    pub changes: Vec<preview::Change>,
+    pub duplicate_groups: Vec<preview::DuplicateGroup>,
 }
 
 /// 전체 임포트 결과
 #[derive(Debug, Clone, Serialize)]
 pub struct ImportResult {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub preview_id: Option<String>,
     pub dry_run: bool,
     pub valuation_date: Option<String>,
     pub broker_format: String,
@@ -109,6 +117,7 @@ pub struct ImportResult {
 /// 엑셀 임포트 옵션
 #[derive(Debug, Clone)]
 pub struct ImportOptions<'a> {
+    pub preview_id: Option<&'a str>,
     pub account_number: Option<&'a str>,
     pub company: Option<&'a str>,
     /// true이면 DB에 커밋하지 않고 변경 예정 요약만 반환한다
@@ -124,6 +133,7 @@ pub struct ImportOptions<'a> {
 impl Default for ImportOptions<'_> {
     fn default() -> Self {
         Self {
+            preview_id: None,
             account_number: None,
             company: None,
             dry_run: false,
@@ -181,7 +191,7 @@ fn file_symbol(row: &[Data], column: Option<usize>, domestic: bool) -> Option<St
         return None;
     }
     if domestic {
-        if matches!(cell, Data::Int(_) | Data::Float(_)) && code.len() < 6 && code.bytes().all(|b| b.is_ascii_digit()) {
+        if code.len() < 6 && code.bytes().all(|b| b.is_ascii_digit()) {
             return Some(format!("{code:0>6}"));
         }
         if let Some(base) = code.strip_prefix('A')
@@ -561,10 +571,8 @@ fn parse_meritz(
         } else {
             let symbol = if raw_code.starts_with('A') && raw_code.len() == 7 {
                 format!("{}.KS", &raw_code[1..])
-            } else if !raw_code.is_empty() {
-                raw_code
             } else {
-                String::new()
+                file_symbol(row, col_code, true).unwrap_or_default()
             };
 
             let p = match (eval_krw, qty) {
@@ -641,7 +649,8 @@ fn parse_mirae(
             "해외주식" | "소수해외" if code.ends_with(".T") => (Some(code), "JPY".into(), "equity"),
             "해외주식" | "소수해외" => ((!code.is_empty()).then_some(code), "USD".into(), "equity"),
             "주식" | "국내주식" | "소수국내" => {
-                let domestic_code = code.strip_prefix('A').filter(|s| s.len() == 6).unwrap_or(&code);
+                let code = file_symbol(row, Some(col_code), true).unwrap_or_default();
+                let domestic_code = &code;
                 let symbol = if domestic_code.len() == 6 && domestic_code.bytes().all(|c| c.is_ascii_alphanumeric()) {
                     Some(format!("{domestic_code}.KS"))
                 } else {
@@ -907,7 +916,7 @@ fn parse_shinhan(
         } else {
             holdings.push(ParsedHolding {
                 name,
-                symbol: (!raw_code.is_empty()).then_some(raw_code),
+                symbol: file_symbol(row, col_code, true),
                 currency: "KRW".into(),
                 quantity: qty,
                 price,
@@ -1068,12 +1077,13 @@ fn infer_metadata(
     let sym_upper = holding.symbol.as_deref().unwrap_or("").trim().to_ascii_uppercase();
 
     if holding.asset_class.as_deref() == Some("cash") {
-        return db_stocks.iter().find(|s| s.symbol.is_none() && s.name.trim().eq_ignore_ascii_case(&name_trim))
+        return db_stocks.iter().find(|s| s.asset_class == "cash" && s.symbol.is_none() && s.name.trim().eq_ignore_ascii_case(&name_trim))
             .map(|s| s.id);
     }
 
     // 1. 명시된 티커가 있으면 이름이 같은 다른 티커 종목과 합치지 않는다.
-    if let Some(existing) = find_matching_stock(&name_trim, &sym_upper, db_stocks) {
+    if let Some(existing) = find_matching_stock(&name_trim, &sym_upper, db_stocks)
+        && existing.asset_class != "cash" {
         if holding.symbol.is_none() {
             holding.symbol = existing.symbol.clone();
         }
@@ -1121,8 +1131,9 @@ fn infer_metadata(
         KnownRule { pattern: "sol ai반도체", symbol: Some("0167A0.KS"), sector: Some("AI Infrastructure"), asset_class: "equity", tags: &[] },
         // AI Companies & Platforms
         KnownRule { pattern: "알파벳 c", symbol: Some("GOOG"), sector: Some("AI Companies & Platforms"), asset_class: "equity", tags: &[] },
-        KnownRule { pattern: "알파벳", symbol: Some("GOOGL"), sector: Some("AI Companies & Platforms"), asset_class: "equity", tags: &[] },
-        KnownRule { pattern: "google", symbol: Some("GOOGL"), sector: Some("AI Companies & Platforms"), asset_class: "equity", tags: &[] },
+        KnownRule { pattern: "알파벳 a", symbol: Some("GOOGL"), sector: Some("AI Companies & Platforms"), asset_class: "equity", tags: &[] },
+        KnownRule { pattern: "alphabet class a", symbol: Some("GOOGL"), sector: Some("AI Companies & Platforms"), asset_class: "equity", tags: &[] },
+        KnownRule { pattern: "alphabet class c", symbol: Some("GOOG"), sector: Some("AI Companies & Platforms"), asset_class: "equity", tags: &[] },
         KnownRule { pattern: "팔란티어", symbol: Some("PLTR"), sector: Some("AI Companies & Platforms"), asset_class: "equity", tags: &[] },
         KnownRule { pattern: "palantir", symbol: Some("PLTR"), sector: Some("AI Companies & Platforms"), asset_class: "equity", tags: &[] },
         KnownRule { pattern: "마이크로소프트", symbol: Some("MSFT"), sector: Some("AI Companies & Platforms"), asset_class: "equity", tags: &[] },
@@ -1420,43 +1431,6 @@ fn check_upload_time(
     Ok(())
 }
 
-/// 명시된 코드와 수동 연결이 우선이다. 공유 별칭을 적용해도 기존 두 종목을 합치지는 않는다.
-async fn resolve_imported_stock(
-    db: &PortfolioDb<DatabaseTransaction>,
-    broker: &str,
-    holding: &mut ParsedHolding,
-    stocks: &[Stock],
-    sectors: &[Sector],
-    balances: &[holding::Model],
-    unique_name: bool,
-) -> Result<(Option<i64>, Option<usize>)> {
-    let name = holding.name.trim();
-    let prior = if unique_name && holding.asset_class.as_deref() != Some("cash") {
-        stocks.iter().position(|s| {
-            s.symbol.is_none() && s.parent_id.is_none() && !s.family_only && s.asset_class != "cash"
-                && s.name.trim().eq_ignore_ascii_case(name)
-                && balances.iter().any(|h| h.stock_id == s.id && h.currency == holding.currency)
-        })
-    } else {
-        None
-    };
-    if holding.symbol.is_none() && unique_name && holding.asset_class.as_deref().is_none_or(|class| class == EQUITY) {
-        let local = stocks.iter().any(|s| s.name.trim().eq_ignore_ascii_case(name));
-        if !local || prior.is_some_and(|idx| stocks[idx].asset_class == EQUITY) {
-            match stock_catalog::lookup(db, broker, name, prior.map(|idx| stocks[idx].id)).await? {
-                stock_catalog::Match::Unique(symbol) if !local || Stock::by_symbol(stocks, &symbol).is_none() => {
-                    holding.symbol = Some(symbol);
-                }
-                // 공통 사전에 동명 종목이 있으면 내장 추론 규칙으로도 티커를 고르지 않는다.
-                stock_catalog::Match::Ambiguous if !local => return Ok((None, None)),
-                _ => {}
-            }
-        }
-    }
-    let prior = prior.filter(|_| holding.symbol.is_some());
-    Ok((infer_metadata(holding, stocks, sectors), prior))
-}
-
 pub async fn apply_snapshot(
     db: &PortfolioDb<DatabaseTransaction>,
     format: BrokerFormat,
@@ -1497,6 +1471,7 @@ pub async fn apply_snapshot(
 
     register_missing_fx_rates(db, &accounts_data, opts.fx_rates).await?;
 
+    let mut processed_accounts = HashSet::new();
     for account_data in &mut accounts_data {
         // 1. 계좌 찾기 또는 생성
         let ts = now();
@@ -1537,22 +1512,28 @@ pub async fn apply_snapshot(
             }
         };
 
+        ensure!(processed_accounts.insert(account_id),
+            "같은 계좌가 파일에 여러 형식으로 나옵니다. 계좌번호 표기를 통일하세요 ({})", account_data.account_number);
         // 2. 이 계좌의 기존 보유 잔고 조회
         let existing_holdings: Vec<holding::Model> = holding::Entity::find().filter(holding::Column::PortfolioId.eq(db.id))
             .filter(holding::Column::AccountId.eq(account_id))
+            .order_by_asc(holding::Column::Id)
             .all(&db.conn)
             .await?;
 
+        let identity = identity::AccountIdentity::load(db, &account_data.company, account_id, api_provider.is_some()).await?;
+        let mut used_sources = HashSet::new();
         let mut matched_ids = HashSet::new();
         let mut inserted = 0;
         let mut updated = 0;
         let mut created_stocks = 0;
         let mut holding_names = Vec::new();
+        let mut changes = Vec::new();
 
         // 같은 파일 안에 동명 종목이 둘 이상이면 코드가 생겨도 기존 미확인 행에 덮어쓰지 않는다.
         let mut name_counts = BTreeMap::new();
         for item in &account_data.holdings {
-            *name_counts.entry(item.name.trim().to_ascii_uppercase()).or_insert(0) += 1;
+            *name_counts.entry((item.currency.clone(), item.name.trim().to_ascii_uppercase())).or_insert(0) += 1;
         }
         for h in &mut account_data.holdings {
             // 증권사에 따라 예수금의 코드 열에 통화(USD 등)가 들어 있다.
@@ -1563,16 +1544,38 @@ pub async fn apply_snapshot(
                 h.symbol = None;
             }
             h.symbol = h.symbol.as_deref().map(str::trim).filter(|s| !matches!(*s, "" | "-" | "--")).map(str::to_ascii_uppercase);
+            let supplied_symbol = h.symbol.clone();
             let broker_supplied_code = api_provider.is_some() && h.symbol.is_some();
-            let unique = name_counts[&h.name.trim().to_ascii_uppercase()] == 1;
-            let (existing_stock_id, prior_source) = resolve_imported_stock(
-                db, &account_data.company, h, &known_stocks, &db_sectors, &existing_holdings, unique,
-            ).await?;
-
-            let stock_id = match existing_stock_id {
+            let unique = name_counts[&(h.currency.clone(), h.name.trim().to_ascii_uppercase())] == 1;
+            let mut decision = identity.resolve(db, h, &known_stocks, &db_sectors, unique, &used_sources).await?;
+            if matches!(decision.evidence, "rule" | "name")
+                && let Some(code) = h.symbol.as_deref().or_else(|| decision.stock
+                    .and_then(|id| known_stocks.iter().find(|s| s.id==id))
+                    .and_then(|s| s.symbol.as_deref()))
+                && let Some(reason) = crate::stock_listings::automatic_conflict(&db.conn, code, &h.currency).await? {
+                decision = identity::Decision::review(h, None, reason);
+            }
+            if decision.conflict.is_none() && let Some(code) = h.symbol.as_deref()
+                && h.asset_class.as_deref().is_none_or(|ac| ac == EQUITY) {
+                if broker_supplied_code {
+                    crate::stock_listings::register(&db.conn, h.name.trim(), code, stock_catalog::exchange_hint(code), "broker").await?;
+                } else if decision.stock.is_none() {
+                    let key = crate::research::canonical_symbol(code);
+                    crate::stock_listings::register(&db.conn, &key, code, stock_catalog::exchange_hint(code), "file").await?;
+                }
+            }
+            let prior_source = decision.prior;
+            if let Some(reason) = &decision.conflict {
+                warnings.push(format!("{} · {} · {} — {reason}", account_data.company, account_data.account_number, h.name));
+            }
+            if decision.split {
+                warnings.push(format!("{} · {} — 다른 계좌의 원본은 유지하고 이 계좌의 잔고만 분리합니다. 목표 비중을 확인하세요.",
+                    account_data.account_number, h.name));
+            }
+            let stock_id = match decision.stock {
                 Some(sid) => sid,
                 // 동일 계좌·통화의 미확인 원본에만 직접 받은 코드나 확인된 별칭을 적용한다.
-                None if let (Some(symbol), Some(idx)) = (h.symbol.as_deref(), prior_source) => {
+                None if !decision.split && let (Some(symbol), Some(idx)) = (h.symbol.as_deref(), prior_source) => {
                     let source = &mut known_stocks[idx];
                     let active = stock::ActiveModel {
                         updated_at: Set(ts.clone()),
@@ -1614,20 +1617,29 @@ pub async fn apply_snapshot(
                         .map(str::trim)
                         .filter(|s| !s.is_empty())
                         .map(str::to_ascii_uppercase);
+                    let split_from = prior_source.filter(|_| decision.split).map(|i| &known_stocks[i]);
                     let active = stock::ActiveModel {
                         family_only: Set(false),
                         asset_class: Set(ac),
                         target_weight: Set(None),
-                        exposures: Set("[]".into()),
-                        strategy_tags: Set(serde_json::to_string(&h.strategy_tags)?),
-                        note: Set(None),
+                        exposures: Set(serde_json::to_string(split_from.map_or(&[][..], |s| &s.exposures))?),
+                        strategy_tags: Set(serde_json::to_string(split_from.map_or(&h.strategy_tags, |s| &s.strategy_tags))?),
+                        note: Set(split_from.and_then(|s| s.note.clone())),
                         created_at: Set(ts.clone()),
                         updated_at: Set(ts.clone()),
                         ..Default::default()
                     };
-                    let sid = stock_catalog::save(db, None, active, h.name.trim(), symbol.as_deref(), None).await?;
+                    let sid = stock_catalog::save(db, None, active, h.name.trim(), symbol.as_deref(),
+                        split_from.and_then(|s| s.display_name.as_deref())).await?;
                     let mut new_stock = model::load_stock(db, sid).await?.context("등록한 종목을 찾을 수 없습니다")?;
-                    if let Some(sector_id) = sector_id {
+                    if let Some(original) = split_from {
+                        new_stock.sector_weights.clone_from(&original.sector_weights);
+                        replace_stock_sectors(db, new_stock.id, &new_stock.sector_weights).await?;
+                        db.conn.execute_raw(stock_catalog::sql(&db.conn,
+                            "UPDATE portfolio_stock_mappings SET stock_id=?
+                             WHERE portfolio_id=? AND account_id=? AND currency=? AND stock_id=?",
+                            [sid.into(), db.id.into(), account_id.into(), h.currency.as_str().into(), original.id.into()])).await?;
+                    } else if let Some(sector_id) = sector_id {
                         new_stock.sector_weights.insert(sector_id, 100.0);
                         replace_stock_sectors(db, new_stock.id, &new_stock.sector_weights).await?;
                     }
@@ -1637,6 +1649,7 @@ pub async fn apply_snapshot(
                 }
             };
 
+            used_sources.insert(stock_id);
             if broker_supplied_code {
                 stock_catalog::remember_broker_name(db, &account_data.company, &h.name, stock_id).await?;
             }
@@ -1652,13 +1665,39 @@ pub async fn apply_snapshot(
                     && (effective_id(ex.stock_id) == root_id || Some(ex.stock_id) == source_id))
                 .min_by_key(|ex| (ex.stock_id != stock_id, effective_id(ex.stock_id) != root_id, ex.id));
 
+            let stored_stock_id = existing_match.filter(|old| effective_id(old.stock_id) == stock_id)
+                .map_or(stock_id, |old| old.stock_id);
+            let matched = known_stocks.iter().find(|s| s.id == root_id);
+            if known_stocks.iter().any(|s| s.id == stored_stock_id && s.asset_class == EQUITY) {
+                let status = match decision.evidence {
+                    "file_code" | "broker_code" | "manual" | "account" => "confirmed",
+                    "conflict" => "conflict",
+                    "unlink" => "blocked",
+                    _ => "observed",
+                };
+                crate::stock_mappings::record(db, crate::stock_mappings::Observation {
+                    account_id, stock_id: stored_stock_id, currency: &h.currency, name: h.name.trim(),
+                    symbol: supplied_symbol.as_deref(), api: api_provider.is_some(), status, evidence: decision.evidence,
+                    matched_symbol: matched.and_then(|s| s.symbol.as_deref()), conflict: decision.conflict.as_deref(),
+                }, &ts).await?;
+            }
+            changes.push(preview::Change {
+                action: if existing_match.is_some() { "update" } else { "insert" },
+                name: h.name.clone(), file_symbol: supplied_symbol,
+                matched_name: matched.map(|s| s.display_name.clone().unwrap_or_else(|| s.name.clone())),
+                symbol: matched.and_then(|s| s.symbol.clone()), stock_id: root_id,
+                currency: h.currency.clone(), quantity: h.quantity, market_value: h.market_value,
+                previous_quantity: existing_match.and_then(|r| r.quantity),
+                previous_value: existing_match.map(|r| r.market_value), duplicate: false,
+                reason: decision.evidence, conflict: decision.conflict,
+            });
             let holding_id = match existing_match {
                 Some(old) => {
                     matched_ids.insert(old.id);
                     let active = holding::ActiveModel {
                         portfolio_id: Set(db.id),
                         id: Set(old.id),
-                        stock_id: Set(if effective_id(old.stock_id) == stock_id { old.stock_id } else { stock_id }),
+                        stock_id: Set(stored_stock_id),
                         api_provider: Set(api_provider.map(str::to_owned)),
                         owner: Set(old.owner.clone()),
                         account_id: Set(Some(account_id)),
@@ -1719,8 +1758,15 @@ pub async fn apply_snapshot(
                 deleted += 1;
                 let stock_name = stock.map(|s| s.name.as_str())
                     .unwrap_or("종목");
+                changes.push(preview::Change {
+                    action: "delete", name: stock_name.to_owned(), file_symbol: None, matched_name: None,
+                    symbol: stock.and_then(|s| s.symbol.clone()), stock_id: effective_id(old.stock_id),
+                    currency: old.currency.clone(), quantity: None, market_value: 0.,
+                    previous_quantity: old.quantity, previous_value: Some(old.market_value),
+                    reason: "absent", conflict: None, duplicate: false,
+                });
                 warnings.push(format!(
-                    "{} (계좌 {}): 파일에 없는 기존 보유 내역 '{}'이(가) 삭제되었습니다 (종목 모니터링 목록에는 유지)",
+                    "{} (계좌 {}): 파일에 '{}' 잔고가 없습니다. 반영 시 잔고만 삭제하고 종목과 설정은 유지합니다.",
                     account_data.company, account_data.account_number, stock_name
                 ));
             }
@@ -1737,7 +1783,10 @@ pub async fn apply_snapshot(
         .update(&db.conn)
         .await?;
 
+        let duplicate_groups = preview::duplicates(&mut changes, &mut warnings, &account_data.account_number);
         summaries.push(ImportAccountSummary {
+            changes,
+            duplicate_groups,
             company: account_data.company.clone(),
             account_number: account_data.account_number.clone(),
             account_type: account_data.account_type.label().to_string(),
@@ -1763,6 +1812,7 @@ pub async fn apply_snapshot(
     .await?;
 
     Ok(ImportResult {
+        preview_id: None,
         dry_run: opts.dry_run,
         valuation_date: Some(val_date),
         broker_format: format.name().to_string(),
@@ -1878,7 +1928,23 @@ async fn import_with_parser(
 
     let (format, accounts_data) = parse(usd_fx)?;
 
-    let result = apply_import(&txn, format, accounts_data, opts, snapshot_source).await?;
+    let revision = if opts.dry_run || opts.preview_id.is_some() {
+        Some(preview::revision(&txn, &accounts_data, opts.fx_rates).await?)
+    } else {
+        None
+    };
+    let mut result = apply_import(&txn, format, accounts_data, opts, snapshot_source).await?;
+    if let Some(revision) = revision {
+        let id = model::fingerprint(&(revision, &result.broker_format, &result.valuation_date, &result.accounts,
+            &result.unresolved_stocks, &result.warnings))?;
+        if opts.preview_id.is_some_and(|expected| expected != id) {
+            txn.rollback().await?;
+            return Err(StalePreview.into());
+        }
+        if opts.dry_run {
+            result.preview_id = Some(id);
+        }
+    }
     if opts.dry_run {
         txn.rollback().await?;
     } else {
@@ -1890,6 +1956,7 @@ async fn import_with_parser(
 
 #[cfg(test)]
 mod tests {
+    mod identity_tests;
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use crate::ops::{AccountInput, StockInput};
