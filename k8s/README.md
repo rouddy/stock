@@ -22,7 +22,7 @@
 
    공통 종목과 별칭을 관리할 Google 계정 하나를 `ROCKET_SYSTEM_ADMIN_EMAIL`에 지정합니다. 생략하면 누구에게도 시스템 관리 권한이 부여되지 않습니다. 기존 원장의 소유자와 가족 관리자는 별도로 지정해야 시스템 관리자가 됩니다. 이메일은 서버의 `stock-secret`에서 읽으며 웹 빌드에는 포함하지 않습니다.
 
-4. CircleCI의 성공한 `master` 워크플로에서 **build-web → Artifacts → web/stock-web_<버전>.zip**을 내려받습니다. ZIP 루트에는 `index.html`, `assets/`, `version`이 있습니다. 아래 예의 파일명을 내려받은 버전으로 바꿉니다.
+4. CircleCI의 성공한 `master` 워크플로에서 **build-web → Artifacts → web/stock-web_<버전>.zip**을 내려받습니다. ZIP에는 `index.html`, `privacy/index.html`, `terms/index.html`, `assets/`, `version`이 있습니다. 아래 예의 파일명을 내려받은 버전으로 바꿉니다.
 5. 연결된 클러스터를 확인하고 Secret을 등록한 뒤, 웹 ZIP을 먼저 배포하고 서버를 시작합니다. 노드에서 Longhorn의 ReadWriteMany(NFSv4) 볼륨을 마운트할 수 있어야 합니다.
 
    ```bash
@@ -62,6 +62,18 @@ curl -sSI https://stock.ster.pe.kr/mcp
 ```
 
 마지막 요청의 `401` 응답에 `WWW-Authenticate` 헤더와 OAuth 리소스 메타데이터 주소가 표시됩니다. 수동 토큰을 사용하는 클라이언트는 **설정 → MCP 토큰**에서 계정별 토큰을 발급받습니다.
+
+## Google OAuth 공개 전환
+
+웹 ZIP 배포 후, 로그인하지 않은 상태에서 홈과 두 문서 주소가 열리는지 확인합니다. Google Auth Platform의 **Branding**에서 서비스 도메인을 **Authorized domains**에 추가하고 아래 주소를 등록합니다. [Google 앱 브랜딩 안내](https://support.google.com/cloud/answer/15549049)
+
+| 항목 | URL |
+|---|---|
+| 앱 홈페이지 | `https://stock.ster.pe.kr/` |
+| 개인정보처리방침 | `https://stock.ster.pe.kr/privacy/` |
+| 이용약관 | `https://stock.ster.pe.kr/terms/` |
+
+외부 앱의 공개 상태는 **Audience → Publish app**에서 **In production**으로 전환합니다. Google에서 인증을 요구하면 **Verification Center**에서 진행 상태를 확인합니다. [Google 앱 공개 상태 안내](https://support.google.com/cloud/answer/15549945)
 
 ## API 조회 워커
 

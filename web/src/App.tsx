@@ -35,6 +35,13 @@ const PAGES = [
 
 const POLL_MS = 30_000
 
+function PolicyLinks() {
+  return <nav className="policy-links" aria-label="서비스 정책">
+    <a className="text-link" href="/privacy/">개인정보처리방침</a>
+    <a className="text-link" href="/terms/">이용약관</a>
+  </nav>
+}
+
 export default function App() {
   const [session, setSession] = useState<Session | null>(null)
   const [error, setError] = useState('')
@@ -68,11 +75,13 @@ export default function App() {
     <section className="card login-card">
       <h1>가족 포트폴리오</h1>
       <p>내 계좌와 투자 전략을 관리하고, 초대한 가족과 함께 보유 현황을 확인하세요.</p>
+      <p>Google 계정의 이메일과 계정 식별자를 로그인과 가족 초대 확인에 사용합니다.</p>
       {error ? <><p role="alert">{error}</p><button className="button" onClick={() => void refresh()}>다시 시도</button></>
         : !session ? <p role="status">로그인 상태 확인 중…</p>
         : session.configured ? <><a className="button primary" href={session.login_url}>Google 계정으로 로그인</a>
           {new URLSearchParams(window.location.search).get('signin') === 'cancelled' && <p role="status">로그인이 취소되었습니다.</p>}</>
         : <p role="status">Google 로그인을 사용하려면 서버에 OAuth 클라이언트 ID와 보안 비밀번호를 설정하세요.</p>}
+      <PolicyLinks />
     </section>
   </main>
 
@@ -220,6 +229,7 @@ function PortfolioScreen({ session, view, setView, refresh }: {
             </a>
           ))}
         </nav>
+        {page === '#settings' && <PolicyLinks />}
 
         {error && (
           <div className="error-banner" role="alert">

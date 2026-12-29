@@ -1540,8 +1540,19 @@ tr.row-unclassified td:first-child {
 
 .login-page { min-height: 100vh; align-items: center; justify-content: center; padding: 20px; }
 .login-card { width: min(100%, 420px); }
-.login-card p { color: var(--text-secondary); margin: 16px 0 24px; }
-.login-card a { display: inline-block; text-decoration: none; }
+.login-card p { color: var(--text-secondary); margin: 12px 0; }
+.login-card .button { display: inline-block; margin-top: 8px; text-decoration: none; }
+.policy-links { display: flex; flex-wrap: wrap; gap: 8px 16px; font-size: 13px; }
+.login-card .policy-links { margin-top: 20px; padding-top: 16px; border-top: 1px solid var(--border); }
+.page > .policy-links { margin-bottom: 16px; }
+.policy-page { max-width: 48rem; margin: 0 auto; padding: clamp(16px, 4vw, 32px); }
+.policy-page .policy-links { justify-content: space-between; font-size: inherit; }
+.policy-document { padding: clamp(20px, 5vw, 36px); line-height: 1.7; overflow-wrap: anywhere; }
+.policy-document h1 { font-size: clamp(1.6rem, 6vw, 2rem); }
+.policy-document h2 { margin-top: 24px; font-size: 1.2rem; }
+.policy-document p, .policy-document ul { margin: 8px 0 0; }
+.policy-document ul { padding-inline-start: 1.5em; }
+.policy-document li + li { margin-top: 8px; }
 .portfolio-bar { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; flex-wrap: wrap; margin-bottom: 20px; }
 .account-menu { max-width: min(100%, 460px); overflow-wrap: anywhere; }
 .account-trigger {
