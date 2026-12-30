@@ -26,7 +26,7 @@ MCP(Model Context Protocol)로 조회/재설정하며, React 대시보드로 현
 | [web/README.md](web/README.md) | 대시보드 개발·빌드, 데이터 흐름, 화면·차트 구성, 색·숫자 표기 규칙 |
 | [k8s/README.md](k8s/README.md) | `https://stock.ster.pe.kr` 배포, Docker 이미지, Kubernetes와 데이터 백업 |
 | [docs/APIS.md](docs/APIS.md) | 네이버 증권·증권사 Open API 등 외부 연동과 Stock API의 호출 경로, 인증 방식, 용도 |
-| [docs/mcp.md](docs/mcp.md) | MCP 연결 방법(Claude Code·Desktop·Inspector), 전송·인증, 도구 레퍼런스, 투자 전략 설정·섹터 ETF 탐색 프롬프트와 작업 흐름 |
+| [docs/mcp.md](docs/mcp.md) | MCP 연결 방법(ChatGPT·Gemini CLI·Claude·Inspector), 전송·인증, 도구 레퍼런스, 투자 전략 설정·섹터 ETF 탐색 프롬프트와 작업 흐름 |
 | [GPTPlugin](GPTPlugin/README.md) | ChatGPT 투자 전략 설정 플러그인 사용법과 ZIP 빌드 |
 | [docs/graphql.md](docs/graphql.md) | GraphQL 요청 방법, Query·타입 레퍼런스, 예시 쿼리, 전체 스키마 |
 | [example/portfolio_allocation_strategy.md](example/portfolio_allocation_strategy.md) | 자산배분 전략 문서 (seed 데이터와 규칙의 출처) |

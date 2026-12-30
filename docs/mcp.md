@@ -24,7 +24,7 @@
 | 전송 방식 | 주소 / 실행 | 언제 쓰나 |
 |---|---|---|
 | Streamable HTTP | `POST http://127.0.0.1:8000/mcp` | 웹 서버(`stock-portfolio serve`)를 띄워 둔 상태에서 연결할 때 |
-| stdio | `stock-portfolio mkucp --db <절대경로>` | 서버 없이 클라이언트가 프로세스를 직접 실행할 때 (Claude Desktop 등) |
+| stdio | `stock-portfolio mcp --db <절대경로>` | 서버 없이 클라이언트가 프로세스를 직접 실행할 때 (Claude Desktop 등) |
 
 지원 프로토콜 버전은 `2025-11-25`, `2025-06-18`, `2025-03-26`, `2024-11-05`입니다.
 클라이언트가 `initialize`에서 이 중 하나를 요청하면 그 버전으로 응답하고, 그 밖의 버전을 요청하면 `2025-11-25`로 응답합니다.
@@ -64,6 +64,18 @@ claude mcp add portfolio -- /절대경로/stock/server/target/release/stock-port
 ChatGPT에서 커스텀 MCP 서버를 추가할 때 서버 URL을 `https://stock.ster.pe.kr/mcp`로 지정하고 인증 방식으로 **OAuth**를 선택합니다. 클라이언트 등록 방식이 표시되면 **동적 클라이언트 등록(DCR)**을 선택하세요. 클라이언트 ID와 시크릿은 비워 둡니다. 연결 과정에서 stock의 Google 계정으로 로그인하고, 연결 승인 화면에 표시된 계정을 확인한 다음 도구를 검색합니다.
 
 운영에서는 `ROCKET_PUBLIC_URL`을 사용자가 접속하는 HTTPS 주소로 설정합니다. 기존 Google 로그인 콜백은 `<public_url>/api/auth/google/callback`입니다. [ChatGPT 커스텀 MCP 설정 안내](https://developers.openai.com/api/docs/guides/custom-mcp-server)
+
+### Gemini CLI
+
+프로젝트에서 처음 한 번 등록합니다.
+
+```bash
+gemini mcp add --transport http stock https://stock.ster.pe.kr/mcp
+```
+
+Gemini CLI에서 `/mcp list`로 연결을 확인하고 인증이 필요하면 `/mcp auth stock`을 실행하세요. 직접 운영하는 서버에서는 Gemini CLI의 로컬 콜백 주소가 [허용되는지 확인](#32-인증과-origin-검사)하세요.
+
+[`start_onboarding`](#start_onboarding)이 검색되면 `/start_onboarding`을 실행하세요. 자연어로 **“stock에 저장된 설정을 확인하고 다음에 뭘 해야 할지 알려 줘”**라고 요청해도 됩니다. [Gemini CLI의 MCP 서버와 프롬프트 사용법](https://geminicli.com/docs/tools/mcp-server/)
 
 ### 2.2 Claude Desktop
 
