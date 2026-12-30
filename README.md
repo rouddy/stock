@@ -26,7 +26,7 @@ MCP(Model Context Protocol)로 조회/재설정하며, React 대시보드로 현
 | [web/README.md](web/README.md) | 대시보드 개발·빌드, 데이터 흐름, 화면·차트 구성, 색·숫자 표기 규칙 |
 | [k8s/README.md](k8s/README.md) | `https://stock.ster.pe.kr` 배포, Docker 이미지, Kubernetes와 데이터 백업 |
 | [docs/APIS.md](docs/APIS.md) | 네이버 증권·증권사 Open API 등 외부 연동과 Stock API의 호출 경로, 인증 방식, 용도 |
-| [docs/mcp.md](docs/mcp.md) | MCP 연결 방법(Claude Code·Desktop·Inspector), 전송·인증, 도구 레퍼런스, 섹터 ETF 탐색 프롬프트와 작업 흐름 |
+| [docs/mcp.md](docs/mcp.md) | MCP 연결 방법(Claude Code·Desktop·Inspector), 전송·인증, 도구 레퍼런스, 투자 전략 설정·섹터 ETF 탐색 프롬프트와 작업 흐름 |
 | [docs/graphql.md](docs/graphql.md) | GraphQL 요청 방법, Query·타입 레퍼런스, 예시 쿼리, 전체 스키마 |
 | [example/portfolio_allocation_strategy.md](example/portfolio_allocation_strategy.md) | 자산배분 전략 문서 (seed 데이터와 규칙의 출처) |
 
@@ -83,7 +83,7 @@ Google Cloud에서 OAuth 클라이언트 유형으로 **웹 애플리케이션**
 
 ## MCP
 
-연결한 앱을 선택하고 **“처음인데 뭐부터 해야 해?”** 또는 **“투자 전략 설정을 이어서 도와줘”**라고 요청하세요. [대화형 설정 안내](docs/mcp.md#투자-전략-처음-설정하기)에 따라 투자 철학과 섹터를 정하고, 비교용 ETF 후보를 한 번에 검토한 뒤 투자 방향 보고서를 받을 수 있습니다.
+연결한 앱을 선택하고 **“처음인데 뭐부터 해야 해?”** 또는 **“투자 전략 설정을 이어서 도와줘”**라고 요청하세요. MCP 프롬프트 메뉴가 있으면 [투자 전략 처음 설정하기 · 이어하기](docs/mcp.md#start_onboarding)를 선택해도 됩니다. [대화형 설정 안내](docs/mcp.md#투자-전략-처음-설정하기)에 따라 투자 철학과 섹터를 정하고, 비교용 ETF 후보를 한 번에 검토한 뒤 투자 방향 보고서를 받을 수 있습니다.
 
 MCP 클라이언트에서 포트폴리오를 조회하고 종목(모니터링·목표)과 전략을 설정합니다. 기본 읽기 도구 12개와 쓰기 도구 9개(HTTP는 8개)를 제공하며 매매 기능은 없습니다.
 가족 보유 수량과 요약은 연결별로 허용하면 읽기 도구 2개가 추가됩니다. 수동 토큰은 **설정 → MCP 토큰**에서 가족 조회를 체크하고 발급·재발급합니다. OAuth는 연결 승인 화면에서 체크하고 stdio는 `mcp --user <email> --family-read`로 실행합니다.

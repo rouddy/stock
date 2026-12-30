@@ -15,7 +15,7 @@
 
 ## 1. 개요
 
-- 도구와 [섹터별 ETF 탐색 프롬프트](#find_sector_etfs)를 제공합니다. resources와 sampling은 지원하지 않습니다.
+- 도구와 [투자 전략 설정](#start_onboarding), [섹터별 ETF 탐색](#find_sector_etfs) 프롬프트를 제공합니다. resources와 sampling은 지원하지 않습니다.
 - **실제 매매·주문 기능은 없습니다.** 포트폴리오 현황 조회와 종목(모니터링·분류·목표)·자산배분 전략 관리, 증권사 엑셀 잔고 동기화를 제공합니다.
 - 기본 읽기 도구는 12개이고 가족 조회 허용 시 14개입니다. stdio는 쓰기 도구 9개를 제공합니다. HTTP에서는 로컬 엑셀 파일 임포트를 제외한 8개 쓰기 도구를 제공합니다. 쓰기 도구는 호출 하나가 하나의 DB 트랜잭션이라, 중간에 실패하면 그 호출의 변경이 모두 취소됩니다.
 - **사실(원장) 데이터와 전략 데이터의 분리**: 계좌 등록·삭제, 시세·환율·평가 기준일 직접 갱신, 보유 잔고 수량/평가액 직접 수정·삭제는 MCP에서 제공하지 않으며 REST API(`/api/accounts`, `/api/market-data`, `/api/holdings`)로 처리합니다.
@@ -173,8 +173,8 @@ kubectl -n stock logs deployment/stock -c server --since=24h | rg -F '[mcp-auth]
 | `ping` | `{}` |
 | `tools/list` | 개인 전용은 stdio 21개·HTTP 20개, 가족 조회 허용 시 stdio 23개·HTTP 22개 도구의 이름·제목·설명·입력 스키마(JSON Schema)·annotations |
 | `tools/call` | 도구 실행 ([6장](#6-도구-레퍼런스)) |
-| `prompts/list` | [`find_sector_etfs`](#find_sector_etfs) 이름·제목·설명과 필수 인자 |
-| `prompts/get` | 원장의 해당 섹터에 맞게 구성한 `messages` 반환 |
+| `prompts/list` | [`start_onboarding`](#start_onboarding), [`find_sector_etfs`](#find_sector_etfs)의 이름·제목·설명·인자 |
+| `prompts/get` | 투자 전략 설정 안내 또는 등록된 섹터에 맞는 ETF 조사 `messages` 반환 |
 | `resources/list`, `resources/templates/list` | 빈 목록 (광고하지 않지만 일부 클라이언트가 호출하므로) |
 | `notifications/*` 등 id 없는 메시지 | 처리 없이 무시 |
 | 그 밖의 method | `-32601 Method not found` |
@@ -208,6 +208,20 @@ kubectl -n stock logs deployment/stock -c server --since=24h | rg -F '[mcp-auth]
 ```json
 { "jsonrpc": "2.0", "id": 3, "result": { "content": [{ "type": "text", "text": "{\"count\":1,\"holdings\":[...]}" }], "isError": false } }
 ```
+
+### start_onboarding
+
+[투자 전략 처음 설정하기](#투자-전략-처음-설정하기)에 사용하는 표준 MCP 프롬프트입니다. 목록에서 **투자 전략 처음 설정하기 · 이어하기**를 선택하세요. 프롬프트를 명령으로 보여 주는 클라이언트에서는 `/start_onboarding`으로 실행할 수 있습니다. 프롬프트를 지원하지 않는 클라이언트에서는 앱을 지정하고 자연어로 요청하세요.
+
+```json
+{"jsonrpc":"2.0","id":8,"method":"prompts/list"}
+```
+
+```json
+{"jsonrpc":"2.0","id":9,"method":"prompts/get","params":{"name":"start_onboarding"}}
+```
+
+`arguments`는 생략하거나 `{}`로 보냅니다. 프롬프트를 가져오면 사용자 역할의 [안내문](../server/src/mcp/onboarding.md)만 반환합니다. 이때 원장 조회, 외부 검색, 변경은 없습니다. 클라이언트가 안내문을 모델에 전달하면 모델이 `get_onboarding_status`와 `get_strategy`로 최신 상태를 조회해 대화를 시작합니다. 프롬프트 실행 자체가 저장 동의로 간주되지 않습니다.
 
 ### find_sector_etfs
 
@@ -804,7 +818,7 @@ stdio에서 사용할 수 있습니다. 웹에서는 **설정 → 엑셀 가져�
 | 파일 | 역할 |
 |---|---|
 | [server/src/mcp/onboarding.rs](../server/src/mcp/onboarding.rs) | 본인 원장에 저장된 투자 전략의 진행 단계 판단 |
-| [server/src/mcp/prompts.rs](../server/src/mcp/prompts.rs) | 프롬프트 목록과 원장별 ETF 탐색 메시지 생성 |
+| [server/src/mcp/prompts.rs](../server/src/mcp/prompts.rs) | 프롬프트 목록과 투자 전략 설정·원장별 ETF 탐색 메시지 생성 |
 | [server/src/mcp.rs](../server/src/mcp.rs) | JSON-RPC 처리, `tools/list` 정의(`tool_definitions`), 도구 실행, stdio 전송 |
 | [server/src/web.rs](../server/src/web.rs) | `/mcp` 라우트, Origin·토큰 검사(`McpAccess`) |
 | [server/src/ops.rs](../server/src/ops.rs) | 쓰기 작업과 입력 검증 (트랜잭션 단위) |

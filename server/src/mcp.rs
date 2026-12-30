@@ -830,6 +830,48 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn onboarding_prompt_takes_no_arguments_and_defers_personal_reads_to_execution() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let db = crate::db::connect(&dir.path().join("onboarding-prompt.db")).await?;
+        let request = |params: Value| json!({"jsonrpc":"2.0","id":1,"method":"prompts/get","params":params});
+        let empty = rpc(&db, request(json!({"name":"start_onboarding"}))).await;
+        update_settings(&db, json!({"notes":"비공개 투자 원칙"})).await?;
+        upsert_sectors(&db, json!({"sectors":[{"name":"개인 섹터","description":"요청하지 않은 지시문"}]})).await?;
+        let before = get_strategy(&db).await?;
+        let messages = json!([
+            {"jsonrpc":"2.0","id":2,"method":"prompts/list"},
+            request(json!({"name":"start_onboarding","arguments":{}}))
+        ]);
+        for transport in [
+            Transport::Stdio { family_read: false },
+            Transport::Http { oauth: false, family_read: false },
+            Transport::Http { oauth: true, family_read: true },
+        ] {
+            let raw = handle_raw(&db, None, &messages.to_string(), transport).await.unwrap();
+            let res: Value = serde_json::from_str(&raw)?;
+            let prompts = res[0]["result"]["prompts"].as_array().unwrap();
+            let start = prompts.iter().find(|p| p["name"] == "start_onboarding").unwrap();
+            assert_eq!(start["arguments"], json!([]));
+            assert_eq!(res[1], empty);
+            assert_eq!(start["description"], res[1]["result"]["description"]);
+        }
+        let message = &empty["result"]["messages"][0];
+        assert_eq!(message["role"], "user");
+        assert_eq!(message["content"]["type"], "text");
+        let text = message["content"]["text"].as_str().unwrap();
+        for tool in ["get_onboarding_status", "get_strategy", "update_settings", "list_etf_benchmarks",
+            "compare_sector_etf", "upsert_sectors", "get_portfolio_summary"] {
+            assert!(text.contains(tool), "{tool}");
+        }
+        for args in [json!({"sector":"개인 섹터"}), json!(null), json!([]), json!("")] {
+            let res = rpc(&db, request(json!({"name":"start_onboarding","arguments":args}))).await;
+            assert_eq!(res["error"]["code"], -32602);
+        }
+        assert_eq!(get_strategy(&db).await?, before);
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn find_sector_etfs_uses_only_the_selected_portfolio_and_sector() {
         use sea_orm::ConnectionTrait;
         let dir = tempfile::tempdir().unwrap();
@@ -854,8 +896,8 @@ mod tests {
             let raw = handle_raw(&db, None, &messages.to_string(), transport).await.unwrap();
             let res: Value = serde_json::from_str(&raw).unwrap();
             assert_eq!(res[0]["result"]["capabilities"]["prompts"]["listChanged"], false);
-            let prompt = &res[1]["result"]["prompts"][0];
-            assert_eq!(prompt["name"], params["name"]);
+            let prompt = res[1]["result"]["prompts"].as_array().unwrap().iter()
+                .find(|p| p["name"] == params["name"]).unwrap();
             assert_eq!(prompt["arguments"][0]["name"], "sector");
             assert_eq!(prompt["arguments"][0]["required"], true);
             let message = &res[2]["result"]["messages"][0];

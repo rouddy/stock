@@ -250,7 +250,7 @@ flowchart LR
 | [src/summary.rs](src/summary.rs) | `compute(&Portfolio) -> Summary` — 비중·목표 금액·상태·경고 계산. **DB 접근이 없는 순수 함수** |
 | [src/ops.rs](src/ops.rs) | 쓰기 작업 전부(입력 구조체, 검증, 트랜잭션), `Strategy` 조회 |
 | [src/graphql.rs](src/graphql.rs) | GraphQL `Query` 루트, 스키마 생성, SDL 출력 |
-| [src/mcp.rs](src/mcp.rs) | MCP JSON-RPC 처리, 도구 실행, [섹터 ETF 탐색 프롬프트](src/mcp/prompts.rs), stdio 루프 |
+| [src/mcp.rs](src/mcp.rs) | MCP JSON-RPC 처리, 도구 실행, [투자 전략 설정과 섹터 ETF 탐색 프롬프트](src/mcp/prompts.rs), stdio 루프 |
 | [src/research.rs](src/research.rs)와 [src/research/](src/research/) | 종목코드·거래소 대조, 시가총액과 ETF 명부·구성종목 조회, 비중 비교 |
 | [src/family.rs](src/family.rs) | 개인 원장 선택과 요청 시점의 가족 구성원·잔고 합산 |
 | [src/strategy_templates.rs](src/strategy_templates.rs) | 명시적으로 공유한 전략의 목록, 공유·중단, 개인 원장으로 복사 |

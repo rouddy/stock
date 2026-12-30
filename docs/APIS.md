@@ -233,7 +233,7 @@ GraphQL 쿼리는 `summary`, `stocks`, `holdings`, `accounts`, `strategy`, `sect
 | `POST` | `/oauth/revoke` | 해당 클라이언트의 OAuth 토큰 폐기 |
 | stdio | `stock-portfolio mcp` | 로컬 프로세스의 표준 입출력으로 JSON-RPC 호출. 원장·가족 범위는 실행 옵션으로 선택 |
 
-JSON-RPC 메서드는 `initialize`, `ping`, `tools/list`, `tools/call`, `prompts/list`, `prompts/get`, `resources/list`, `resources/templates/list`입니다. 리소스 두 메서드는 빈 목록을 반환하며 `prompts/get`으로 `find_sector_etfs` 프롬프트를 읽을 수 있습니다. [연결과 인증](mcp.md#32-인증과-origin-검사) · [OAuth 라우트](../server/src/mcp_oauth.rs)
+JSON-RPC 메서드는 `initialize`, `ping`, `tools/list`, `tools/call`, `prompts/list`, `prompts/get`, `resources/list`, `resources/templates/list`입니다. 리소스 두 메서드는 빈 목록을 반환하며 `prompts/get`으로 [투자 전략 설정](mcp.md#start_onboarding)과 [섹터 ETF 탐색](mcp.md#find_sector_etfs) 프롬프트를 읽을 수 있습니다. [연결과 인증](mcp.md#32-인증과-origin-검사) · [OAuth 라우트](../server/src/mcp_oauth.rs)
 
 | 용도 | `tools/call` 이름 |
 |---|---|

@@ -72,7 +72,7 @@ web.rs (Rocket 라우트, AppConfig, McpAccess 가드)
 
 ### MCP (`mcp.rs`)
 
-SDK 없이 직접 구현한 stateless JSON-RPC 서버로 도구와 `find_sector_etfs` 프롬프트(`mcp/prompts.rs`)를 제공합니다. 도구를 추가하는 순서: `ops.rs`에 작업 함수 → `mcp.rs`의 `run_tool` 분기와 실행 함수 → `tool_definitions`에 `inputSchema`·annotations.
+SDK 없이 직접 구현한 stateless JSON-RPC 서버로 도구와 `start_onboarding`, `find_sector_etfs` 프롬프트(`mcp/prompts.rs`)를 제공합니다. 도구를 추가하는 순서: `ops.rs`에 작업 함수 → `mcp.rs`의 `run_tool` 분기와 실행 함수 → `tool_definitions`에 `inputSchema`·annotations.
 `inputSchema`는 손으로 쓰므로 `ops.rs` 입력 구조체 필드와 일치하는지 직접 확인해야 합니다. 입력의 nullable 필드는 `Option<Option<T>>` + `nullable` 역직렬화기로 '생략'과 `null`을 구분합니다.
 
 ### 웹 대시보드 (`web/src`)
