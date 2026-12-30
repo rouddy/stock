@@ -7,6 +7,7 @@
 //! 도구(tools)와 프롬프트(prompts)를 제공한다. 실제 매매·주문 기능은 없다.
 //! 계좌·시세·환율·보유 수량/평가액 직접 변경 같은 사실(원장) 데이터 수정은 MCP에서 제공하지 않으며 REST API로 처리한다.
 
+mod onboarding;
 mod prompts;
 
 use anyhow::{Context, Result, bail};
@@ -22,7 +23,7 @@ use crate::{model, ops, kb::Kb};
 const SUPPORTED_PROTOCOL_VERSIONS: &[&str] = &["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
 
 const INSTRUCTIONS: &str = "가족 포트폴리오의 종목과 전략을 관리합니다. 매매·주문 기능은 없습니다.\n\
-- ‘뭐부터 해야 해?’, 투자 전략 시작·이어하기에는 먼저 get_strategy로 본인 설정을 확인하세요. 구체적인 요청은 해당 작업만 하세요.\n\
+- ‘뭐부터 해야 해?’, 투자 전략 시작·이어하기에는 먼저 get_onboarding_status로 현재 단계를 확인하세요. 구체적인 요청은 해당 작업만 하세요.\n\
 - 투자 철학 → 섹터 선정 → 벤치마크 ETF → 투자 방향 보고서 순으로 이미 정한 내용은 건너뛰고 한 번에 하나씩 질문하세요.\n\
 - 목적·기간·감수할 손실·제외 기준을 정리하고 기존 메모를 보존한 전체 초안을 승인받은 뒤 update_settings의 notes로 저장하세요.\n\
 - 섹터별 포함·제외 기준을 함께 정하고 모든 섹터의 ETF 후보·근거·한계를 한 표로 보여 주세요. 설정 → 자산배분에서 나중에 수정 가능함을 알리고 승인한 변경만 upsert_sectors 한 번에 저장하세요. 기존 ETF와 목표 비중을 임의로 바꾸지 마세요.\n\
@@ -256,6 +257,7 @@ async fn run_tool(db: &PortfolioDb, kb: Option<&Kb>, name: &str, args: Value, tr
             positions(&model::load_snapshot(db).await?, args, "personal", 1)
         }.await,
         "list_holdings" => list_holdings(db, args).await,
+        "get_onboarding_status" => onboarding::status(db, args).await,
         "get_strategy" => get_strategy(db).await,
         "get_sector_change_history" => get_sector_change_history(db, args).await,
         "list_accounts" => list_accounts(db).await,
@@ -502,6 +504,13 @@ fn tool_definitions(transport: Transport) -> Vec<Value> {
                     "query": { "type": "string", "description": "종목명·티커·메모 부분 일치 검색" }
                 }
             },
+            "annotations": read_only(),
+        }),
+        json!({
+            "name": "get_onboarding_status",
+            "title": "투자 전략 설정 시작·이어하기",
+            "description": "처음이라 무엇부터 할지 모르거나 투자 전략 설정을 시작·재개할 때 먼저 호출한다. 본인 원장의 투자 철학, 섹터, 벤치마크 ETF 설정과 보고서 작성 가능 여부, 미설정 섹터 이름, 다음 단계와 대화 안내를 반환한다. 원장을 변경하지 않는다.",
+            "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false },
             "annotations": read_only(),
         }),
         json!({
@@ -789,7 +798,7 @@ mod tests {
             let text = result["instructions"].as_str().unwrap();
             // 일부 클라이언트가 앞부분만 전달해도 시작과 승인 절차를 알 수 있어야 한다.
             let start: String = text.chars().take(512).collect();
-            for hint in ["get_strategy", "한 번에 하나씩", "승인", "update_settings", "upsert_sectors", "get_portfolio_summary"] {
+            for hint in ["get_onboarding_status", "한 번에 하나씩", "승인", "update_settings", "upsert_sectors", "get_portfolio_summary"] {
                 assert!(start.contains(hint), "{hint}");
             }
             assert_eq!(text.contains("import_holdings_xlsx"), matches!(transport, Transport::Stdio { .. }));
@@ -970,7 +979,7 @@ mod tests {
             .iter()
             .map(|t| t["name"].as_str().unwrap().to_string())
             .collect();
-        assert_eq!(names.len(), 20);
+        assert_eq!(names.len(), 21);
         for removed in ["upsert_accounts", "delete_accounts", "update_market_data", "upsert_holdings", "delete_holdings"] {
             assert!(!names.contains(&removed.to_string()), "제거되어야 할 도구가 남아 있음: {removed}");
             let res = rpc(

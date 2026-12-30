@@ -208,7 +208,7 @@ flowchart LR
     subgraph proc["stock-portfolio 프로세스"]
         web["web.rs<br/>Rocket 라우트·MCP 인증"]
         gql["graphql.rs<br/>Query (읽기 전용)"]
-        mcp["mcp.rs<br/>JSON-RPC·도구 19개"]
+        mcp["mcp.rs<br/>JSON-RPC·기본 HTTP 도구 20개"]
         summary["summary.rs<br/>비중·상태·경고 계산"]
         ops["ops.rs<br/>쓰기 작업·검증·트랜잭션"]
         model["model.rs<br/>도메인 타입·전체 로딩"]

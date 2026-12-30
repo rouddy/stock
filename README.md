@@ -85,7 +85,7 @@ Google Cloud에서 OAuth 클라이언트 유형으로 **웹 애플리케이션**
 
 연결한 앱을 선택하고 **“처음인데 뭐부터 해야 해?”** 또는 **“투자 전략 설정을 이어서 도와줘”**라고 요청하세요. [대화형 설정 안내](docs/mcp.md#투자-전략-처음-설정하기)에 따라 투자 철학과 섹터를 정하고, 비교용 ETF 후보를 한 번에 검토한 뒤 투자 방향 보고서를 받을 수 있습니다.
 
-MCP 클라이언트에서 포트폴리오를 조회하고 종목(모니터링·목표)과 전략을 설정합니다. 기본 읽기 도구 11개와 쓰기 도구 9개(HTTP는 8개)를 제공하며 매매 기능은 없습니다.
+MCP 클라이언트에서 포트폴리오를 조회하고 종목(모니터링·목표)과 전략을 설정합니다. 기본 읽기 도구 12개와 쓰기 도구 9개(HTTP는 8개)를 제공하며 매매 기능은 없습니다.
 가족 보유 수량과 요약은 연결별로 허용하면 읽기 도구 2개가 추가됩니다. 수동 토큰은 **설정 → MCP 토큰**에서 가족 조회를 체크하고 발급·재발급합니다. OAuth는 연결 승인 화면에서 체크하고 stdio는 `mcp --user <email> --family-read`로 실행합니다.
 계좌 생성/삭제, 시세·환율·평가 기준일 직접 갱신, 보유 잔고 수량/평가액 직접 수정·삭제 같은 **사실(원장) 데이터 변경은 MCP에서 제공하지 않으며 REST API(`/api/accounts`, `/api/market-data`, `/api/holdings`)로 처리**합니다.
 
@@ -96,6 +96,7 @@ claude mcp add --transport http portfolio http://127.0.0.1:8000/mcp --header "Au
 
 | 도구 | 용도 |
 |---|---|
+| [`get_onboarding_status`](docs/mcp.md#get_onboarding_status) | 개인 전략 설정 진행 상황과 이어갈 단계 확인 |
 | `list_my_positions` | 내 보유 종목별 합산 수량 |
 | `list_family_positions`, `get_family_portfolio_summary` | 허용한 연결에서 본인을 포함한 가족 전체 수량과 내 전략 기준 요약 |
 | `get_portfolio_summary`, `list_stocks`, `list_holdings`, `get_strategy`, `get_sector_change_history`, `list_accounts` | 조회 |

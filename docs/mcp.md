@@ -17,7 +17,7 @@
 
 - 도구와 [섹터별 ETF 탐색 프롬프트](#find_sector_etfs)를 제공합니다. resources와 sampling은 지원하지 않습니다.
 - **실제 매매·주문 기능은 없습니다.** 포트폴리오 현황 조회와 종목(모니터링·분류·목표)·자산배분 전략 관리, 증권사 엑셀 잔고 동기화를 제공합니다.
-- 기본 읽기 도구는 11개이고 가족 조회 허용 시 13개입니다. stdio는 쓰기 도구 9개를 제공합니다. HTTP에서는 로컬 엑셀 파일 임포트를 제외한 8개 쓰기 도구를 제공합니다. 쓰기 도구는 호출 하나가 하나의 DB 트랜잭션이라, 중간에 실패하면 그 호출의 변경이 모두 취소됩니다.
+- 기본 읽기 도구는 12개이고 가족 조회 허용 시 14개입니다. stdio는 쓰기 도구 9개를 제공합니다. HTTP에서는 로컬 엑셀 파일 임포트를 제외한 8개 쓰기 도구를 제공합니다. 쓰기 도구는 호출 하나가 하나의 DB 트랜잭션이라, 중간에 실패하면 그 호출의 변경이 모두 취소됩니다.
 - **사실(원장) 데이터와 전략 데이터의 분리**: 계좌 등록·삭제, 시세·환율·평가 기준일 직접 갱신, 보유 잔고 수량/평가액 직접 수정·삭제는 MCP에서 제공하지 않으며 REST API(`/api/accounts`, `/api/market-data`, `/api/holdings`)로 처리합니다.
 - 세션을 쓰지 않습니다(stateless). 요청마다 독립적으로 처리합니다.
 
@@ -33,7 +33,7 @@
 
 ### 투자 전략 처음 설정하기
 
-연결한 앱을 선택하고 **“처음인데 뭐부터 해야 해?”** 또는 **“투자 전략 설정을 이어서 도와줘”**라고 말하세요. 서버는 `initialize`의 `instructions`로 진행 순서를 안내합니다. 실제 대화와 보고서 작성은 클라이언트의 AI가 담당합니다. 연결만으로 대화가 열리지는 않습니다. 기존에 연결한 앱이라면 도구와 서버 지침을 새로고침하세요.
+연결한 앱을 선택하고 **“처음인데 뭐부터 해야 해?”** 또는 **“투자 전략 설정을 이어서 도와줘”**라고 말하세요. 서버는 `initialize`의 `instructions`로 진행 순서를 안내합니다. AI는 먼저 [`get_onboarding_status`](#get_onboarding_status)로 시작할 단계를 확인합니다. 실제 대화와 보고서 작성은 클라이언트의 AI가 담당합니다. 연결만으로 대화가 열리지는 않습니다. 기존에 연결한 앱이라면 도구와 서버 지침을 새로고침하세요.
 
 1. **투자 철학** — `get_strategy`로 저장한 내용을 확인합니다. 투자 목적, 기간, 감수할 손실, 피할 투자를 한 번에 하나씩 묻습니다. 기존 점검 규칙을 포함한 초안을 확인받고 [`update_settings`](#update_settings)로 저장합니다.
 2. **섹터 선정** — 관심 산업과 투자 원칙을 바탕으로 섹터 이름, 포함할 사업과 제외할 사업을 정합니다. 정해 둔 기준은 다시 묻지 않습니다.
@@ -171,7 +171,7 @@ kubectl -n stock logs deployment/stock -c server --since=24h | rg -F '[mcp-auth]
 |---|---|
 | `initialize` | 프로토콜 버전 협상, `tools`와 `prompts` 기능(각각 `listChanged: false`), `serverInfo`, `instructions`(사용 안내문) 응답 |
 | `ping` | `{}` |
-| `tools/list` | 개인 전용은 stdio 20개·HTTP 19개, 가족 조회 허용 시 stdio 22개·HTTP 21개 도구의 이름·제목·설명·입력 스키마(JSON Schema)·annotations |
+| `tools/list` | 개인 전용은 stdio 21개·HTTP 20개, 가족 조회 허용 시 stdio 23개·HTTP 22개 도구의 이름·제목·설명·입력 스키마(JSON Schema)·annotations |
 | `tools/call` | 도구 실행 ([6장](#6-도구-레퍼런스)) |
 | `prompts/list` | [`find_sector_etfs`](#find_sector_etfs) 이름·제목·설명과 필수 인자 |
 | `prompts/get` | 원장의 해당 섹터에 맞게 구성한 `messages` 반환 |
@@ -258,6 +258,7 @@ kubectl -n stock logs deployment/stock -c server --since=24h | rg -F '[mcp-auth]
 | [`get_portfolio_summary`](#get_portfolio_summary) | 읽기 | readOnly | 개인 포트폴리오 현황 |
 | [`list_stocks`](#list_stocks) | 읽기 | readOnly | 모니터링·목표 종목 목록 (보유 + 미보유, 합산 비중·부족액) |
 | [`list_holdings`](#list_holdings) | 읽기 | readOnly | 계좌별 보유 잔고 목록 + 필터 |
+| [`get_onboarding_status`](#get_onboarding_status) | 읽기 | readOnly | 개인 전략 설정 진행 상황과 다음 단계 |
 | [`get_strategy`](#get_strategy) | 읽기 | readOnly | 목표 설정, 환율, 규칙, 전략 메모 |
 | [`get_sector_change_history`](#get_sector_change_history) | 읽기 | readOnly | 섹터 변경 이력 |
 | [`list_accounts`](#list_accounts) | 읽기 | readOnly | 증권 계좌 목록 + 계좌별 평가액 |
@@ -499,6 +500,45 @@ HTTP MCP에서는 토큰을 발급한 계정의 KB 연결을 사용합니다. �
 }
 ```
 
+### get_onboarding_status
+
+인자를 생략하거나 빈 객체를 보냅니다. 가족 조회를 허용해도 본인 원장의 메모와 섹터만 한 트랜잭션에서 읽습니다. 외부 조회나 저장은 하지 않으며 메모 원문, 계좌와 잔고는 반환하지 않습니다.
+
+```json
+{"jsonrpc":"2.0","id":20,"method":"tools/call","params":{"name":"get_onboarding_status","arguments":{}}}
+```
+
+두 섹터 중 한 곳에만 비교 ETF를 등록한 예입니다. 다음은 `content[0].text`를 JSON으로 읽은 값입니다.
+
+```json
+{
+  "scope": "personal",
+  "current_step": 3,
+  "total_steps": 4,
+  "steps": {
+    "investment_philosophy": "completed",
+    "sectors": "completed",
+    "benchmark_etfs": "partial",
+    "investment_report": "pending"
+  },
+  "sector_count": 2,
+  "missing_benchmark_sectors": ["전력망"],
+  "next_action": "setup_benchmarks",
+  "guidance": "get_strategy로 기존 설정을 확인하고 미설정 섹터의 후보를 list_etf_benchmarks로 찾으세요. 비교 근거와 출처·기준일을 한 표로 제시하고 나중에 수정할 수 있음을 알린 뒤 승인한 변경만 upsert_sectors 한 번으로 저장하세요."
+}
+```
+
+각 단계의 상태는 독립적으로 계산합니다. `current_step`은 처음 남은 단계이고 `next_action`은 대화 분기용 값입니다. 이 값 자체는 도구 이름이 아닙니다.
+
+| 단계 | `next_action` | 판정 기준 |
+|---|---|---|
+| 1 | `define_philosophy` | `settings.notes`가 비었거나 공백뿐이면 `pending`. 그 밖에는 `completed`로 보고 실제 투자 원칙은 `get_strategy`로 확인 |
+| 2 | `design_sectors` | 등록한 섹터가 없으면 `pending`, 하나 이상이면 `completed` |
+| 3 | `setup_benchmarks` | 비교 ETF를 등록한 섹터가 없으면 `pending`, 일부만 있으면 `partial`, 모든 섹터에 있으면 `completed` |
+| 4 | `investment_report` | 앞 세 단계가 모두 끝나면 `ready`, 그 밖에는 `pending`. 보고서 작성 여부는 기록하지 않음 |
+
+설정을 지우면 해당 단계가 다시 열립니다. `missing_benchmark_sectors`에는 비교 ETF가 없는 섹터 이름을 설정 화면 순서로 담습니다. 적절한 ETF가 없거나 사용자가 보류한 섹터는 비워 두고 현재 대화에서 보고서로 넘어갈 수 있습니다.
+
 ### get_strategy
 
 목표 설정 전체를 돌려줍니다. 인자는 없습니다. 투자 판단을 돕기 전에 `settings.notes`의 전략 원칙을 먼저 확인하도록
@@ -510,7 +550,7 @@ HTTP MCP에서는 토큰을 발급한 계정의 KB 연결을 사용합니다. �
 | `fx_rates[]` | 환율 |
 | `asset_classes[]` | `code`, `name`, `target_weight`, `tolerance_pp`, `sort_order` |
 | `asset_class_target_sum` | 자산군 목표 합계 |
-| `sectors[]` | `id`, `name`, `description`, `target_weight`, `max_weight`, `tolerance_pp`, `sort_order` |
+| `sectors[]` | `id`, `name`, `description`, `benchmark_etfs`, `target_weight`, `max_weight`, `tolerance_pp`, `sort_order` |
 | `sector_target_sum` | 섹터 목표 합계 |
 | `sector_groups[]` | `id`, `name`, `description`, `sectors[]`, `target_weight`, `max_weight` |
 
@@ -741,6 +781,7 @@ stdio에서 사용할 수 있습니다. 웹에서는 **설정 → 엑셀 가져�
 
 | 요청 예 | 도구 호출 |
 |---|---|
+| "뭐부터 시작하지? 지난번 설정을 이어서 도와줘" | `get_onboarding_status` → `get_strategy` → 아직 정하지 않은 항목부터 대화 |
 | "전력망 섹터의 투자 철학에 맞는 ETF를 찾아줘" | `prompts/get`으로 `find_sector_etfs`에 `{"sector":"전력망"}` 전달 |
 | "전력망 섹터에 편입할 후보를 찾아줘" | `get_strategy` → `list_etf_benchmarks` 및 `query_kb` → 후보별 근거 확인 → 관심 등록 승인 후 `upsert_stocks` |
 | "반도체 ETF와 비교해서 조정안을 보여줘" | `compare_sector_etf` → `preview_sector_allocation` → 사용자가 승인한 경우 `apply_sector_allocation` |
@@ -762,6 +803,7 @@ stdio에서 사용할 수 있습니다. 웹에서는 **설정 → 엑셀 가져�
 
 | 파일 | 역할 |
 |---|---|
+| [server/src/mcp/onboarding.rs](../server/src/mcp/onboarding.rs) | 본인 원장에 저장된 투자 전략의 진행 단계 판단 |
 | [server/src/mcp/prompts.rs](../server/src/mcp/prompts.rs) | 프롬프트 목록과 원장별 ETF 탐색 메시지 생성 |
 | [server/src/mcp.rs](../server/src/mcp.rs) | JSON-RPC 처리, `tools/list` 정의(`tool_definitions`), 도구 실행, stdio 전송 |
 | [server/src/web.rs](../server/src/web.rs) | `/mcp` 라우트, Origin·토큰 검사(`McpAccess`) |
