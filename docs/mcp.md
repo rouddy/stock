@@ -288,7 +288,7 @@ HTTP MCP에서는 토큰을 발급한 계정의 KB 연결을 사용합니다. �
 
 ### compare_sector_etf
 
-예시 입력은 `{"sector":"AI Infrastructure","etf":"SOXX","limit":10,"offset":0}`입니다. `sector`와 `etf`가 필수이며 아직 설정에 추가하지 않은 ETF도 비교할 수 있습니다. 기본 상품과 지원하는 iShares 미국 공식 상품 페이지 URL은 [운용사 보유내역 CSV](https://www.ishares.com/us/products/239705/ishares-semiconductor-etf/latest-holdings.csv)를 사용합니다. 다른 국내·미국 상장 ETF는 네이버 증권의 공개 상위 10개 구성종목을 사용합니다.
+예시 입력은 `{"sector":"AI Infrastructure","etf":"SOXX","limit":10,"offset":0}`입니다. `sector`와 `etf`가 필수이며 아직 설정에 추가하지 않은 ETF도 비교할 수 있습니다. 기본 상품과 지원하는 iShares 미국 공식 상품 페이지 URL은 [운용사 보유내역 CSV](https://www.ishares.com/us/products/239705/ishares-semiconductor-etf/latest-holdings.csv)를 사용합니다. 다른 국내·미국 상장 ETF는 네이버 증권의 공개 상위 10개 구성종목을 사용합니다. `HUMN` 등 미국 Roundhill ETF에서 네이버 조회 코드 보정 후에도 비중이 없으면 [Roundhill 일별 CSV](APIS.md#nasdaq-trader와-운용사-보유내역)에서 상위 10개를 가져옵니다. 이 경우에도 `top_10_only`는 true이며 `benchmark.holdings_url`은 사용한 날짜의 CSV 주소입니다.
 
 - `source`, `benchmark`에 출처와 상품 정보가 있습니다. `as_of`는 ETF 기준일(미제공 시 null), `valuation_date`는 내 포트폴리오 평가일입니다.
 - `rows[].holding`은 이 섹터에 속한 종목의 전체 보유액(`full_value_krw`), 섹터 기여율(`allocation_pct`), 배정액(`allocated_value_krw`)과 배정 전 비중(`full_weight`)입니다. 배정 전 비중은 이 섹터에 속한 모든 종목의 전체 보유액 합계가 기준입니다. 식별할 수 없는 ETF 구성종목의 `holding`은 null입니다.

@@ -168,6 +168,7 @@ curl -s -G -b cookies.txt http://127.0.0.1:8000/api/graphql \
 
 해당 섹터에 등록된 ETF 한 개의 공개 편입 비중 상위 10개를 반환합니다. `source`, `sourceUrl`은 자료 출처, `asOf`는 자료 기준일입니다. 기준일이 없으면 null입니다. ETF와 내 포트폴리오의 평가일이 다를 수 있습니다.
 
+- 미국 Roundhill ETF는 네이버 증권에서 비중을 하나도 받지 못하면 [운용사 일별 CSV](APIS.md#nasdaq-trader와-운용사-보유내역)를 조회합니다. 이 경우 `source`는 `Roundhill`, `sourceUrl`은 운용사 상품 페이지, `asOf`는 사용한 파일의 기준일입니다.
 - `holding`은 [시총 비교](#sectormarketcaps)와 같은 필드를 사용합니다. ETF 비교에서는 이 섹터에 속한 모든 종목을 대상으로 전체 보유액 합계 대비 배정 전 비중(`holding.fullWeight`)과 배정액 합계 대비 배정 후 비중(`currentSectorWeight`)을 계산합니다. 전체 보유액이 0인 종목은 `holding.allocationPct`가 null입니다. 식별할 수 없는 ETF 구성종목은 `holding`이 null입니다.
 - `etfWeight`는 ETF 전체에서 차지하는 비중입니다. 보유 비중과 ETF 비중 모두 상위 10개 합계로 다시 나누지 않습니다. `currentDiffPp`는 배정 후 비중에서, `fullDiffPp`는 배정 전 비중에서 ETF 비중을 뺀 값입니다.
 - `providerName`은 ETF가 제공한 원문입니다. `name`은 매칭된 원장의 표기를 우선합니다. `unresolvedIds`는 신규 등록 전 확인할 내 원장의 미확인 보유 주식입니다. 비슷한 이름으로 보유 비중을 합산하지 않습니다.

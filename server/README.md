@@ -180,7 +180,7 @@ Kubernetes에서는 [내부 API 조회 워커](../k8s/README.md#api-조회-워�
 |---|---|
 | 국내·미국 ETF 명부 | [네이버 증권 ETF 목록](https://finance.naver.com/api/sise/etfItemList.nhn)과 [Nasdaq Trader 종목 명부](https://www.nasdaqtrader.com/trader.aspx?id=symboldirdefs). 6시간, 일부 시장 실패 시 1분 |
 | 원화 시가총액 | `polling.finance.naver.com`의 국내·해외 종목 시세. 15분, 시총 미제공 시 1분 |
-| ETF 편입 비중 | SOXX·ICLN·IVV는 [iShares](https://www.ishares.com/us/products/etf-investments) 공개 CSV, 그 밖의 상장 상품은 `m.stock.naver.com`의 상위 구성종목. 웹에서 30분, MCP 비교는 호출할 때마다 조회 |
+| ETF 편입 비중 | SOXX·ICLN·IVV는 [iShares](https://www.ishares.com/us/products/etf-investments) 공개 CSV, 그 밖의 상장 상품은 네이버 증권의 상위 구성종목. 미국 Roundhill ETF의 비중을 받지 못하면 [운용사 공개 CSV](../docs/APIS.md#nasdaq-trader와-운용사-보유내역)를 조회합니다. 비중이 있는 결과는 웹에서 30분, MCP 비교는 호출할 때마다 조회 |
 
 명부 검색어는 서버에서 처리합니다. 시총·편입 비중 조회 시 해당 종목코드나 ETF 식별자가 외부로 전송됩니다. 계좌, 수량, 평가액, 섹터 설명, 증권사 인증 정보는 전송하지 않습니다. 외부 자료 요청은 원장 트랜잭션 밖에서 수행합니다.
 
