@@ -59,6 +59,8 @@ claude mcp add portfolio -- /절대경로/stock/server/target/release/stock-port
 
 ### ChatGPT 커스텀 MCP 앱
 
+[Stock 플러그인](../GPTPlugin/README.md)을 설치한 경우 시작 안내 또는 대화 예시를 선택하면 됩니다. 서버 URL을 직접 등록하는 경우에도 **“투자 전략 설정을 도와줘”**라고 요청할 수 있습니다. 플러그인의 시작 스킬과 대화 예시는 플러그인 패키지에 포함됩니다.
+
 ChatGPT에서 커스텀 MCP 서버를 추가할 때 서버 URL을 `https://stock.ster.pe.kr/mcp`로 지정하고 인증 방식으로 **OAuth**를 선택합니다. 클라이언트 등록 방식이 표시되면 **동적 클라이언트 등록(DCR)**을 선택하세요. 클라이언트 ID와 시크릿은 비워 둡니다. 연결 과정에서 stock의 Google 계정으로 로그인하고, 연결 승인 화면에 표시된 계정을 확인한 다음 도구를 검색합니다.
 
 운영에서는 `ROCKET_PUBLIC_URL`을 사용자가 접속하는 HTTPS 주소로 설정합니다. 기존 Google 로그인 콜백은 `<public_url>/api/auth/google/callback`입니다. [ChatGPT 커스텀 MCP 설정 안내](https://developers.openai.com/api/docs/guides/custom-mcp-server)

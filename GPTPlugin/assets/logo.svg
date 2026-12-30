@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128">
+  <title>Stock 가족 포트폴리오</title>
+  <rect width="128" height="128" rx="30" fill="#0F2C4A"/>
+  <path d="M60 20A44 44 0 0 0 22 78L43 71A22 22 0 0 1 60 42Z" fill="#65E0B6"/>
+  <path d="M25 85A44 44 0 0 0 108 68H86A22 22 0 0 1 46 78Z" fill="#68ADFF"/>
+  <path d="M68 16A44 44 0 0 1 112 60H90A22 22 0 0 0 68 38Z" fill="#FCFCFB"/>
+</svg>

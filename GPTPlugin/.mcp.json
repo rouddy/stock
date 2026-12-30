@@ -1,0 +1,19 @@
+{
+  "mcpServers": {
+    "stock": {
+      "url": "https://stock.ster.pe.kr/mcp",
+      "extensions": {
+        "com.openai": {
+          "auth": {
+            "type": "oauth",
+            "authorizationUrl": "https://stock.ster.pe.kr/oauth/authorize",
+            "tokenUrl": "https://stock.ster.pe.kr/oauth/token",
+            "registrationUrl": "https://stock.ster.pe.kr/oauth/register",
+            "client": { "mode": "dcr" },
+            "baseScopes": ["portfolio"]
+          }
+        }
+      }
+    }
+  }
+}

@@ -27,6 +27,7 @@ MCP(Model Context Protocol)로 조회/재설정하며, React 대시보드로 현
 | [k8s/README.md](k8s/README.md) | `https://stock.ster.pe.kr` 배포, Docker 이미지, Kubernetes와 데이터 백업 |
 | [docs/APIS.md](docs/APIS.md) | 네이버 증권·증권사 Open API 등 외부 연동과 Stock API의 호출 경로, 인증 방식, 용도 |
 | [docs/mcp.md](docs/mcp.md) | MCP 연결 방법(Claude Code·Desktop·Inspector), 전송·인증, 도구 레퍼런스, 투자 전략 설정·섹터 ETF 탐색 프롬프트와 작업 흐름 |
+| [GPTPlugin](GPTPlugin/README.md) | ChatGPT 투자 전략 설정 플러그인 사용법과 ZIP 빌드 |
 | [docs/graphql.md](docs/graphql.md) | GraphQL 요청 방법, Query·타입 레퍼런스, 예시 쿼리, 전체 스키마 |
 | [example/portfolio_allocation_strategy.md](example/portfolio_allocation_strategy.md) | 자산배분 전략 문서 (seed 데이터와 규칙의 출처) |
 
@@ -181,6 +182,7 @@ curl -s -X POST http://127.0.0.1:8000/api/graphql -H 'Content-Type: application/
 ```
 example/   자산배분 전략 문서 (seed 데이터의 출처)
 docs/      MCP·GraphQL API 문서
+GPTPlugin/ ChatGPT 플러그인, 투자 전략 설정 스킬과 패키지 빌드
 server/    Rust 서버 — Rocket + SeaORM(SQLite / MySQL) + async-graphql + MCP
 web/       React + Vite + TypeScript 대시보드 (원장 조회와 섹터별 비교 자료를 분리해 로드)
 k8s/       Docker 이미지, Kubernetes 배포 매니페스트, 운영 스크립트
