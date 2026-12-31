@@ -1,0 +1,40 @@
+{
+  "name": "stock",
+  "version": "0.1.1",
+  "description": "가족 포트폴리오에 연결해 투자 원칙을 정리하고 섹터별 벤치마크 ETF를 설정한 뒤, 보유 현황과 목표를 바탕으로 투자 방향을 점검합니다.",
+  "author": {
+    "name": "Rouddy",
+    "url": "https://stock.ster.pe.kr/"
+  },
+  "homepage": "https://stock.ster.pe.kr/",
+  "license": "BUSL-1.1",
+  "keywords": ["포트폴리오", "투자 철학", "자산배분", "벤치마크 ETF"],
+  "extensions": {
+    "com.openai": {
+      "onboardingSkill": "./skills/stock-onboarding/SKILL.md"
+    }
+  },
+  "skills": "./skills/",
+  "mcpServers": "./.mcp.json",
+  "interface": {
+    "displayName": "Stock 가족 포트폴리오",
+    "shortDescription": "투자 원칙 정리와 섹터별 ETF 비교",
+    "longDescription": "처음이라면 질문에 답하며 투자 원칙과 관심 섹터를 정하세요. 기존 사용자는 저장한 설정부터 이어갈 수 있습니다. 섹터별 비교 ETF 후보를 한 표에서 검토하고 선택한 항목을 저장하거나, 설정을 바꾸지 않고 투자 방향 보고서만 받을 수 있습니다. 본인 계정의 보유 내역과 목표를 사용하며 실제 매매나 주문은 지원하지 않습니다.",
+    "developerName": "Rouddy",
+    "category": "Finance",
+    "capabilities": ["투자 전략 설정", "벤치마크 ETF 비교", "포트폴리오 점검"],
+    "websiteURL": "https://stock.ster.pe.kr/",
+    "supportURL": "https://stock.ster.pe.kr/terms/",
+    "privacyPolicyURL": "https://stock.ster.pe.kr/privacy/",
+    "termsOfServiceURL": "https://stock.ster.pe.kr/terms/",
+    "defaultPrompt": [
+      "처음인데 뭐부터 하면 좋을까? 질문을 하나씩 하면서 내 투자 철학부터 정리해 줘.",
+      "저장한 전략에서 이어서 섹터별 벤치마크 ETF 후보를 한 번에 보여 줘.",
+      "설정은 바꾸지 말고 내 투자 원칙과 보유 현황으로 투자 방향 보고서를 써 줘."
+    ],
+    "brandColor": "#2A78D6",
+    "brandColorDark": "#3987E5",
+    "composerIcon": "./assets/logo.svg",
+    "logo": "./assets/logo.svg"
+  }
+}

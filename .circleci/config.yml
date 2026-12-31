@@ -125,6 +125,23 @@ jobs:
           path: artifacts/web-archive
           destination: web
 
+  build-gpt-plugin:
+    docker:
+      - image: cimg/python:3.12
+    resource_class: small
+    steps:
+      - checkout
+      - run:
+          name: Build and verify the ChatGPT plugin ZIP
+          command: |
+            archive="$(python3 GPTPlugin/build.py)"
+            unzip -t "$archive"
+            mkdir -p artifacts/gpt-plugin
+            cp "$archive" artifacts/gpt-plugin/
+      - store_artifacts:
+          path: artifacts/gpt-plugin
+          destination: gpt-plugin
+
 workflows:
   build-and-publish:
     jobs:
@@ -146,4 +163,6 @@ workflows:
             - build-image-arm64
           filters: *build-filters
       - build-web:
+          filters: *build-filters
+      - build-gpt-plugin:
           filters: *build-filters

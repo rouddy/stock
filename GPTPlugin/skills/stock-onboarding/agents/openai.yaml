@@ -1,0 +1,12 @@
+interface:
+  display_name: "Stock 투자 전략 설정"
+  short_description: "저장한 투자 원칙과 섹터를 확인하고 벤치마크 ETF 설정부터 점검 보고서까지 안내합니다"
+  default_prompt: "$stock-onboarding 내 포트폴리오 설정을 확인하고 아직 정하지 않은 부분부터 하나씩 안내해 줘."
+
+dependencies:
+  tools:
+    - type: "mcp"
+      value: "stock"
+      description: "가족 포트폴리오의 개인 전략과 보유 현황 조회, 승인한 투자 원칙과 섹터별 벤치마크 저장"
+      transport: "streamable_http"
+      url: "https://stock.ster.pe.kr/mcp"

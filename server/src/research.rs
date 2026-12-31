@@ -5,6 +5,7 @@ mod funds;
 #[cfg(test)]
 pub(crate) use funds::cache_test_fund;
 pub mod market_caps;
+mod roundhill;
 pub mod stocks;
 
 use crate::{kb, model};
@@ -29,6 +30,22 @@ async fn download(url: &str) -> Result<Vec<u8>> {
     }
     let response = CLIENT.get(url).timeout(Duration::from_secs(8)).send().await?;
     kb::limited_body(response, 4 * 1024 * 1024).await
+}
+
+// 코드나 날짜가 잘못된 경우에는 다른 자료를 시도하되 연결 실패·요청 제한·서버 장애 때는 같은 곳에 재요청하지 않는다.
+fn source_unavailable(error: &anyhow::Error) -> bool {
+    use reqwest::StatusCode;
+    error.downcast_ref::<reqwest::Error>().is_some_and(|error| {
+        !matches!(
+            error.status(),
+            Some(
+                StatusCode::BAD_REQUEST
+                    | StatusCode::NOT_FOUND
+                    | StatusCode::CONFLICT
+                    | StatusCode::GONE
+            )
+        )
+    })
 }
 
 fn domestic_code(code: &str) -> bool {
@@ -110,6 +127,12 @@ struct Basket {
     // 전체 명세가 공개된 경우에만 주식 외 비중을 알 수 있다.
     other_weight: Option<f64>,
     missing_weights: usize,
+}
+
+impl Basket {
+    fn has_weights(&self) -> bool {
+        self.stocks.iter().any(|holding| holding.weight.is_some())
+    }
 }
 
 fn parse_csv(bytes: &[u8]) -> Result<Basket> {
@@ -196,7 +219,9 @@ fn listed_symbol(symbol: &str, exchange: &str) -> Option<String> {
         return None;
     }
     let ex = exchange.to_ascii_uppercase();
-    let suffix = if ex == "NASDAQ" || ex.starts_with("NASDAQ STOCK") || ex.contains("NYSE")
+    // Roundhill은 미국과 한국의 세부 거래소를 구분하지 않는다. 한국 코드는 원장과 같은 6자리로 비교한다.
+    let suffix = if ex == "US" || (ex == "KRX" && domestic_code(&code))
+        || ex == "NASDAQ" || ex.starts_with("NASDAQ STOCK") || ex.contains("NYSE")
         || ex.contains("NEW YORK STOCK EXCHANGE") || ex == "CBOE" || ex == "AMEX"
     {
         ""

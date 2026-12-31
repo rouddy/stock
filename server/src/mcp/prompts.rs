@@ -1,15 +1,22 @@
-//! 사용자가 선택한 원장의 섹터 정보로 읽기 전용 조사 프롬프트를 만든다.
+//! 사용자가 선택한 투자 전략 설정과 섹터별 ETF 조사 프롬프트를 제공한다.
 use crate::{model, portfolio_db::PortfolioDb};
 use serde_json::{Value, json};
 
+const START_ONBOARDING: &str = "start_onboarding";
+const ONBOARDING_DESCRIPTION: &str = "본인 원장의 진행 상황에 맞춰 투자 철학과 섹터를 정하고, 벤치마크 ETF를 일괄 검토한 뒤 투자 방향 보고서를 작성합니다.";
 const FIND_ETFS: &str = "find_sector_etfs";
-const DESCRIPTION: &str = "등록된 섹터의 설명과 투자 철학에 가까운 국내·미국 상장 ETF를 찾아 편입 기준과 실제 비중을 비교합니다.";
+const ETF_DESCRIPTION: &str = "등록된 섹터의 설명과 투자 철학에 가까운 국내·미국 상장 ETF를 찾아 편입 기준과 실제 비중을 비교합니다.";
 
 pub(super) fn list() -> Value {
     json!({"prompts": [{
+        "name": START_ONBOARDING,
+        "title": "투자 전략 처음 설정하기 · 이어하기",
+        "description": ONBOARDING_DESCRIPTION,
+        "arguments": []
+    }, {
         "name": FIND_ETFS,
         "title": "섹터 투자 철학과 비슷한 ETF 찾기",
-        "description": DESCRIPTION,
+        "description": ETF_DESCRIPTION,
         "arguments": [{
             "name": "sector",
             "description": "get_strategy에 등록된 섹터 이름",
@@ -19,9 +26,33 @@ pub(super) fn list() -> Value {
 }
 
 pub(super) async fn get(db: &PortfolioDb, params: &Value) -> Result<Value, (i64, String)> {
-    if params["name"] != FIND_ETFS {
-        return Err((-32602, "등록된 프롬프트 이름을 지정하세요".into()));
+    match params["name"].as_str() {
+        Some(START_ONBOARDING) => {
+            if params
+                .get("arguments")
+                .is_some_and(|args| args != &json!({}))
+            {
+                return Err((-32602, "start_onboarding은 인자를 받지 않습니다".into()));
+            }
+            // 가져온 프롬프트를 나중에 실행해도 그때 연결한 원장의 최신 설정을 사용한다.
+            Ok(message(
+                ONBOARDING_DESCRIPTION,
+                include_str!("onboarding.md").trim(),
+            ))
+        }
+        Some(FIND_ETFS) => find_sector_etfs(db, params).await,
+        _ => Err((-32602, "등록된 프롬프트 이름을 지정하세요".into())),
     }
+}
+
+fn message(description: &str, text: &str) -> Value {
+    json!({
+        "description": description,
+        "messages": [{"role": "user", "content": {"type": "text", "text": text}}]
+    })
+}
+
+async fn find_sector_etfs(db: &PortfolioDb, params: &Value) -> Result<Value, (i64, String)> {
     let name = params["arguments"]
         .as_object()
         .filter(|args| args.len() == 1)
@@ -54,8 +85,5 @@ pub(super) async fn get(db: &PortfolioDb, params: &Value) -> Result<Value, (i64,
 
 이번 요청은 조사와 비교만 수행합니다. 벤치마크, 관심종목, 목표 비중 등 원장을 변경하지 마세요."#
     );
-    Ok(json!({
-        "description": DESCRIPTION,
-        "messages": [{"role": "user", "content": {"type": "text", "text": text}}]
-    }))
+    Ok(message(ETF_DESCRIPTION, &text))
 }

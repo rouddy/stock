@@ -180,7 +180,7 @@ Kubernetes에서는 [내부 API 조회 워커](../k8s/README.md#api-조회-워�
 |---|---|
 | 국내·미국 ETF 명부 | [네이버 증권 ETF 목록](https://finance.naver.com/api/sise/etfItemList.nhn)과 [Nasdaq Trader 종목 명부](https://www.nasdaqtrader.com/trader.aspx?id=symboldirdefs). 6시간, 일부 시장 실패 시 1분 |
 | 원화 시가총액 | `polling.finance.naver.com`의 국내·해외 종목 시세. 15분, 시총 미제공 시 1분 |
-| ETF 편입 비중 | SOXX·ICLN·IVV는 [iShares](https://www.ishares.com/us/products/etf-investments) 공개 CSV, 그 밖의 상장 상품은 `m.stock.naver.com`의 상위 구성종목. 웹에서 30분, MCP 비교는 호출할 때마다 조회 |
+| ETF 편입 비중 | SOXX·ICLN·IVV는 [iShares](https://www.ishares.com/us/products/etf-investments) 공개 CSV, 그 밖의 상장 상품은 네이버 증권의 상위 구성종목. 미국 Roundhill ETF의 비중을 받지 못하면 [운용사 공개 CSV](../docs/APIS.md#nasdaq-trader와-운용사-보유내역)를 조회합니다. 비중이 있는 결과는 웹에서 30분, MCP 비교는 호출할 때마다 조회 |
 
 명부 검색어는 서버에서 처리합니다. 시총·편입 비중 조회 시 해당 종목코드나 ETF 식별자가 외부로 전송됩니다. 계좌, 수량, 평가액, 섹터 설명, 증권사 인증 정보는 전송하지 않습니다. 외부 자료 요청은 원장 트랜잭션 밖에서 수행합니다.
 
@@ -208,7 +208,7 @@ flowchart LR
     subgraph proc["stock-portfolio 프로세스"]
         web["web.rs<br/>Rocket 라우트·MCP 인증"]
         gql["graphql.rs<br/>Query (읽기 전용)"]
-        mcp["mcp.rs<br/>JSON-RPC·도구 19개"]
+        mcp["mcp.rs<br/>JSON-RPC·기본 HTTP 도구 20개"]
         summary["summary.rs<br/>비중·상태·경고 계산"]
         ops["ops.rs<br/>쓰기 작업·검증·트랜잭션"]
         model["model.rs<br/>도메인 타입·전체 로딩"]
@@ -250,7 +250,7 @@ flowchart LR
 | [src/summary.rs](src/summary.rs) | `compute(&Portfolio) -> Summary` — 비중·목표 금액·상태·경고 계산. **DB 접근이 없는 순수 함수** |
 | [src/ops.rs](src/ops.rs) | 쓰기 작업 전부(입력 구조체, 검증, 트랜잭션), `Strategy` 조회 |
 | [src/graphql.rs](src/graphql.rs) | GraphQL `Query` 루트, 스키마 생성, SDL 출력 |
-| [src/mcp.rs](src/mcp.rs) | MCP JSON-RPC 처리, 도구 실행, [섹터 ETF 탐색 프롬프트](src/mcp/prompts.rs), stdio 루프 |
+| [src/mcp.rs](src/mcp.rs) | MCP JSON-RPC 처리, 도구 실행, [투자 전략 설정과 섹터 ETF 탐색 프롬프트](src/mcp/prompts.rs), stdio 루프 |
 | [src/research.rs](src/research.rs)와 [src/research/](src/research/) | 종목코드·거래소 대조, 시가총액과 ETF 명부·구성종목 조회, 비중 비교 |
 | [src/family.rs](src/family.rs) | 개인 원장 선택과 요청 시점의 가족 구성원·잔고 합산 |
 | [src/strategy_templates.rs](src/strategy_templates.rs) | 명시적으로 공유한 전략의 목록, 공유·중단, 개인 원장으로 복사 |

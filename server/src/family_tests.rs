@@ -850,6 +850,9 @@ async fn mcp_family_reads_are_opt_in_and_omit_accounts_and_private_strategy() {
         assert_eq!(blocked["isError"], true);
     }
     let token = issue_mcp(&client, &member, true).await;
+    let progress = mcp_data(&client, &token, "get_onboarding_status").await;
+    assert_eq!(progress["scope"], "personal");
+    assert_eq!(progress["missing_benchmark_sectors"], json!(["구성원 분류"]));
     let mine = mcp_data(&client, &token, "list_my_positions").await;
     assert_eq!(mine["count"], 2);
     assert_eq!(mine["positions"][0]["quantity"], 2.25);
@@ -869,7 +872,7 @@ async fn mcp_family_reads_are_opt_in_and_omit_accounts_and_private_strategy() {
     assert_eq!(summary["total_value"], 640.0);
     assert_eq!(summary["sectors"][0]["name"], "구성원 분류");
     assert_eq!(summary["sectors"][0]["current_value"], 375.0);
-    for data in [family, summary] {
+    for data in [family, summary, progress] {
         for forbidden in ["@example.com", "private-account", "개인 증권사", "개인 종목 메모", "관리자 분류"] {
             assert!(!data.to_string().contains(forbidden), "{data}");
         }

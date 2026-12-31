@@ -26,7 +26,8 @@ MCP(Model Context Protocol)로 조회/재설정하며, React 대시보드로 현
 | [web/README.md](web/README.md) | 대시보드 개발·빌드, 데이터 흐름, 화면·차트 구성, 색·숫자 표기 규칙 |
 | [k8s/README.md](k8s/README.md) | `https://stock.ster.pe.kr` 배포, Docker 이미지, Kubernetes와 데이터 백업 |
 | [docs/APIS.md](docs/APIS.md) | 네이버 증권·증권사 Open API 등 외부 연동과 Stock API의 호출 경로, 인증 방식, 용도 |
-| [docs/mcp.md](docs/mcp.md) | MCP 연결 방법(Claude Code·Desktop·Inspector), 전송·인증, 도구 레퍼런스, 섹터 ETF 탐색 프롬프트와 작업 흐름 |
+| [docs/mcp.md](docs/mcp.md) | MCP 연결 방법(ChatGPT·Gemini CLI·Claude·Inspector), 전송·인증, 도구 레퍼런스, 투자 전략 설정·섹터 ETF 탐색 프롬프트와 작업 흐름 |
+| [GPTPlugin](GPTPlugin/README.md) | ChatGPT 투자 전략 설정 플러그인 사용법과 ZIP 빌드 |
 | [docs/graphql.md](docs/graphql.md) | GraphQL 요청 방법, Query·타입 레퍼런스, 예시 쿼리, 전체 스키마 |
 | [example/portfolio_allocation_strategy.md](example/portfolio_allocation_strategy.md) | 자산배분 전략 문서 (seed 데이터와 규칙의 출처) |
 
@@ -83,7 +84,9 @@ Google Cloud에서 OAuth 클라이언트 유형으로 **웹 애플리케이션**
 
 ## MCP
 
-MCP 클라이언트에서 포트폴리오를 조회하고 종목(모니터링·목표)과 전략을 설정합니다. 기본 읽기 도구 11개와 쓰기 도구 9개(HTTP는 8개)를 제공하며 매매 기능은 없습니다.
+연결한 앱을 선택하고 **“처음인데 뭐부터 해야 해?”** 또는 **“투자 전략 설정을 이어서 도와줘”**라고 요청하세요. MCP 프롬프트 메뉴가 있으면 [투자 전략 처음 설정하기 · 이어하기](docs/mcp.md#start_onboarding)를 선택해도 됩니다. [대화형 설정 안내](docs/mcp.md#투자-전략-처음-설정하기)에 따라 투자 철학과 섹터를 정하고, 비교용 ETF 후보를 한 번에 검토한 뒤 투자 방향 보고서를 받을 수 있습니다.
+
+MCP 클라이언트에서 포트폴리오를 조회하고 종목(모니터링·목표)과 전략을 설정합니다. 기본 읽기 도구 12개와 쓰기 도구 9개(HTTP는 8개)를 제공하며 매매 기능은 없습니다.
 가족 보유 수량과 요약은 연결별로 허용하면 읽기 도구 2개가 추가됩니다. 수동 토큰은 **설정 → MCP 토큰**에서 가족 조회를 체크하고 발급·재발급합니다. OAuth는 연결 승인 화면에서 체크하고 stdio는 `mcp --user <email> --family-read`로 실행합니다.
 계좌 생성/삭제, 시세·환율·평가 기준일 직접 갱신, 보유 잔고 수량/평가액 직접 수정·삭제 같은 **사실(원장) 데이터 변경은 MCP에서 제공하지 않으며 REST API(`/api/accounts`, `/api/market-data`, `/api/holdings`)로 처리**합니다.
 
@@ -94,6 +97,7 @@ claude mcp add --transport http portfolio http://127.0.0.1:8000/mcp --header "Au
 
 | 도구 | 용도 |
 |---|---|
+| [`get_onboarding_status`](docs/mcp.md#get_onboarding_status) | 개인 전략 설정 진행 상황과 이어갈 단계 확인 |
 | `list_my_positions` | 내 보유 종목별 합산 수량 |
 | `list_family_positions`, `get_family_portfolio_summary` | 허용한 연결에서 본인을 포함한 가족 전체 수량과 내 전략 기준 요약 |
 | `get_portfolio_summary`, `list_stocks`, `list_holdings`, `get_strategy`, `get_sector_change_history`, `list_accounts` | 조회 |
@@ -178,6 +182,7 @@ curl -s -X POST http://127.0.0.1:8000/api/graphql -H 'Content-Type: application/
 ```
 example/   자산배분 전략 문서 (seed 데이터의 출처)
 docs/      MCP·GraphQL API 문서
+GPTPlugin/ ChatGPT 플러그인, 투자 전략 설정 스킬과 패키지 빌드
 server/    Rust 서버 — Rocket + SeaORM(SQLite / MySQL) + async-graphql + MCP
 web/       React + Vite + TypeScript 대시보드 (원장 조회와 섹터별 비교 자료를 분리해 로드)
 k8s/       Docker 이미지, Kubernetes 배포 매니페스트, 운영 스크립트

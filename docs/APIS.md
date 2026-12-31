@@ -12,16 +12,18 @@ Stock이 호출하는 외부 서비스와 Stock이 제공하는 API를 저장소
 |---|---|---|
 | `https://finance.naver.com/api/sise/etfItemList.nhn` | 없음 | 국내 상장 ETF 코드와 상품명. ETF 검색과 시가총액 비교의 ETF 제외 판정에 사용 |
 | `https://m.stock.naver.com/front-api/stock/domestic/etf/component/list?code={code}` | 국내 ETF 종목코드 | 공개 상위 10개 구성종목의 이름, 종목코드, 편입 비중과 제공되는 경우 기준일 |
-| `https://m.stock.naver.com/front-api/stock/foreign/etf/portfolio?code={code}` | 미국 ETF 티커. NASDAQ 상품에는 `.O`를 붙임 | 공개 상위 10개 구성종목의 이름, 종목코드, 편입 비중과 제공되는 경우 기준일 |
-| `https://m.stock.naver.com/front-api/search/autoComplete?query={query}&target=stock` | 모니터링 종목 검색어 또는 ETF 편입 응답에 티커가 없는 종목명 | 공개 종목 목록과 개별 시세 조회용 코드 |
+| `https://m.stock.naver.com/front-api/stock/foreign/etf/portfolio?code={code}` | 미국 ETF 조회 코드. 처음에는 NASDAQ 상품에 `.O`를 붙이고 그 외에는 티커를 사용 | 공개 상위 10개 구성종목의 이름, 종목코드, 편입 비중과 제공되는 경우 기준일 |
+| `https://m.stock.naver.com/front-api/search/autoComplete?query={query}&target=stock` | 모니터링 종목 검색어, 비중을 받지 못한 미국 ETF의 티커 또는 편입 내역에 티커가 없는 종목명 | 공개 종목 목록과 ETF·개별 시세 조회용 코드 |
 | `https://m.stock.naver.com/api/stock/{code}/basic` | 국내 종목코드 | 종목명, 코드, 거래소와 거래 상태 확인 |
 | `https://api.stock.naver.com/stock/{code}/basic` | 해외 종목코드와 필요한 거래소 접미사 | 현지 티커, 종목명, 거래소와 거래 상태 확인 |
 | `https://polling.finance.naver.com/api/realtime/domestic/stock/{codes}` | 쉼표로 연결한 국내 종목코드 | `marketValueFullRaw`에서 원화 시가총액 조회 |
 | `https://polling.finance.naver.com/api/realtime/worldstock/stock/{codes}` | 쉼표로 연결한 해외 종목코드와 필요한 거래소 접미사 | `marketValueKrwRaw`에서 원화 환산 시가총액 조회 |
 
-ETF 검색어는 서버가 내려받은 명부에서 처리합니다. 편입 내역에 티커가 없는 경우에만 공개 종목명으로 검색합니다. 대소문자, 마침표, 연속 공백을 정규화한 뒤 이름이 일치하는 후보가 하나이고 개별 시세에서 같은 종목과 거래소가 확인되면 티커를 채웁니다. 시총은 섹터 비교에 쓰며, 원장의 현재가 갱신은 아래 증권사 연동이 담당합니다. [ETF 명부](../server/src/research/catalog.rs) · [ETF 편입 비중](../server/src/research/funds.rs) · [시가총액](../server/src/research/market_caps.rs)
+ETF 검색어는 서버가 내려받은 명부에서 처리합니다. 미국 ETF의 편입 비중을 하나도 받지 못하면 해당 티커로 네이버 자동완성을 조회합니다. 티커가 정확히 일치하는 미국 ETF가 하나이고 `reutersCode`가 기존 요청과 다를 때만 한 번 더 조회합니다. 예를 들어 섹터에 저장한 `HUMN`은 그대로 두고 비중 조회와 자료 링크에는 `HUMN.K`를 사용합니다. 연결 실패, 요청 제한, 서버 장애가 발생하면 네이버 재조회를 건너뜁니다.
 
-### Nasdaq Trader와 iShares
+편입 내역에 티커가 없으면 공개 종목명으로 검색합니다. 대소문자, 마침표, 연속 공백을 정규화한 뒤 이름이 일치하는 후보가 하나이고 개별 시세에서 같은 종목과 거래소가 확인되면 티커를 채웁니다. 시총은 섹터 비교에 쓰며, 원장의 현재가 갱신은 아래 증권사 연동이 담당합니다. [ETF 명부](../server/src/research/catalog.rs) · [ETF 편입 비중](../server/src/research/funds.rs) · [시가총액](../server/src/research/market_caps.rs)
+
+### Nasdaq Trader와 운용사 보유내역
 
 | 공급자 | HTTPS `GET` URL | Stock에서 사용하는 데이터 |
 |---|---|---|
@@ -30,10 +32,25 @@ ETF 검색어는 서버가 내려받은 명부에서 처리합니다. 편입 내
 | iShares · SOXX | `https://www.ishares.com/us/products/239705/ishares-semiconductor-etf/latest-holdings.csv` | 운용사가 공개한 보유내역, 편입 비중, 기준일 |
 | iShares · ICLN | `https://www.ishares.com/us/products/239738/ishares-global-clean-energy-etf/latest-holdings.csv` | 운용사가 공개한 보유내역, 편입 비중, 기준일 |
 | iShares · IVV | `https://www.ishares.com/us/products/239726/ishares-core-sp-500-etf/latest-holdings.csv` | 운용사가 공개한 보유내역, 편입 비중, 기준일 |
+| Roundhill · 통합 | `https://www.roundhillinvestments.com/assets/data/filepointroundhill.40ru.ru_holdings_{MMDDYYYY}.csv` | `Account`가 요청한 ETF 티커와 일치하는 행의 구성종목명, 거래소별 티커, 편입 비중 |
+| Roundhill · RAM | `https://www.roundhillinvestments.com/assets/data/rex_data/rex_ram_holdings_{YYYYMMDD}.csv` | 통합 파일에 없는 RAM의 별도 보유내역 |
 
-웹 ETF 비교는 SOXX·ICLN·IVV에 iShares CSV를, 그 밖의 지원 상장 ETF에 네이버 증권 구성종목을 사용합니다. MCP `compare_sector_etf`에는 `https://www.ishares.com/us/products/{id}/{slug}` 형식의 미국 iShares 상품 URL도 넘길 수 있습니다. 서버가 `/latest-holdings.csv`를 붙여 조회합니다. [명부 처리](../server/src/research/catalog.rs) · [상품별 CSV 주소와 URL 처리](../server/src/research.rs) · [편입 자료 선택](../server/src/research/funds.rs)
+웹과 MCP는 SOXX·ICLN·IVV에 iShares CSV를 사용합니다. MCP `compare_sector_etf`에는 `https://www.ishares.com/us/products/{id}/{slug}` 형식의 미국 iShares 상품 URL도 넘길 수 있습니다. 서버가 `/latest-holdings.csv`를 붙여 조회합니다. [명부 처리](../server/src/research/catalog.rs) · [상품별 CSV 주소와 URL 처리](../server/src/research.rs) · [편입 자료 선택](../server/src/research/funds.rs)
 
-서버는 ETF 명부를 6시간(일부 시장 조회 실패 시 1분), 시총을 15분(응답에서 시총을 확인하지 못한 경우 1분), 웹 ETF 편입 내역을 30분 동안 재사용합니다. 만료 후 첫 요청에서 다시 조회합니다. MCP의 ETF 비교는 호출할 때마다 편입 내역을 가져옵니다. [캐시와 출처](../server/README.md#섹터-비교-자료)
+그 밖의 상장 ETF는 네이버 증권을 먼저 조회합니다. 미국 상장 명부에서 Roundhill 상품으로 확인된 ETF는 네이버 조회 코드 보정 후에도 비중이 하나도 없거나 조회에 실패하면 [운용사 CSV](../server/src/research/roundhill.rs)를 자동으로 조회합니다. 네이버에 비중이 일부라도 있으면 그 결과만 사용합니다.
+
+- 최근 7일 중 주말을 건너뛰고 최신 파일부터 최대 8초 동안 확인합니다. 통합 명세의 `Date`는 다음 영업일일 수 있어 실제 보유 기준일은 파일명에서 읽습니다.
+- 현금·통화·머니마켓 항목을 제외하고 `Weightings`가 높은 순으로 최대 10개를 비교합니다. ETF 전체 대비 공시 비중을 그대로 사용합니다. 국채·스왑·옵션 등은 비중을 표시하되 원장의 주식과 연결하거나 관심종목으로 추가하지 않습니다.
+- 웹 비교 탭에 사용한 출처와 기준일이 표시됩니다. 예를 들어 [HUMN](https://www.roundhillinvestments.com/etf/humn/)은 네이버에서 비중이 조회되면 네이버 증권이, 운용사 자료를 사용하면 Roundhill이 표시됩니다.
+
+서버는 ETF 명부를 6시간(일부 시장 조회 실패 시 1분), 시총을 15분(응답에서 시총을 확인하지 못한 경우 1분), 비중이 있는 웹 ETF 편입 내역을 30분 동안 재사용합니다. 만료 후 첫 요청에서 다시 조회합니다. MCP의 ETF 비교는 호출할 때마다 편입 내역을 가져옵니다. [캐시와 출처](../server/README.md#섹터-비교-자료)
+
+### 미국 ETF 편입 비중을 직접 확인할 때
+
+네이버에 비중이 없으면 [ETFIQ 공개 데이터](https://etfiq.com/data/)에서 지원하는 미국 ETF를 API 키 없이 확인할 수 있습니다. 서버가 자동으로 호출하지는 않습니다.
+
+- [HUMN 상위 종목 JSON](https://etfiq.com/funds/humn/holdings/index.json)에서 `source.book_date`는 기준일, `source.url`은 운용사 원본, `top_positions[].weight_pct`는 ETF 전체 대비 비중(%)입니다. 다른 ETF는 경로의 `humn`을 소문자 티커로 바꿉니다.
+- [HUMN 전체 내역 JSON](https://etfiq.com/data/books/humn.json)에는 현금성 자산과 파생상품 관련 정보도 있습니다. 네이버와 기준일 및 상위 종목에 포함하는 자산이 다를 수 있으므로 각각의 출처와 기준일을 구분해 확인합니다.
 
 ## 2. 증권사 Open API
 
@@ -216,7 +233,7 @@ GraphQL 쿼리는 `summary`, `stocks`, `holdings`, `accounts`, `strategy`, `sect
 | `POST` | `/oauth/revoke` | 해당 클라이언트의 OAuth 토큰 폐기 |
 | stdio | `stock-portfolio mcp` | 로컬 프로세스의 표준 입출력으로 JSON-RPC 호출. 원장·가족 범위는 실행 옵션으로 선택 |
 
-JSON-RPC 메서드는 `initialize`, `ping`, `tools/list`, `tools/call`, `prompts/list`, `prompts/get`, `resources/list`, `resources/templates/list`입니다. 리소스 두 메서드는 빈 목록을 반환하며 `prompts/get`으로 `find_sector_etfs` 프롬프트를 읽을 수 있습니다. [연결과 인증](mcp.md#32-인증과-origin-검사) · [OAuth 라우트](../server/src/mcp_oauth.rs)
+JSON-RPC 메서드는 `initialize`, `ping`, `tools/list`, `tools/call`, `prompts/list`, `prompts/get`, `resources/list`, `resources/templates/list`입니다. 리소스 두 메서드는 빈 목록을 반환하며 `prompts/get`으로 [투자 전략 설정](mcp.md#start_onboarding)과 [섹터 ETF 탐색](mcp.md#find_sector_etfs) 프롬프트를 읽을 수 있습니다. [연결과 인증](mcp.md#32-인증과-origin-검사) · [OAuth 라우트](../server/src/mcp_oauth.rs)
 
 | 용도 | `tools/call` 이름 |
 |---|---|
