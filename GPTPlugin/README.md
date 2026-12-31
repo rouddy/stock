@@ -23,6 +23,8 @@ python3 -m zipfile -t GPTPlugin/dist/stock-0.1.0.zip
 
 생성된 ZIP의 루트에는 [매니페스트](.codex-plugin/plugin.json), [MCP 연결 설정](.mcp.json), [시작 스킬](skills/stock-onboarding/SKILL.md)과 표시 정보, 아이콘, 라이선스가 포함됩니다. 파일 이름은 매니페스트의 버전을 따릅니다. 빌드에는 계정이나 네트워크 연결이 필요하지 않습니다.
 
+CircleCI에서는 `master` 빌드의 **build-gpt-plugin → Artifacts → gpt-plugin/stock-<버전>.zip**에서 같은 패키지를 내려받을 수 있습니다.
+
 ## 연결 및 배포 확인
 
 1. [MCP 서버](../docs/mcp.md#투자-전략-처음-설정하기)를 먼저 배포하고 도구 목록에서 `get_onboarding_status`를 확인합니다. 이미 연결한 클라이언트의 도구 목록은 새로고침합니다.
