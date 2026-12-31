@@ -1,6 +1,6 @@
 {
   "name": "stock",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "가족 포트폴리오에 연결해 투자 원칙을 정리하고 섹터별 벤치마크 ETF를 설정한 뒤, 보유 현황과 목표를 바탕으로 투자 방향을 점검합니다.",
   "author": {
     "name": "Rouddy",

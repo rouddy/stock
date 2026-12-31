@@ -17,8 +17,8 @@ ChatGPT에서 **Stock 가족 포트폴리오**를 설치하고 Stock 계정의 O
 저장소 루트에서 Python 3 표준 라이브러리로 빌드합니다.
 
 ```sh
-python3 GPTPlugin/build.py
-python3 -m zipfile -t GPTPlugin/dist/stock-0.1.0.zip
+archive="$(python3 GPTPlugin/build.py)"
+python3 -m zipfile -t "$archive"
 ```
 
 생성된 ZIP의 루트에는 [매니페스트](.codex-plugin/plugin.json), [MCP 연결 설정](.mcp.json), [시작 스킬](skills/stock-onboarding/SKILL.md)과 표시 정보, 아이콘, 라이선스가 포함됩니다. 파일 이름은 매니페스트의 버전을 따릅니다. 빌드에는 계정이나 네트워크 연결이 필요하지 않습니다.
